@@ -190,7 +190,7 @@ func (s *Service) Wrap(next http.Handler) http.Handler {
 			}
 		}
 
-		if isPublicPath(r.URL.Path) || isVoicePath(r.URL.Path) {
+		if isPublicPath(r.URL.Path) || isVoicePath(r.URL.Path) || isInternalAgentPath(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -537,6 +537,10 @@ func isVoicePath(path string) bool {
 	return strings.HasPrefix(path, "/api/v1/voice/") ||
 		path == "/v1/models" ||
 		path == "/v1/chat/completions"
+}
+
+func isInternalAgentPath(path string) bool {
+	return strings.HasPrefix(path, "/internal/agent/")
 }
 
 func isAPIPath(path string) bool {

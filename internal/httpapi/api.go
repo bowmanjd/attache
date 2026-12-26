@@ -16,6 +16,8 @@ import (
 	"github.com/bowmanjd/attache/internal/store"
 )
 
+type contextKey string
+
 func WithMember(ctx context.Context, memberID string) context.Context {
 	return auth.WithMember(ctx, memberID)
 }
@@ -25,16 +27,18 @@ func MemberFromContext(ctx context.Context) (string, bool) {
 }
 
 type Options struct {
-	DevMember string
-	Auth      *auth.Service
-	Chat      *chat.Service
-	Hub       *events.Hub
+	DevMember      string
+	Auth           *auth.Service
+	Chat           *chat.Service
+	Hub            *events.Hub
+	AgentCallbacks AgentCallbackTracker
 }
 
 type Server struct {
-	auth *auth.Service
-	chat *chat.Service
-	hub  *events.Hub
+	auth           *auth.Service
+	chat           *chat.Service
+	hub            *events.Hub
+	agentCallbacks AgentCallbackTracker
 }
 
 func New(opts Options) *Server {
@@ -46,9 +50,10 @@ func New(opts Options) *Server {
 		})
 	}
 	return &Server{
-		auth: authSvc,
-		chat: opts.Chat,
-		hub:  opts.Hub,
+		auth:           authSvc,
+		chat:           opts.Chat,
+		hub:            opts.Hub,
+		agentCallbacks: opts.AgentCallbacks,
 	}
 }
 
@@ -76,6 +81,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/conversations/{id}/abort", s.handleAbort)
 	mux.HandleFunc("POST /api/v1/conversations/{id}/compact", s.handleCompact)
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
+	s.registerInternalAgentRoutes(mux)
 }
 
 func (s *Server) requirePrincipal(w http.ResponseWriter, r *http.Request) (auth.Principal, bool) {

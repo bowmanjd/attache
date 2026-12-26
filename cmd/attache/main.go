@@ -16,18 +16,39 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bowmanjd/attache/extensions"
 	"github.com/bowmanjd/attache/internal/agent"
 	"github.com/bowmanjd/attache/internal/auth"
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/httpapi"
+	"github.com/bowmanjd/attache/internal/jail"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/web"
 )
 
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e *exitError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return fmt.Sprintf("exit status %d", e.code)
+}
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		var ee *exitError
+		if errors.As(err, &ee) {
+			if ee.err != nil {
+				fmt.Fprintf(os.Stderr, "attache: %v\n", ee.err)
+			}
+			os.Exit(ee.code)
+		}
 		fmt.Fprintf(os.Stderr, "attache: %v\n", err)
 		os.Exit(1)
 	}
@@ -39,11 +60,15 @@ func run(args []string) error {
 
 func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: attache <serve|token|ask|conversations|status|model> [flags]")
+		return errors.New("usage: attache <serve|jail-shell|check-path|token|ask|conversations|status|model> [flags]")
 	}
 	switch args[0] {
 	case "serve":
 		return runServe(args[1:], stderr)
+	case "jail-shell":
+		return runJailShell(args[1:])
+	case "check-path":
+		return runCheckPath(args[1:])
 	case "token":
 		return runToken(args[1:], stdout, stderr)
 	case "ask":
@@ -59,6 +84,116 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 }
 
+func loadJailPolicy(configPath, policyPath string) (*jail.Policy, error) {
+	if p := strings.TrimSpace(policyPath); p != "" {
+		return jail.LoadPolicyFile(p)
+	}
+	if p := strings.TrimSpace(configPath); p != "" {
+		cfg, err := config.Load(p)
+		if err != nil {
+			return nil, err
+		}
+		absCfg, err := filepath.Abs(p)
+		if err != nil {
+			absCfg = p
+		}
+		return jail.PolicyFromConfig(cfg, absCfg), nil
+	}
+	if envPolicy := strings.TrimSpace(os.Getenv("ATTACHE_JAIL_POLICY")); envPolicy != "" {
+		return jail.LoadPolicyFile(envPolicy)
+	}
+	if envCfg := strings.TrimSpace(os.Getenv("ATTACHE_CONFIG")); envCfg != "" {
+		cfg, err := config.Load(envCfg)
+		if err != nil {
+			return nil, err
+		}
+		absCfg, err := filepath.Abs(envCfg)
+		if err != nil {
+			absCfg = envCfg
+		}
+		return jail.PolicyFromConfig(cfg, absCfg), nil
+	}
+	return jail.PolicyFromConfig(config.Default(), ""), nil
+}
+
+func runCheckPath(args []string) error {
+	fs := flag.NewFlagSet("check-path", flag.ContinueOnError)
+	configPath := fs.String("config", "", "path to Attaché JSON configuration file")
+	policyPath := fs.String("policy", "", "path to compiled runtime jail policy JSON file")
+	modeRead := fs.Bool("read", false, "validate read access")
+	modeWrite := fs.Bool("write", false, "validate write access")
+	modeTree := fs.Bool("tree", false, "validate directory tree traversal access")
+	cwd := fs.String("cwd", "", "working directory for resolving relative paths")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var mode jail.Mode
+	selected := 0
+	if *modeRead {
+		mode = jail.ModeRead
+		selected++
+	}
+	if *modeWrite {
+		mode = jail.ModeWrite
+		selected++
+	}
+	if *modeTree {
+		mode = jail.ModeTree
+		selected++
+	}
+	if selected != 1 {
+		return errors.New("usage: attache check-path [--config <path>|--policy <path>] (--read|--write|--tree) --cwd <dir> -- <path>")
+	}
+
+	rest := fs.Args()
+	if len(rest) != 1 {
+		return errors.New("check-path requires exactly one target path argument")
+	}
+
+	policy, err := loadJailPolicy(*configPath, *policyPath)
+	if err != nil {
+		return err
+	}
+	return policy.CheckPath(mode, *cwd, rest[0])
+}
+
+func runJailShell(args []string) error {
+	fs := flag.NewFlagSet("jail-shell", flag.ContinueOnError)
+	configPath := fs.String("config", "", "path to Attaché JSON configuration file")
+	policyPath := fs.String("policy", "", "path to compiled runtime jail policy JSON file")
+	cwd := fs.String("cwd", "", "working directory for command execution")
+	command := fs.String("c", "", "shell command string to run")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	policy, err := loadJailPolicy(*configPath, *policyPath)
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	code, err := policy.RunShell(ctx, jail.ShellRequest{
+		Cwd:     *cwd,
+		Command: *command,
+		Args:    fs.Args(),
+		Stdin:   os.Stdin,
+		Stdout:  os.Stdout,
+		Stderr:  os.Stderr,
+		Environ: os.Environ(),
+	})
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return &exitError{code: code}
+	}
+	return nil
+}
+
 func runServe(args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -69,11 +204,17 @@ func runServe(args []string, stderr io.Writer) error {
 	}
 
 	var cfg *config.Config
+	var configAbsPath string
 	var err error
 	if *configPath != "" {
 		cfg, err = config.Load(*configPath)
 		if err != nil {
 			return err
+		}
+		if abs, err := filepath.Abs(*configPath); err == nil {
+			configAbsPath = abs
+		} else {
+			configAbsPath = *configPath
 		}
 	} else {
 		cfg = config.Default()
@@ -97,6 +238,37 @@ func runServe(args []string, stderr io.Writer) error {
 		return fmt.Errorf("create state_dir: %w", err)
 	}
 
+	runtimeDir := filepath.Join(cfg.StateDir, "runtime")
+	jailPolicyPath := filepath.Join(runtimeDir, "jail-policy.json")
+	jailPolicy := jail.PolicyFromConfig(cfg, configAbsPath)
+	if err := jail.WritePolicyFile(jailPolicyPath, jailPolicy); err != nil {
+		return err
+	}
+
+	embeddedExts, err := extensions.Materialize(filepath.Join(runtimeDir, "extensions"), extensions.Options{
+		WebSearchEnabled:     strings.TrimSpace(cfg.WebSearch.URL) != "",
+		HomeAssistantEnabled: strings.TrimSpace(cfg.HomeAssistant.URL) != "",
+	})
+	if err != nil {
+		return err
+	}
+
+	extList := append([]string(nil), embeddedExts...)
+	if cfg.Pi.ExtensionsDir != "" {
+		if entries, err := os.ReadDir(cfg.Pi.ExtensionsDir); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".ts") {
+					extList = append(extList, filepath.Join(cfg.Pi.ExtensionsDir, e.Name()))
+				}
+			}
+		}
+	}
+
+	var skills []string
+	if cfg.Pi.SkillsDir != "" {
+		skills = append(skills, cfg.Pi.SkillsDir)
+	}
+
 	st, err := store.Open(cfg.DBPath())
 	if err != nil {
 		return err
@@ -115,57 +287,47 @@ func runServe(args []string, stderr io.Writer) error {
 		return err
 	}
 
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", cfg.Listen, err)
+	}
+
+	selfExe, _ := os.Executable()
+
 	hub := events.NewHub(2048)
 	chatSvc := chat.NewService(cfg, st, nil, hub)
 	chatSvc.SetRoster(roster)
 
-	var extensions []string
-	if cfg.Pi.ExtensionsDir != "" {
-		if entries, err := os.ReadDir(cfg.Pi.ExtensionsDir); err == nil {
-			for _, e := range entries {
-				if !e.IsDir() && strings.HasSuffix(e.Name(), ".ts") {
-					extensions = append(extensions, filepath.Join(cfg.Pi.ExtensionsDir, e.Name()))
-				}
-			}
-		}
-	}
-
-	var skills []string
-	if cfg.Pi.SkillsDir != "" {
-		skills = append(skills, cfg.Pi.SkillsDir)
-	}
-
-	var proxyToken string
-	if cfg.Pi.ProxyTokenFile != "" {
-		if raw, err := os.ReadFile(cfg.Pi.ProxyTokenFile); err == nil {
-			proxyToken = strings.TrimSpace(string(raw))
-		}
-	}
-
 	mgr := agent.NewManager(agent.ManagerConfig{
-		Binary:       cfg.Pi.Binary,
-		SessionsDir:  cfg.SessionsDir(),
-		Extensions:   extensions,
-		Skills:       skills,
-		Tools:        cfg.Pi.Tools,
-		Provider:     cfg.Pi.Provider,
-		Model:        cfg.Pi.Model,
-		APIKey:       cfg.Pi.APIKey,
-		InternalURL:  "http://" + cfg.Listen,
-		ProxyURL:     cfg.Pi.ProxyURL,
-		ProxyToken:   proxyToken,
-		CAFile:       cfg.Pi.CAFile,
-		CABundleFile: cfg.Pi.CABundleFile,
-		NoProxy:      cfg.Pi.NoProxy,
-		IdleTimeout:  cfg.Pi.IdleTimeout.Duration,
-		OnEvent:      chatSvc.HandleAgentEvent,
+		Binary:           cfg.Pi.Binary,
+		SessionsDir:      cfg.SessionsDir(),
+		Extensions:       extList,
+		Skills:           skills,
+		Tools:            cfg.Pi.Tools,
+		Provider:         cfg.Pi.Provider,
+		Model:            cfg.Pi.Model,
+		APIKey:           cfg.Pi.APIKey,
+		InternalURL:      "http://" + ln.Addr().String(),
+		AttacheBinary:    selfExe,
+		JailPolicyPath:   jailPolicyPath,
+		WebSearchURL:     strings.TrimSpace(cfg.WebSearch.URL),
+		WebSearchMode:    strings.TrimSpace(cfg.WebSearch.Mode),
+		HomeAssistantURL: strings.TrimSpace(cfg.HomeAssistant.URL),
+		ProxyURL:         cfg.Pi.ProxyURL,
+		ProxyTokenFile:   cfg.Pi.ProxyTokenFile,
+		CAFile:           cfg.Pi.CAFile,
+		CABundleFile:     cfg.Pi.CABundleFile,
+		NoProxy:          cfg.Pi.NoProxy,
+		IdleTimeout:      cfg.Pi.IdleTimeout.Duration,
+		OnEvent:          chatSvc.HandleAgentEvent,
 	})
 	chatSvc.SetAgentManager(mgr)
 
 	api := httpapi.New(httpapi.Options{
-		Auth: authSvc,
-		Chat: chatSvc,
-		Hub:  hub,
+		Auth:           authSvc,
+		Chat:           chatSvc,
+		Hub:            hub,
+		AgentCallbacks: mgr,
 	})
 	ui, err := web.New(web.Options{
 		Auth: authSvc,
@@ -173,6 +335,7 @@ func runServe(args []string, stderr io.Writer) error {
 		Hub:  hub,
 	})
 	if err != nil {
+		_ = ln.Close()
 		return err
 	}
 
@@ -180,11 +343,6 @@ func runServe(args []string, stderr io.Writer) error {
 	authSvc.Register(mux)
 	api.Register(mux)
 	ui.Register(mux)
-
-	ln, err := net.Listen("tcp", cfg.Listen)
-	if err != nil {
-		return fmt.Errorf("listen %s: %w", cfg.Listen, err)
-	}
 
 	srv := &http.Server{
 		Handler:           api.Wrap(mux),

@@ -1,0 +1,223 @@
+package jail
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+type ShellRequest struct {
+	Cwd         string
+	Command     string
+	Args        []string
+	Stdin       io.Reader
+	Stdout      io.Writer
+	Stderr      io.Writer
+	Environ     []string
+	BwrapBinary string
+}
+
+// FilterEnv builds a strict allowlisted environment for jailed shell commands,
+// stripping ATTACHE_AGENT_TOKEN, ATTACHE_INTERNAL_URL, CREDENTIALS_DIRECTORY,
+// and all gateway secrets while preserving standard baseline, ATTACHE_MEMBER,
+// and oblivigate proxy variables.
+func FilterEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || k == "" {
+			continue
+		}
+		if isAllowedShellEnv(k) {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func isAllowedShellEnv(k string) bool {
+	if strings.HasPrefix(k, "LC_") {
+		return true
+	}
+	switch k {
+	case "PATH", "HOME", "LANG", "TZ", "TMPDIR", "TERM", "USER", "LOGNAME",
+		"ATTACHE_MEMBER",
+		"HTTPS_PROXY", "https_proxy",
+		"NODE_USE_ENV_PROXY", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
+		"NO_PROXY", "no_proxy":
+		return true
+	}
+	return false
+}
+
+// BuildBwrapArgs constructs the bubblewrap invocation enforcing this policy.
+// Mounts are ordered from coarsest to most specific: read-only root, writable
+// binds, then hidden masks so hidden secrets inside writable parents stay masked.
+func (p *Policy) BuildBwrapArgs(cwd string, argv []string) []string {
+	args := []string{
+		"--ro-bind", "/", "/",
+		"--dev", "/dev",
+		"--proc", "/proc",
+	}
+
+	writable := existingPathsSorted(p.WritablePaths)
+	for _, wp := range writable {
+		args = append(args, "--bind", wp, wp)
+	}
+
+	hiddenDirs := make([]string, 0, len(p.HiddenDirs))
+	for _, hd := range p.HiddenDirs {
+		if info, err := os.Stat(hd); err == nil && info.IsDir() {
+			hiddenDirs = appendUnique(hiddenDirs, filepath.Clean(hd))
+		}
+	}
+
+	hiddenFiles := make([]string, 0, len(p.HiddenFiles))
+	addHiddenCandidate := func(path string) {
+		info, err := os.Stat(path)
+		if err != nil {
+			return
+		}
+		clean := filepath.Clean(path)
+		if info.IsDir() {
+			hiddenDirs = appendUnique(hiddenDirs, clean)
+		} else {
+			hiddenFiles = appendUnique(hiddenFiles, clean)
+		}
+	}
+	for _, hf := range p.HiddenFiles {
+		addHiddenCandidate(hf)
+	}
+	// Re-glob at execution time so newly created Member auth.json files are masked immediately.
+	for _, g := range p.HiddenGlobs {
+		if matches, err := filepath.Glob(g); err == nil {
+			for _, m := range matches {
+				addHiddenCandidate(m)
+			}
+		}
+	}
+
+	sortByLength(hiddenDirs)
+	sortByLength(hiddenFiles)
+
+	for _, hd := range hiddenDirs {
+		args = append(args, "--perms", "0700", "--tmpfs", hd)
+	}
+	for _, hf := range hiddenFiles {
+		args = append(args, "--ro-bind", "/dev/null", hf)
+	}
+
+	args = append(args,
+		"--unshare-user",
+		"--unshare-pid",
+		"--unshare-ipc",
+		"--die-with-parent",
+	)
+	if cwd != "" {
+		args = append(args, "--chdir", cwd)
+	}
+	args = append(args, "--")
+	args = append(args, argv...)
+	return args
+}
+
+// RunShell executes a shell command under bwrap (when Enabled is true) or directly
+// (when Enabled is false), always enforcing environment filtering and cwd policy.
+func (p *Policy) RunShell(ctx context.Context, req ShellRequest) (int, error) {
+	cwd := strings.TrimSpace(req.Cwd)
+	if cwd == "" {
+		var err error
+		cwd, err = os.Getwd()
+		if err != nil {
+			return 1, fmt.Errorf("getwd: %w", err)
+		}
+	}
+	absCwd, err := makeAbs("", cwd)
+	if err != nil {
+		return 1, fmt.Errorf("resolve cwd: %w", err)
+	}
+	if err := p.CheckPath(ModeRead, absCwd, absCwd); err != nil {
+		return 1, fmt.Errorf("cwd denied: %w", err)
+	}
+
+	argv, err := resolveShellArgv(req.Command, req.Args)
+	if err != nil {
+		return 1, err
+	}
+
+	baseEnv := req.Environ
+	if baseEnv == nil {
+		baseEnv = os.Environ()
+	}
+	filteredEnv := FilterEnv(baseEnv)
+
+	var cmd *exec.Cmd
+	if p.Enabled {
+		bwrapBin := strings.TrimSpace(req.BwrapBinary)
+		if bwrapBin == "" {
+			bwrapBin, err = exec.LookPath("bwrap")
+			if err != nil {
+				return 1, fmt.Errorf("bwrap not found on PATH (set sandbox.enabled=false for local dev without bwrap): %w", err)
+			}
+		}
+		bwrapArgs := p.BuildBwrapArgs(absCwd, argv)
+		cmd = exec.CommandContext(ctx, bwrapBin, bwrapArgs...)
+	} else {
+		cmd = exec.CommandContext(ctx, argv[0], argv[1:]...)
+		cmd.Dir = absCwd
+	}
+
+	cmd.Env = filteredEnv
+	cmd.Stdin = req.Stdin
+	cmd.Stdout = req.Stdout
+	cmd.Stderr = req.Stderr
+
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.ExitCode(), nil
+		}
+		return 1, err
+	}
+	return 0, nil
+}
+
+func resolveShellArgv(command string, args []string) ([]string, error) {
+	if command != "" {
+		shellBin, err := exec.LookPath("bash")
+		if err != nil {
+			shellBin = "/bin/sh"
+		}
+		return []string{shellBin, "-c", command}, nil
+	}
+	if len(args) == 0 {
+		return nil, errors.New("jail-shell requires -c <command> or -- <argv...>")
+	}
+	return args, nil
+}
+
+func existingPathsSorted(paths []string) []string {
+	var out []string
+	for _, p := range paths {
+		if _, err := os.Stat(p); err == nil {
+			out = appendUnique(out, filepath.Clean(p))
+		}
+	}
+	sortByLength(out)
+	return out
+}
+
+func sortByLength(paths []string) {
+	sort.Slice(paths, func(i, j int) bool {
+		if len(paths[i]) != len(paths[j]) {
+			return len(paths[i]) < len(paths[j])
+		}
+		return paths[i] < paths[j]
+	})
+}

@@ -880,6 +880,7 @@ func (s *Service) conversationSpec(conv store.Conversation) agent.ConversationSp
 	return agent.ConversationSpec{
 		ConversationID:       conv.ID,
 		Owner:                conv.Owner,
+		BrowserProfile:       conv.Owner,
 		Origin:               conv.Origin,
 		VoiceSatelliteID:     satID,
 		AgentDir:             s.cfg.AgentDirForOwner(conv.Owner),
