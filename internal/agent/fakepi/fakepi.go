@@ -78,6 +78,9 @@ func run(args []string) int {
 	}
 
 	st.logEvent("start", strings.Join(args, " "))
+	if envOut := os.Getenv("FAKE_PI_ENV_OUT"); envOut != "" {
+		_ = os.WriteFile(envOut, []byte(strings.Join(os.Environ(), "\n")+"\n"), 0o600)
+	}
 
 	reader := bufio.NewReaderSize(os.Stdin, 256*1024)
 	for {

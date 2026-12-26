@@ -1,0 +1,54 @@
+package extensions
+
+import (
+	"bytes"
+	"embed"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+//go:embed *.ts
+var embeddedFS embed.FS
+
+// Options selects which optional embedded shared extensions are materialized and enabled.
+type Options struct {
+	WebSearchEnabled     bool
+	HomeAssistantEnabled bool
+}
+
+// Materialize writes enabled embedded TypeScript extensions into dir and returns
+// their on-disk paths in load order (attache-secret-guard.ts is always first).
+func Materialize(dir string, opts Options) ([]string, error) {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return nil, fmt.Errorf("create runtime extensions dir: %w", err)
+	}
+
+	names := []string{"attache-secret-guard.ts"}
+	if opts.WebSearchEnabled {
+		names = append(names, "attache-web-search.ts")
+	}
+	if opts.HomeAssistantEnabled {
+		names = append(names, "attache-home-assistant.ts")
+	}
+
+	paths := make([]string, 0, len(names))
+	for _, name := range names {
+		content, err := embeddedFS.ReadFile(name)
+		if err != nil {
+			return nil, fmt.Errorf("read embedded extension %s: %w", name, err)
+		}
+		dst := filepath.Join(dir, name)
+		if existing, err := os.ReadFile(dst); err != nil || !bytes.Equal(existing, content) {
+			tmp := dst + ".tmp"
+			if err := os.WriteFile(tmp, content, 0o644); err != nil {
+				return nil, fmt.Errorf("write extension %s: %w", name, err)
+			}
+			if err := os.Rename(tmp, dst); err != nil {
+				return nil, fmt.Errorf("install extension %s: %w", name, err)
+			}
+		}
+		paths = append(paths, dst)
+	}
+	return paths, nil
+}
