@@ -1,0 +1,8 @@
+/attache
+/result
+/result-*
+*.db
+*.db-wal
+*.db-shm
+.env
+.direnv/
