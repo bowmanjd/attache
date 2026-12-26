@@ -287,6 +287,7 @@ func runServe(args []string) error {
 		OnEvent:          chatSvc.HandleAgentEvent,
 	})
 	chatSvc.SetAgentManager(mgr)
+	chatSvc.StartAttachmentCleanup(0)
 
 	api := httpapi.New(httpapi.Options{
 		DevMember:      dev,
