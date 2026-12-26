@@ -2,12 +2,14 @@ package fakepi
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -606,6 +608,41 @@ func (s *fakeState) runTurn(prompt string) {
 		s.emitTextDelta("Starting before crash...")
 		time.Sleep(15 * time.Millisecond)
 		os.Exit(1)
+	}
+
+	if idx := strings.Index(prompt, "BROWSER_HELP:"); idx >= 0 {
+		reason := strings.TrimSpace(prompt[idx+len("BROWSER_HELP:"):])
+		if nl := strings.IndexByte(reason, '\n'); nl >= 0 {
+			reason = strings.TrimSpace(reason[:nl])
+		}
+		if reason == "" {
+			reason = "Please sign in"
+		}
+		internalURL := strings.TrimRight(os.Getenv("ATTACHE_INTERNAL_URL"), "/")
+		token := strings.TrimSpace(os.Getenv("ATTACHE_AGENT_TOKEN"))
+		if internalURL != "" && token != "" {
+			payload, _ := json.Marshal(map[string]any{"reason": reason})
+			req, err := http.NewRequest(http.MethodPost, internalURL+"/internal/agent/browser/request-help", bytes.NewReader(payload))
+			if err == nil {
+				req.Header.Set("Authorization", "Bearer "+token)
+				req.Header.Set("Content-Type", "application/json")
+				if resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req); err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+				}
+			}
+		}
+		reply := "I posted a browser help request: " + reason
+		s.writeJSON(map[string]any{
+			"type": "message_start",
+			"message": map[string]any{
+				"role":       "assistant",
+				"stopReason": "pending",
+			},
+		})
+		s.emitTextDelta(reply)
+		s.finishAssistant(reply, "stop", false)
+		return
 	}
 
 	if strings.Contains(prompt, "TOOL") {

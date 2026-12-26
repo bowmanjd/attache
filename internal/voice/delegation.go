@@ -376,14 +376,15 @@ func (s *Service) runDelegatedTask(
 						Status:  "needs_browser",
 						Summary: &spoken,
 					})
-				} else {
-					completedAt := store.NowRFC3339()
-					_, _ = s.store.UpdateVoiceTask(s.bgCtx, taskID, store.UpdateVoiceTaskParams{
-						Status:      "completed",
-						Summary:     &spoken,
-						CompletedAt: &completedAt,
-					})
+					// Browser help request already announced once on the originating satellite.
+					return
 				}
+				completedAt := store.NowRFC3339()
+				_, _ = s.store.UpdateVoiceTask(s.bgCtx, taskID, store.UpdateVoiceTaskParams{
+					Status:      "completed",
+					Summary:     &spoken,
+					CompletedAt: &completedAt,
+				})
 				s.Announce(satelliteID, spoken)
 				return
 
