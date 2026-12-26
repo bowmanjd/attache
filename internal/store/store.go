@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	_ "modernc.org/sqlite"
 )
@@ -97,6 +98,11 @@ type MessageListOptions struct {
 	BeforeID int64
 	AfterID  int64
 	Limit    int
+}
+
+type MessagePage struct {
+	Messages []Message
+	HasMore  bool
 }
 
 func Open(dbPath string) (*Store, error) {
@@ -322,6 +328,9 @@ func (s *Store) ListConversations(ctx context.Context, memberID string, opts Con
 
 	if q := strings.TrimSpace(opts.Query); q != "" {
 		ftsQuery := sanitizeFTSQuery(q)
+		if ftsQuery == "" {
+			return []Conversation{}, nil
+		}
 		where = append(where, `(
 			c.rowid IN (SELECT rowid FROM conversations_fts WHERE conversations_fts MATCH ?)
 			OR c.id IN (
@@ -337,7 +346,8 @@ func (s *Store) ListConversations(ctx context.Context, memberID string, opts Con
 	query := `
 		SELECT c.id, c.owner, c.title, c.title_source, c.origin, c.voice_satellite_id,
 		       c.agent_file_path, c.model_override, c.thinking_level, c.group_reply_mode,
-		       c.archived_at, c.created_at, c.updated_at
+		       c.archived_at, c.created_at, c.updated_at,
+		       COALESCE((SELECT m.body_markdown FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1), '')
 		FROM conversations c
 		JOIN participants p ON p.conversation_id = c.id
 		WHERE ` + strings.Join(where, " AND ") + `
@@ -353,9 +363,13 @@ func (s *Store) ListConversations(ctx context.Context, memberID string, opts Con
 
 	var convs []Conversation
 	for rows.Next() {
-		conv, err := scanConversation(rows)
+		var preview string
+		conv, err := scanConversationWithPreview(rows, &preview)
 		if err != nil {
 			return nil, err
+		}
+		if preview != "" {
+			conv.LastMessagePreview = truncatePreview(preview, 120)
 		}
 		convs = append(convs, conv)
 	}
@@ -388,6 +402,20 @@ func (s *Store) UpdateConversationTitle(ctx context.Context, conversationID, tit
 	return nil
 }
 
+// UpdateConversationAutoTitle updates title only when title_source is still 'auto',
+// ensuring a background title call never overwrites a manual rename.
+func (s *Store) UpdateConversationAutoTitle(ctx context.Context, conversationID, title string) (bool, error) {
+	now := NowRFC3339()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE conversations SET title = ?, updated_at = ?
+		WHERE id = ? AND title_source = 'auto'`, title, now, conversationID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 func (s *Store) SetConversationAgentFilePath(ctx context.Context, conversationID, filePath string) error {
 	now := NowRFC3339()
 	_, err := s.db.ExecContext(ctx, `
@@ -415,8 +443,43 @@ func (s *Store) SetConversationArchived(ctx context.Context, conversationID stri
 	return nil
 }
 
+func (s *Store) ListConversationAttachmentPaths(ctx context.Context, conversationID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT storage_path FROM attachments
+		WHERE conversation_id = ?
+		   OR message_id IN (SELECT id FROM messages WHERE conversation_id = ?)`,
+		conversationID, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var paths []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p) != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths, rows.Err()
+}
+
 func (s *Store) DeleteConversation(ctx context.Context, conversationID string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM conversations WHERE id = ?`, conversationID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// Delete messages explicitly before conversations so external-content FTS5
+	// AFTER DELETE triggers fire even without PRAGMA recursive_triggers.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE conversation_id = ?`, conversationID); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM conversations WHERE id = ?`, conversationID)
 	if err != nil {
 		return err
 	}
@@ -424,7 +487,7 @@ func (s *Store) DeleteConversation(ctx context.Context, conversationID string) e
 	if n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *Store) CreateMessage(ctx context.Context, p CreateMessageParams) (Message, error) {
@@ -487,15 +550,34 @@ func (s *Store) GetMessage(ctx context.Context, id int64) (Message, error) {
 }
 
 func (s *Store) ListMessages(ctx context.Context, conversationID string, opts MessageListOptions) ([]Message, error) {
+	page, err := s.ListMessagesPage(ctx, conversationID, opts)
+	if err != nil {
+		return nil, err
+	}
+	return page.Messages, nil
+}
+
+func (s *Store) ListMessagesPage(ctx context.Context, conversationID string, opts MessageListOptions) (MessagePage, error) {
 	limit := opts.Limit
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
+	fetchLimit := limit + 1
 
 	var rows *sql.Rows
 	var err error
+	var descending bool
 
 	switch {
+	case opts.AfterID > 0 && opts.BeforeID > 0:
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, conversation_id, sender_kind, sender_id, sender_display_name,
+			       body_markdown, tool_summary_json, event_kind, sent_to_agent,
+			       source_platform, source_external_user_id, source_message_id, created_at
+			FROM messages
+			WHERE conversation_id = ? AND id > ? AND id < ?
+			ORDER BY id ASC
+			LIMIT ?`, conversationID, opts.AfterID, opts.BeforeID, fetchLimit)
 	case opts.AfterID > 0:
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT id, conversation_id, sender_kind, sender_id, sender_display_name,
@@ -504,36 +586,69 @@ func (s *Store) ListMessages(ctx context.Context, conversationID string, opts Me
 			FROM messages
 			WHERE conversation_id = ? AND id > ?
 			ORDER BY id ASC
-			LIMIT ?`, conversationID, opts.AfterID, limit)
+			LIMIT ?`, conversationID, opts.AfterID, fetchLimit)
 	case opts.BeforeID > 0:
+		descending = true
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT id, conversation_id, sender_kind, sender_id, sender_display_name,
 			       body_markdown, tool_summary_json, event_kind, sent_to_agent,
 			       source_platform, source_external_user_id, source_message_id, created_at
-			FROM (
-				SELECT id, conversation_id, sender_kind, sender_id, sender_display_name,
-				       body_markdown, tool_summary_json, event_kind, sent_to_agent,
-				       source_platform, source_external_user_id, source_message_id, created_at
-				FROM messages
-				WHERE conversation_id = ? AND id < ?
-				ORDER BY id DESC
-				LIMIT ?
-			) ORDER BY id ASC`, conversationID, opts.BeforeID, limit)
+			FROM messages
+			WHERE conversation_id = ? AND id < ?
+			ORDER BY id DESC
+			LIMIT ?`, conversationID, opts.BeforeID, fetchLimit)
 	default:
+		descending = true
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT id, conversation_id, sender_kind, sender_id, sender_display_name,
 			       body_markdown, tool_summary_json, event_kind, sent_to_agent,
 			       source_platform, source_external_user_id, source_message_id, created_at
-			FROM (
-				SELECT id, conversation_id, sender_kind, sender_id, sender_display_name,
-				       body_markdown, tool_summary_json, event_kind, sent_to_agent,
-				       source_platform, source_external_user_id, source_message_id, created_at
-				FROM messages
-				WHERE conversation_id = ?
-				ORDER BY id DESC
-				LIMIT ?
-			) ORDER BY id ASC`, conversationID, limit)
+			FROM messages
+			WHERE conversation_id = ?
+			ORDER BY id DESC
+			LIMIT ?`, conversationID, fetchLimit)
 	}
+	if err != nil {
+		return MessagePage{}, err
+	}
+	defer rows.Close()
+
+	var msgs []Message
+	for rows.Next() {
+		msg, err := scanMessage(rows)
+		if err != nil {
+			return MessagePage{}, err
+		}
+		msgs = append(msgs, msg)
+	}
+	if err := rows.Err(); err != nil {
+		return MessagePage{}, err
+	}
+
+	hasMore := false
+	if len(msgs) > limit {
+		hasMore = true
+		msgs = msgs[:limit]
+	}
+	if descending {
+		for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+			msgs[i], msgs[j] = msgs[j], msgs[i]
+		}
+	}
+	return MessagePage{
+		Messages: msgs,
+		HasMore:  hasMore,
+	}, nil
+}
+
+func (s *Store) ListAllMessages(ctx context.Context, conversationID string) ([]Message, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, conversation_id, sender_kind, sender_id, sender_display_name,
+		       body_markdown, tool_summary_json, event_kind, sent_to_agent,
+		       source_platform, source_external_user_id, source_message_id, created_at
+		FROM messages
+		WHERE conversation_id = ?
+		ORDER BY id ASC`, conversationID)
 	if err != nil {
 		return nil, err
 	}
@@ -553,6 +668,22 @@ func (s *Store) ListMessages(ctx context.Context, conversationID string, opts Me
 func (s *Store) CountMessages(ctx context.Context, conversationID string) (int, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE conversation_id = ?`, conversationID).Scan(&n)
+	return n, err
+}
+
+func (s *Store) CountAssistantMessages(ctx context.Context, conversationID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM messages
+		WHERE conversation_id = ? AND sender_kind = 'agent'`, conversationID).Scan(&n)
+	return n, err
+}
+
+func (s *Store) AssistantTurnIndex(ctx context.Context, conversationID string, messageID int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM messages
+		WHERE conversation_id = ? AND sender_kind = 'agent' AND id <= ?`, conversationID, messageID).Scan(&n)
 	return n, err
 }
 
@@ -620,6 +751,41 @@ func scanMessage(r rowScanner) (Message, error) {
 	return m, nil
 }
 
+func scanConversationWithPreview(r rowScanner, preview *string) (Conversation, error) {
+	var c Conversation
+	var voiceSat, agentFile, modelOverride, archivedAt sql.NullString
+	err := r.Scan(
+		&c.ID, &c.Owner, &c.Title, &c.TitleSource, &c.Origin,
+		&voiceSat, &agentFile, &modelOverride, &c.ThinkingLevel,
+		&c.GroupReplyMode, &archivedAt, &c.CreatedAt, &c.UpdatedAt, preview,
+	)
+	if err != nil {
+		return Conversation{}, err
+	}
+	if voiceSat.Valid {
+		c.VoiceSatelliteID = &voiceSat.String
+	}
+	if agentFile.Valid {
+		c.AgentFilePath = &agentFile.String
+	}
+	if modelOverride.Valid {
+		c.ModelOverride = &modelOverride.String
+	}
+	if archivedAt.Valid {
+		c.ArchivedAt = &archivedAt.String
+	}
+	return c, nil
+}
+
+func truncatePreview(s string, maxRunes int) string {
+	collapsed := strings.Join(strings.Fields(s), " ")
+	runes := []rune(collapsed)
+	if len(runes) <= maxRunes {
+		return collapsed
+	}
+	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
+}
+
 func nullString(s string) sql.NullString {
 	if s == "" {
 		return sql.NullString{}
@@ -627,16 +793,18 @@ func nullString(s string) sql.NullString {
 	return sql.NullString{String: s, Valid: true}
 }
 
-// sanitizeFTSQuery quotes user terms so punctuation cannot trigger FTS5 syntax errors.
+// sanitizeFTSQuery extracts alphanumeric tokens and emits prefix-matching FTS5
+// terms so punctuation or boolean keywords never trigger FTS5 syntax errors.
 func sanitizeFTSQuery(raw string) string {
-	fields := strings.Fields(raw)
-	if len(fields) == 0 {
+	tokens := strings.FieldsFunc(raw, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	if len(tokens) == 0 {
 		return ""
 	}
-	quoted := make([]string, 0, len(fields))
-	for _, f := range fields {
-		clean := strings.ReplaceAll(f, `"`, `""`)
-		quoted = append(quoted, `"`+clean+`"`)
+	parts := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		parts = append(parts, `"`+tok+`"*`)
 	}
-	return strings.Join(quoted, " ")
+	return strings.Join(parts, " ")
 }

@@ -9,6 +9,7 @@ import (
 	"html/template"
 	"io/fs"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,16 +20,20 @@ import (
 	"github.com/bowmanjd/attache/internal/store"
 )
 
+const defaultWebPageSize = 50
+
 type Options struct {
-	Auth *auth.Service
-	Chat *chat.Service
-	Hub  *events.Hub
+	Auth     *auth.Service
+	Chat     *chat.Service
+	Hub      *events.Hub
+	PageSize int
 }
 
 type Server struct {
 	auth     *auth.Service
 	chat     *chat.Service
 	hub      *events.Hub
+	pageSize int
 	renderer *Renderer
 	tmpl     *template.Template
 	staticFS http.Handler
@@ -36,11 +41,28 @@ type Server struct {
 
 type messageView struct {
 	ID                int64
+	ConversationID    string
 	SenderKind        string
 	SenderDisplayName string
 	CreatedAt         string
 	BodyHTML          template.HTML
 	ToolSummary       *agent.ToolSummary
+}
+
+type stepView struct {
+	Kind      agent.StepKind
+	Text      string
+	ToolName  string
+	InputJSON string
+	Output    string
+	IsError   bool
+	Timestamp string
+}
+
+type historyLoaderData struct {
+	ConversationID string
+	HasMore        bool
+	NextBefore     int64
 }
 
 type pageData struct {
@@ -49,6 +71,7 @@ type pageData struct {
 	Conversations []store.Conversation
 	Active        *store.Conversation
 	Messages      []messageView
+	HistoryLoader historyLoaderData
 	IsStreaming   bool
 	SlashCommands []agent.SlashCommand
 }
@@ -88,10 +111,15 @@ func New(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sub static fs: %w", err)
 	}
+	pageSize := opts.PageSize
+	if pageSize <= 0 {
+		pageSize = defaultWebPageSize
+	}
 	return &Server{
 		auth:     opts.Auth,
 		chat:     opts.Chat,
 		hub:      opts.Hub,
+		pageSize: pageSize,
 		renderer: NewRenderer(),
 		tmpl:     tmpl,
 		staticFS: http.StripPrefix("/static/", http.FileServer(http.FS(subStatic))),
@@ -105,7 +133,13 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /settings", s.handleSettingsPage)
 	mux.HandleFunc("POST /ui/tokens", s.handleCreateToken)
 	mux.HandleFunc("POST /ui/tokens/{id}/revoke", s.handleRevokeToken)
+	mux.HandleFunc("GET /ui/conversations", s.handleSidebarSearch)
 	mux.HandleFunc("POST /ui/conversations", s.handleCreateConversation)
+	mux.HandleFunc("POST /ui/conversations/{id}/rename", s.handleRenameConversation)
+	mux.HandleFunc("POST /ui/conversations/{id}/archive", s.handleArchiveConversation)
+	mux.HandleFunc("POST /ui/conversations/{id}/delete", s.handleDeleteConversation)
+	mux.HandleFunc("GET /ui/conversations/{id}/messages", s.handleOlderMessages)
+	mux.HandleFunc("GET /ui/conversations/{id}/messages/{msg_id}/steps", s.handleMessageStepsHTML)
 	mux.HandleFunc("POST /ui/conversations/{id}/messages", s.handlePostMessage)
 	mux.HandleFunc("POST /ui/conversations/{id}/abort", s.handleAbort)
 	mux.HandleFunc("GET /ui/events", s.handleUIEvents)
@@ -170,10 +204,17 @@ func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	msgs, err := s.chat.ListMessages(r.Context(), member, convID, store.MessageListOptions{Limit: 200})
+	page, err := s.chat.ListMessagesPage(r.Context(), member, convID, store.MessageListOptions{Limit: s.pageSize})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
+	}
+	loader := historyLoaderData{
+		ConversationID: convID,
+		HasMore:        page.HasMore,
+	}
+	if page.HasMore && len(page.Messages) > 0 {
+		loader.NextBefore = page.Messages[0].ID
 	}
 
 	s.renderPage(w, pageData{
@@ -181,7 +222,8 @@ func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) 
 		OIDCEnabled:   s.oidcEnabled(),
 		Conversations: convs,
 		Active:        &active,
-		Messages:      s.toMessageViews(msgs),
+		Messages:      s.toMessageViews(page.Messages),
+		HistoryLoader: loader,
 		IsStreaming:   s.chat.IsStreaming(convID),
 		SlashCommands: s.chat.SlashMenuCommands(r.Context(), member, convID),
 	})
@@ -285,6 +327,235 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/settings", http.StatusSeeOther)
+}
+
+func (s *Server) handleSidebarSearch(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	archived := strings.TrimSpace(r.URL.Query().Get("archived"))
+	activeID := strings.TrimSpace(r.URL.Query().Get("active_id"))
+
+	// Searching from the sidebar includes archived Conversations unless the caller
+	// explicitly filtered archived=false or archived=true.
+	if archived == "" {
+		if q != "" {
+			archived = "all"
+		} else {
+			archived = "false"
+		}
+	}
+
+	convs, err := s.chat.ListConversations(r.Context(), member, store.ConversationListOptions{
+		Query:    q,
+		Archived: archived,
+	})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(s.renderSidebarItemsHTML(convs, activeID)))
+}
+
+func (s *Server) handleRenameConversation(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	convID := r.PathValue("id")
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form data", http.StatusBadRequest)
+		return
+	}
+	title := r.FormValue("title")
+	conv, err := s.chat.UpdateConversation(r.Context(), member, convID, &title, nil)
+	if err != nil {
+		if errors.Is(err, chat.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		if errors.Is(err, chat.ErrInvalidInput) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if r.Header.Get("HX-Request") == "" {
+		http.Redirect(w, r, "/c/"+convID, http.StatusSeeOther)
+		return
+	}
+	convs, _ := s.chat.ListConversations(r.Context(), member, store.ConversationListOptions{})
+	var out strings.Builder
+	out.WriteString(fmt.Sprintf(`<hx-partial hx-target="#conversation-title" hx-swap="innerHTML">%s</hx-partial>`, template.HTMLEscapeString(conv.Title)))
+	out.WriteString(`<hx-partial hx-target="#sidebar-list" hx-swap="innerHTML">`)
+	out.WriteString(s.renderSidebarItemsHTML(convs, convID))
+	out.WriteString(`</hx-partial>`)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(out.String()))
+}
+
+func (s *Server) handleArchiveConversation(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	convID := r.PathValue("id")
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form data", http.StatusBadRequest)
+		return
+	}
+	archived := strings.EqualFold(strings.TrimSpace(r.FormValue("archived")), "true")
+	conv, err := s.chat.UpdateConversation(r.Context(), member, convID, nil, &archived)
+	if err != nil {
+		if errors.Is(err, chat.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		if errors.Is(err, chat.ErrForbidden) {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if r.Header.Get("HX-Request") == "" {
+		http.Redirect(w, r, "/c/"+convID, http.StatusSeeOther)
+		return
+	}
+	convs, _ := s.chat.ListConversations(r.Context(), member, store.ConversationListOptions{})
+	var out strings.Builder
+	out.WriteString(`<hx-partial hx-target="#sidebar-list" hx-swap="innerHTML">`)
+	out.WriteString(s.renderSidebarItemsHTML(convs, convID))
+	out.WriteString(`</hx-partial>`)
+	out.WriteString(s.renderArchiveControlPartial(conv))
+	out.WriteString(s.renderArchivedBannerPartial(conv))
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(out.String()))
+}
+
+func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	convID := r.PathValue("id")
+	if err := s.chat.DeleteConversation(r.Context(), member, convID); err != nil {
+		if errors.Is(err, chat.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		if errors.Is(err, chat.ErrForbidden) {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if r.Header.Get("HX-Request") != "" {
+		w.Header().Set("HX-Redirect", "/")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) handleOlderMessages(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	convID := r.PathValue("id")
+	before, err := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("before")), 10, 64)
+	if err != nil || before <= 0 {
+		http.Error(w, "before must be a positive integer", http.StatusBadRequest)
+		return
+	}
+	limit := s.pageSize
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+
+	page, err := s.chat.ListMessagesPage(r.Context(), member, convID, store.MessageListOptions{
+		BeforeID: before,
+		Limit:    limit,
+	})
+	if err != nil {
+		if errors.Is(err, chat.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	var out strings.Builder
+	if page.HasMore && len(page.Messages) > 0 {
+		out.WriteString(s.renderHistoryLoaderHTML(historyLoaderData{
+			ConversationID: convID,
+			HasMore:        true,
+			NextBefore:     page.Messages[0].ID,
+		}))
+	}
+	for _, m := range page.Messages {
+		out.WriteString(s.renderMessageHTML(m))
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(out.String()))
+}
+
+func (s *Server) handleMessageStepsHTML(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	convID := r.PathValue("id")
+	msgID, err := strconv.ParseInt(r.PathValue("msg_id"), 10, 64)
+	if err != nil || msgID <= 0 {
+		http.Error(w, "invalid message id", http.StatusBadRequest)
+		return
+	}
+	steps, err := s.chat.MessageSteps(r.Context(), member, convID, msgID)
+	if err != nil {
+		if errors.Is(err, chat.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	views := make([]stepView, 0, len(steps))
+	for _, st := range steps {
+		var inputJSON string
+		if st.Input != nil {
+			if b, err := json.MarshalIndent(st.Input, "", "  "); err == nil {
+				inputJSON = string(b)
+			}
+		}
+		views = append(views, stepView{
+			Kind:      st.Kind,
+			Text:      st.Text,
+			ToolName:  st.ToolName,
+			InputJSON: inputJSON,
+			Output:    st.Output,
+			IsError:   st.IsError,
+			Timestamp: st.Timestamp,
+		})
+	}
+
+	var buf bytes.Buffer
+	if err := s.tmpl.ExecuteTemplate(&buf, "message_steps", views); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = buf.WriteTo(w)
 }
 
 func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request) {
@@ -610,6 +881,8 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 				if evt.ConversationID == activeConvID {
 					if conv, ok := evt.Data.(store.Conversation); ok {
 						out.WriteString(fmt.Sprintf(`<hx-partial hx-target="#conversation-title" hx-swap="innerHTML">%s</hx-partial>`, template.HTMLEscapeString(conv.Title)))
+						out.WriteString(s.renderArchiveControlPartial(conv))
+						out.WriteString(s.renderArchivedBannerPartial(conv))
 					}
 				}
 				writeSSEHTML(w, rc, evt.ID, out.String())
@@ -626,12 +899,19 @@ func (s *Server) renderResyncPartials(ctx context.Context, member, activeConvID 
 		out.WriteString(`</hx-partial>`)
 	}
 	if activeConvID != "" {
-		if msgs, err := s.chat.ListMessages(ctx, member, activeConvID, store.MessageListOptions{Limit: 200}); err == nil {
+		if page, err := s.chat.ListMessagesPage(ctx, member, activeConvID, store.MessageListOptions{Limit: s.pageSize}); err == nil {
 			out.WriteString(`<hx-partial hx-target="#stream-finished" hx-swap="innerHTML"></hx-partial>`)
 			out.WriteString(`<hx-partial hx-target="#stream-trailing" hx-swap="innerHTML"></hx-partial>`)
 			out.WriteString(`<hx-partial hx-target="#stream-status" hx-swap="innerHTML"></hx-partial>`)
 			out.WriteString(`<hx-partial hx-target="#message-list" hx-swap="innerHTML">`)
-			for _, m := range msgs {
+			if page.HasMore && len(page.Messages) > 0 {
+				out.WriteString(s.renderHistoryLoaderHTML(historyLoaderData{
+					ConversationID: activeConvID,
+					HasMore:        true,
+					NextBefore:     page.Messages[0].ID,
+				}))
+			}
+			for _, m := range page.Messages {
 				out.WriteString(s.renderMessageHTML(m))
 			}
 			out.WriteString(`</hx-partial>`)
@@ -667,12 +947,13 @@ func (s *Server) toMessageView(m store.Message) messageView {
 	var summary *agent.ToolSummary
 	if m.ToolSummaryJSON != nil && *m.ToolSummaryJSON != "" {
 		var ts agent.ToolSummary
-		if err := json.Unmarshal([]byte(*m.ToolSummaryJSON), &ts); err == nil && ts.Count > 0 {
+		if err := json.Unmarshal([]byte(*m.ToolSummaryJSON), &ts); err == nil && (ts.Count > 0 || ts.HasThinking) {
 			summary = &ts
 		}
 	}
 	return messageView{
 		ID:                m.ID,
+		ConversationID:    m.ConversationID,
 		SenderKind:        m.SenderKind,
 		SenderDisplayName: m.SenderDisplayName,
 		CreatedAt:         m.CreatedAt,
@@ -685,6 +966,24 @@ func (s *Server) renderMessageHTML(m store.Message) string {
 	var buf bytes.Buffer
 	_ = s.tmpl.ExecuteTemplate(&buf, "message", s.toMessageView(m))
 	return buf.String()
+}
+
+func (s *Server) renderHistoryLoaderHTML(data historyLoaderData) string {
+	var buf bytes.Buffer
+	_ = s.tmpl.ExecuteTemplate(&buf, "history_loader", data)
+	return buf.String()
+}
+
+func (s *Server) renderArchiveControlPartial(conv store.Conversation) string {
+	var buf bytes.Buffer
+	_ = s.tmpl.ExecuteTemplate(&buf, "archive_control", conv)
+	return `<hx-partial hx-target="#archive-control" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
+}
+
+func (s *Server) renderArchivedBannerPartial(conv store.Conversation) string {
+	var buf bytes.Buffer
+	_ = s.tmpl.ExecuteTemplate(&buf, "archived_banner", conv)
+	return `<hx-partial hx-target="#archived-banner" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
 }
 
 func (s *Server) renderSidebarItemsHTML(convs []store.Conversation, activeID string) string {
