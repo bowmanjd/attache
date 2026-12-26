@@ -29,22 +29,25 @@ func MemberFromContext(ctx context.Context) (string, bool) {
 }
 
 type Options struct {
-	DevMember string
-	Chat      *chat.Service
-	Hub       *events.Hub
+	DevMember      string
+	Chat           *chat.Service
+	Hub            *events.Hub
+	AgentCallbacks AgentCallbackTracker
 }
 
 type Server struct {
-	devMember string
-	chat      *chat.Service
-	hub       *events.Hub
+	devMember      string
+	chat           *chat.Service
+	hub            *events.Hub
+	agentCallbacks AgentCallbackTracker
 }
 
 func New(opts Options) *Server {
 	return &Server{
-		devMember: strings.TrimSpace(opts.DevMember),
-		chat:      opts.Chat,
-		hub:       opts.Hub,
+		devMember:      strings.TrimSpace(opts.DevMember),
+		chat:           opts.Chat,
+		hub:            opts.Hub,
+		agentCallbacks: opts.AgentCallbacks,
 	}
 }
 
@@ -89,6 +92,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/conversations/{id}/abort", s.handleAbort)
 	mux.HandleFunc("POST /api/v1/conversations/{id}/compact", s.handleCompact)
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
+	s.registerInternalAgentRoutes(mux)
 }
 
 func (s *Server) requireMember(w http.ResponseWriter, r *http.Request) (string, bool) {
