@@ -81,6 +81,11 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/conversations/{id}/messages", s.handleCreateMessage)
 	mux.HandleFunc("POST /api/v1/conversations/{id}/abort", s.handleAbort)
 	mux.HandleFunc("POST /api/v1/conversations/{id}/compact", s.handleCompact)
+	mux.HandleFunc("POST /api/v1/conversations/{id}/read", s.handleMarkRead)
+	mux.HandleFunc("POST /api/v1/conversations/{id}/participants", s.handleAddParticipants)
+	mux.HandleFunc("DELETE /api/v1/conversations/{id}/participants/me", s.handleLeaveConversation)
+	mux.HandleFunc("DELETE /api/v1/conversations/{id}/participants/{member}", s.handleRemoveParticipant)
+	mux.HandleFunc("POST /api/v1/presence", s.handlePresence)
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 	s.registerInternalAgentRoutes(mux)
 }
@@ -375,14 +380,21 @@ func (s *Server) handlePatchConversation(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		Title    *string `json:"title"`
-		Archived *bool   `json:"archived"`
+		Title          *string `json:"title"`
+		Archived       *bool   `json:"archived"`
+		GroupReplyMode *string `json:"group_reply_mode"`
+		Owner          *string `json:"owner"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
 		return
 	}
-	conv, err := s.chat.UpdateConversation(r.Context(), member, r.PathValue("id"), req.Title, req.Archived)
+	conv, err := s.chat.UpdateConversationFields(r.Context(), member, r.PathValue("id"), chat.ConversationPatch{
+		Title:          req.Title,
+		Archived:       req.Archived,
+		GroupReplyMode: req.GroupReplyMode,
+		Owner:          req.Owner,
+	})
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -570,6 +582,128 @@ func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"compacted": true})
 }
 
+func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		LastReadMessageID int64 `json:"last_read_message_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
+		return
+	}
+	convID := r.PathValue("id")
+	effective, unread, err := s.chat.MarkConversationRead(r.Context(), member, convID, req.LastReadMessageID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"conversation_id":      convID,
+		"last_read_message_id": effective,
+		"unread_count":         unread,
+	})
+}
+
+func (s *Server) handleAddParticipants(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Members []string `json:"members"`
+		Member  string   `json:"member"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
+		return
+	}
+	members := append([]string(nil), req.Members...)
+	if strings.TrimSpace(req.Member) != "" {
+		members = append(members, req.Member)
+	}
+	conv, added, err := s.chat.AddParticipants(r.Context(), member, r.PathValue("id"), members)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		store.Conversation
+		Added []string `json:"added,omitempty"`
+	}{
+		Conversation: conv,
+		Added:        added,
+	})
+}
+
+func (s *Server) handleLeaveConversation(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	if err := s.chat.LeaveConversation(r.Context(), member, r.PathValue("id")); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleRemoveParticipant(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	conv, err := s.chat.RemoveParticipant(r.Context(), member, r.PathValue("id"), r.PathValue("member"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, conv)
+}
+
+func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		StreamID       string `json:"stream_id"`
+		ConversationID string `json:"conversation_id"`
+		Visible        bool   `json:"visible"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
+		return
+	}
+	if strings.TrimSpace(req.StreamID) == "" {
+		WriteError(w, http.StatusBadRequest, "invalid_input", "stream_id is required", nil)
+		return
+	}
+	convID := strings.TrimSpace(req.ConversationID)
+	if convID != "" {
+		if _, err := s.chat.GetConversation(r.Context(), member, convID); err != nil {
+			writeServiceError(w, err)
+			return
+		}
+	}
+	if err := s.hub.UpdatePresence(req.StreamID, member, convID, req.Visible); err != nil {
+		if errors.Is(err, events.ErrStreamNotFound) {
+			WriteError(w, http.StatusNotFound, "not_found", "active stream not found", nil)
+			return
+		}
+		WriteError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stream_id":       req.StreamID,
+		"conversation_id": convID,
+		"visible":         req.Visible,
+		"members":         s.hub.PresentMembers(convID),
+	})
+}
+
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.requirePrincipal(w, r)
 	if !ok {
@@ -600,10 +734,14 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		visible := parseVisibleParam(q.Get("visible"), convID != "")
 		sub = s.hub.Subscribe(r.Context(), p.MemberID, events.SubscribeOptions{
-			ConversationID: convID,
-			Mode:           mode,
-			LastEventID:    r.Header.Get("Last-Event-ID"),
+			ConversationID:         convID,
+			PresenceConversationID: convID,
+			PushSubscriptionID:     strings.TrimSpace(q.Get("push_subscription_id")),
+			Visible:                visible,
+			Mode:                   mode,
+			LastEventID:            r.Header.Get("Last-Event-ID"),
 		})
 	}
 	defer sub.Close()
@@ -636,6 +774,18 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				"data":            evt.Data,
 			})
 		}
+	}
+}
+
+func parseVisibleParam(raw string, defaultVal bool) bool {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "1", "true", "yes":
+		return true
+	case "0", "false", "no":
+		return false
+	default:
+		return defaultVal
 	}
 }
 

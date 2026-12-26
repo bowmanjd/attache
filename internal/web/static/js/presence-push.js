@@ -1,4 +1,55 @@
 const banner = document.getElementById("reconnect-banner");
+let activeStreamId = "";
+
+function activeConversationId() {
+  return document.querySelector(".workspace")?.dataset.conversationId ?? "";
+}
+
+function sendPresence(visible) {
+  if (!activeStreamId) return;
+  const payload = JSON.stringify({
+    stream_id: activeStreamId,
+    conversation_id: activeConversationId(),
+    visible: Boolean(visible),
+  });
+  fetch("/ui/presence", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: payload,
+    keepalive: true,
+  }).catch(() => {
+    // Presence update failure is non-fatal; reconnect or next visibility event resyncs.
+  });
+}
+
+function handleConnectedPayload(raw) {
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.stream_id) {
+      activeStreamId = parsed.stream_id;
+      if (document.hidden) {
+        sendPresence(false);
+      }
+    }
+  } catch {
+    // Ignore malformed payload.
+  }
+}
+
+document.addEventListener("connected", (e) => {
+  handleConnectedPayload(e.detail?.data);
+});
+
+document.addEventListener("htmx:sse:after:message", (e) => {
+  if (e.detail?.message?.event === "connected") {
+    handleConnectedPayload(e.detail.message.data);
+  }
+});
+
+document.addEventListener("visibilitychange", () => {
+  sendPresence(!document.hidden);
+});
 
 document.addEventListener("htmx:sse:error", () => {
   if (banner) banner.hidden = false;

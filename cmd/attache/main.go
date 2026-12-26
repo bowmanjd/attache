@@ -363,6 +363,7 @@ func runServe(args []string, stderr io.Writer) error {
 
 	select {
 	case err := <-errCh:
+		hub.Close()
 		chatSvc.Close()
 		_ = mgr.Shutdown(context.Background())
 		return err
@@ -370,6 +371,7 @@ func runServe(args []string, stderr io.Writer) error {
 		slog.Info("shutting down Attaché")
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		hub.Close()
 		chatSvc.Close()
 		_ = mgr.Shutdown(shutCtx)
 		_ = srv.Shutdown(shutCtx)

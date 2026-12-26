@@ -44,6 +44,8 @@ type Conversation struct {
 	UpdatedAt          string   `json:"updated_at"`
 	Participants       []string `json:"participants,omitempty"`
 	LastMessagePreview string   `json:"last_message_preview,omitempty"`
+	UnreadCount        int      `json:"unread_count"`
+	LastReadMessageID  *int64   `json:"last_read_message_id,omitempty"`
 }
 
 type Message struct {
@@ -300,6 +302,215 @@ func (s *Store) IsParticipant(ctx context.Context, conversationID, memberID stri
 	return true, nil
 }
 
+func (s *Store) AddParticipants(ctx context.Context, conversationID string, memberIDs []string, addedBy string) ([]string, error) {
+	now := NowRFC3339()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var added []string
+	seen := make(map[string]struct{}, len(memberIDs))
+	for _, raw := range memberIDs {
+		m := strings.TrimSpace(raw)
+		if m == "" {
+			continue
+		}
+		if _, dup := seen[m]; dup {
+			continue
+		}
+		seen[m] = struct{}{}
+		res, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO participants (conversation_id, member_id, added_by, added_at)
+			VALUES (?, ?, ?, ?)`,
+			conversationID, m, nullString(addedBy), now,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("add participant %q: %w", m, err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			added = append(added, m)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return added, nil
+}
+
+func (s *Store) RemoveParticipant(ctx context.Context, conversationID, memberID string) error {
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM participants WHERE conversation_id = ? AND member_id = ?`,
+		conversationID, memberID,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) SetConversationGroupReplyMode(ctx context.Context, conversationID, mode string) error {
+	now := NowRFC3339()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE conversations SET group_reply_mode = ?, updated_at = ?
+		WHERE id = ?`, mode, now, conversationID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) UnreadCountForMember(ctx context.Context, conversationID, memberID string) (int, *int64, error) {
+	var lastRead sql.NullInt64
+	var unread int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT p.last_read_message_id,
+		       (SELECT COUNT(*) FROM messages m
+		        WHERE m.conversation_id = p.conversation_id
+		          AND m.id > COALESCE(p.last_read_message_id, 0)
+		          AND NOT (m.sender_kind = 'member' AND m.sender_id = p.member_id))
+		FROM participants p
+		WHERE p.conversation_id = ? AND p.member_id = ?`,
+		conversationID, memberID,
+	).Scan(&lastRead, &unread)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil, ErrNotFound
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	var lastReadPtr *int64
+	if lastRead.Valid {
+		v := lastRead.Int64
+		lastReadPtr = &v
+	}
+	return unread, lastReadPtr, nil
+}
+
+func (s *Store) MarkConversationRead(ctx context.Context, conversationID, memberID string, lastReadMessageID int64) (int64, int, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE participants
+		SET last_read_message_id = CASE
+			WHEN last_read_message_id IS NULL OR last_read_message_id < ? THEN ?
+			ELSE last_read_message_id
+		END
+		WHERE conversation_id = ? AND member_id = ?`,
+		lastReadMessageID, lastReadMessageID, conversationID, memberID,
+	)
+	if err != nil {
+		return 0, 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return 0, 0, ErrNotFound
+	}
+	unread, cur, err := s.UnreadCountForMember(ctx, conversationID, memberID)
+	if err != nil {
+		return 0, 0, err
+	}
+	var effective int64
+	if cur != nil {
+		effective = *cur
+	}
+	return effective, unread, nil
+}
+
+func (s *Store) LatestMessageID(ctx context.Context, conversationID string) (int64, error) {
+	var maxID sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT MAX(id) FROM messages WHERE conversation_id = ?`, conversationID,
+	).Scan(&maxID)
+	if err != nil {
+		return 0, err
+	}
+	if !maxID.Valid {
+		return 0, nil
+	}
+	return maxID.Int64, nil
+}
+
+func (s *Store) ListUnsentMessages(ctx context.Context, conversationID string) ([]Message, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, conversation_id, sender_kind, sender_id, sender_display_name,
+		       body_markdown, tool_summary_json, event_kind, sent_to_agent,
+		       source_platform, source_external_user_id, source_message_id, created_at
+		FROM messages
+		WHERE conversation_id = ? AND sent_to_agent = 0
+		ORDER BY id ASC`, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var msgs []Message
+	for rows.Next() {
+		msg, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		msgs = append(msgs, msg)
+	}
+	return msgs, rows.Err()
+}
+
+func (s *Store) MarkMessagesSentToAgent(ctx context.Context, conversationID string, messageIDs []int64) error {
+	if len(messageIDs) == 0 {
+		return nil
+	}
+	placeholders := make([]string, len(messageIDs))
+	args := make([]any, 0, len(messageIDs)+1)
+	args = append(args, conversationID)
+	for i, id := range messageIDs {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	query := `UPDATE messages SET sent_to_agent = 1 WHERE conversation_id = ? AND id IN (` + strings.Join(placeholders, ",") + `)`
+	_, err := s.db.ExecContext(ctx, query, args...)
+	return err
+}
+
+func (s *Store) ListMemberSentMessages(ctx context.Context, conversationID, memberID string, limit int) ([]string, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT body_markdown FROM messages
+		WHERE conversation_id = ? AND sender_kind = 'member' AND sender_id = ?
+		ORDER BY id DESC
+		LIMIT ?`, conversationID, memberID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var body string
+		if err := rows.Scan(&body); err != nil {
+			return nil, err
+		}
+		out = append(out, body)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Reverse to chronological order (oldest first, newest last).
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}
+
 func (s *Store) ListConversations(ctx context.Context, memberID string, opts ConversationListOptions) ([]Conversation, error) {
 	limit := opts.Limit
 	if limit <= 0 || limit > 200 {
@@ -347,7 +558,12 @@ func (s *Store) ListConversations(ctx context.Context, memberID string, opts Con
 		SELECT c.id, c.owner, c.title, c.title_source, c.origin, c.voice_satellite_id,
 		       c.agent_file_path, c.model_override, c.thinking_level, c.group_reply_mode,
 		       c.archived_at, c.created_at, c.updated_at,
-		       COALESCE((SELECT m.body_markdown FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1), '')
+		       COALESCE((SELECT m.body_markdown FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1), ''),
+		       p.last_read_message_id,
+		       (SELECT COUNT(*) FROM messages m
+		        WHERE m.conversation_id = c.id
+		          AND m.id > COALESCE(p.last_read_message_id, 0)
+		          AND NOT (m.sender_kind = 'member' AND m.sender_id = p.member_id))
 		FROM conversations c
 		JOIN participants p ON p.conversation_id = c.id
 		WHERE ` + strings.Join(where, " AND ") + `
@@ -364,12 +580,19 @@ func (s *Store) ListConversations(ctx context.Context, memberID string, opts Con
 	var convs []Conversation
 	for rows.Next() {
 		var preview string
-		conv, err := scanConversationWithPreview(rows, &preview)
+		var lastRead sql.NullInt64
+		var unread int
+		conv, err := scanConversationWithUnread(rows, &preview, &lastRead, &unread)
 		if err != nil {
 			return nil, err
 		}
 		if preview != "" {
 			conv.LastMessagePreview = truncatePreview(preview, 120)
+		}
+		conv.UnreadCount = unread
+		if lastRead.Valid {
+			v := lastRead.Int64
+			conv.LastReadMessageID = &v
 		}
 		convs = append(convs, conv)
 	}
@@ -527,6 +750,21 @@ func (s *Store) CreateMessage(ctx context.Context, p CreateMessageParams) (Messa
 		now, p.ConversationID,
 	); err != nil {
 		return Message{}, err
+	}
+
+	// Sending a message advances that sender's own read cursor to at least the new message.
+	if p.SenderKind == "member" && p.SenderID != "" {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE participants
+			SET last_read_message_id = CASE
+				WHEN last_read_message_id IS NULL OR last_read_message_id < ? THEN ?
+				ELSE last_read_message_id
+			END
+			WHERE conversation_id = ? AND member_id = ?`,
+			msgID, msgID, p.ConversationID, p.SenderID,
+		); err != nil {
+			return Message{}, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -758,6 +996,32 @@ func scanConversationWithPreview(r rowScanner, preview *string) (Conversation, e
 		&c.ID, &c.Owner, &c.Title, &c.TitleSource, &c.Origin,
 		&voiceSat, &agentFile, &modelOverride, &c.ThinkingLevel,
 		&c.GroupReplyMode, &archivedAt, &c.CreatedAt, &c.UpdatedAt, preview,
+	)
+	if err != nil {
+		return Conversation{}, err
+	}
+	if voiceSat.Valid {
+		c.VoiceSatelliteID = &voiceSat.String
+	}
+	if agentFile.Valid {
+		c.AgentFilePath = &agentFile.String
+	}
+	if modelOverride.Valid {
+		c.ModelOverride = &modelOverride.String
+	}
+	if archivedAt.Valid {
+		c.ArchivedAt = &archivedAt.String
+	}
+	return c, nil
+}
+
+func scanConversationWithUnread(r rowScanner, preview *string, lastRead *sql.NullInt64, unread *int) (Conversation, error) {
+	var c Conversation
+	var voiceSat, agentFile, modelOverride, archivedAt sql.NullString
+	err := r.Scan(
+		&c.ID, &c.Owner, &c.Title, &c.TitleSource, &c.Origin,
+		&voiceSat, &agentFile, &modelOverride, &c.ThinkingLevel,
+		&c.GroupReplyMode, &archivedAt, &c.CreatedAt, &c.UpdatedAt, preview, lastRead, unread,
 	)
 	if err != nil {
 		return Conversation{}, err

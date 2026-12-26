@@ -18,9 +18,15 @@
     <aside class="sidebar" aria-label="Conversations">
       <header>
         <h1>Attaché</h1>
-        <form method="post" action="/ui/conversations" hx-post="/ui/conversations">
-          <button type="submit" data-variant="primary">New</button>
-        </form>
+        <div class="actions">
+          <form method="post" action="/ui/conversations" hx-post="/ui/conversations">
+            <button type="submit" data-variant="primary">New</button>
+          </form>
+          <form method="post" action="/ui/conversations" hx-post="/ui/conversations">
+            <input type="hidden" name="owner" value="household">
+            <button type="submit">Household</button>
+          </form>
+        </div>
       </header>
       <form class="sidebar-search" method="get" action="/ui/conversations" hx-get="/ui/conversations" hx-target="#sidebar-list" hx-swap="innerHTML" hx-trigger="input changed delay:200ms from:input[type=search], change from:input[type=checkbox], submit">
         <input type="hidden" name="active_id" value="{{activeID .Active}}">
@@ -37,15 +43,17 @@
       </nav>
     </aside>
 
-    <main class="workspace"{{if .Active}} hx-sse:connect="/ui/events?conversation_id={{.Active.ID}}" hx-swap="none"{{else}} hx-sse:connect="/ui/events" hx-swap="none"{{end}}>
+    <main class="workspace"{{if .Active}} data-conversation-id="{{.Active.ID}}" hx-sse:connect="/ui/events?conversation_id={{.Active.ID}}&visible=1" hx-config='{"sse":{"pauseOnBackground":false}}' hx-swap="none"{{else}} hx-sse:connect="/ui/events" hx-config='{"sse":{"pauseOnBackground":false}}' hx-swap="none"{{end}}>
       <header class="topbar">
         <button type="button" class="drawer-toggle" data-drawer-toggle aria-label="Toggle Conversations">Menu</button>
         <h2 id="conversation-title">{{if .Active}}{{.Active.Title}}{{else}}Welcome{{end}}</h2>
         {{if .Active}}
         <div class="actions">
+          {{template "group_mode_control" .Active}}
+          <button type="button" data-dialog-open="participants-dialog">Participants</button>
           <button type="button" data-dialog-open="rename-dialog">Rename</button>
-          {{template "archive_control" .Active}}
-          <button type="button" data-variant="danger" data-dialog-open="delete-dialog">Delete</button>
+          {{if .CanArchive}}{{template "archive_control" .Active}}{{end}}
+          {{if .CanDelete}}<button type="button" data-variant="danger" data-dialog-open="delete-dialog">Delete</button>{{end}}
         </div>
         {{end}}
         <nav class="topbar-actions" aria-label="Account">
@@ -61,6 +69,7 @@
 
       <p id="reconnect-banner" class="banner" data-variant="warning" role="status" hidden>Reconnecting to Attaché…</p>
       {{if .Active}}
+        {{template "presence_bar" .PresenceBar}}
         {{template "archived_banner" .Active}}
       {{end}}
 
@@ -85,6 +94,7 @@
       <footer class="composer-bar">
         <attache-composer>
           <p id="composer-error" class="banner" data-variant="danger" hidden></p>
+          {{template "mention_menu" .MentionTargets}}
           <ul class="slash-menu" role="listbox" aria-label="Slash commands" hidden>
             {{range .SlashCommands}}
             <li>
@@ -95,8 +105,11 @@
             </li>
             {{end}}
           </ul>
+          <ol class="sent-history" hidden>
+            {{range .SentHistory}}<li>{{.}}</li>{{end}}
+          </ol>
           <form method="post" action="/ui/conversations/{{.Active.ID}}/messages" hx-post="/ui/conversations/{{.Active.ID}}/messages" hx-swap="none">
-            <textarea name="body" placeholder="Message Atty or type / for commands…" rows="2" required></textarea>
+            <textarea name="body" placeholder="Message Atty, @mention, or type / for commands…" rows="2" required></textarea>
             <div class="toolbar">
               <button id="stop-button" type="button" data-variant="danger" hx-post="/ui/conversations/{{.Active.ID}}/abort" hx-swap="none"{{if not .IsStreaming}} hidden{{end}}>Stop</button>
               <button type="submit" data-variant="primary">Send</button>
@@ -104,6 +117,10 @@
           </form>
         </attache-composer>
       </footer>
+
+      <dialog id="participants-dialog" class="modal" aria-labelledby="participants-dialog-title">
+        {{template "participants_panel" .ParticipantsPanel}}
+      </dialog>
 
       <dialog id="rename-dialog" class="modal" aria-labelledby="rename-dialog-title">
         <form method="post" action="/ui/conversations/{{.Active.ID}}/rename" hx-post="/ui/conversations/{{.Active.ID}}/rename" hx-swap="none" data-dialog-close-on-submit>
