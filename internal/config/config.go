@@ -17,6 +17,7 @@ const (
 	DefaultAttachmentMaxBytes = 20 * 1024 * 1024
 	DefaultAttachmentPurgeAge = 24 * time.Hour
 	DefaultDriveExpiry        = 5 * time.Minute
+	DefaultBrowserKeepAlive   = 60 * time.Second
 	DefaultVoiceSwapDelay     = 3 * time.Second
 	DefaultVoiceSpillTimeout  = 60 * time.Second
 	DefaultVoiceBusyCooldown  = 30 * time.Second
@@ -199,14 +200,22 @@ type VoiceConfig struct {
 
 type BrowserConfig struct {
 	AccessKeyEnv          string                          `json:"access_key_env,omitempty"`
+	AccessKey             string                          `json:"access_key,omitempty"`
 	DriveDisconnectExpiry Duration                        `json:"drive_disconnect_expiry,omitempty"`
+	KeepAliveInterval     Duration                        `json:"keep_alive_interval,omitempty"`
+	RestURLTemplate       string                          `json:"rest_url_template,omitempty"`
+	BasePort              int                             `json:"base_port,omitempty"`
+	VNCSocketTemplate     string                          `json:"vnc_socket_template,omitempty"`
 	Profiles              map[string]BrowserProfileConfig `json:"profiles,omitempty"`
 }
 
 type BrowserProfileConfig struct {
-	RestURL   string `json:"rest_url"`
-	VNCSocket string `json:"vnc_socket"`
-	UserID    string `json:"user_id"`
+	RestURL     string `json:"rest_url,omitempty"`
+	VNCSocket   string `json:"vnc_socket,omitempty"`
+	VNCTCPAddr  string `json:"vnc_tcp_addr,omitempty"`
+	VNCPassword string `json:"vnc_password,omitempty"`
+	UserID      string `json:"user_id,omitempty"`
+	AccessKey   string `json:"access_key,omitempty"`
 }
 
 type HomeAssistantConfig struct {
@@ -253,6 +262,7 @@ func Default() *Config {
 		Browser: BrowserConfig{
 			AccessKeyEnv:          "CAMOFOX_ACCESS_KEY",
 			DriveDisconnectExpiry: Duration{Duration: DefaultDriveExpiry},
+			KeepAliveInterval:     Duration{Duration: DefaultBrowserKeepAlive},
 		},
 		WebSearch: WebSearchConfig{
 			Mode: "tavily",
@@ -316,8 +326,14 @@ func (c *Config) applyDefaults() {
 	if c.Voice.BusyCooldown.Duration <= 0 {
 		c.Voice.BusyCooldown.Duration = DefaultVoiceBusyCooldown
 	}
+	if strings.TrimSpace(c.Browser.AccessKeyEnv) == "" {
+		c.Browser.AccessKeyEnv = "CAMOFOX_ACCESS_KEY"
+	}
 	if c.Browser.DriveDisconnectExpiry.Duration <= 0 {
 		c.Browser.DriveDisconnectExpiry.Duration = DefaultDriveExpiry
+	}
+	if c.Browser.KeepAliveInterval.Duration <= 0 {
+		c.Browser.KeepAliveInterval.Duration = DefaultBrowserKeepAlive
 	}
 	if strings.TrimSpace(c.WebSearch.Mode) == "" {
 		c.WebSearch.Mode = "tavily"

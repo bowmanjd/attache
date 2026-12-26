@@ -284,6 +284,11 @@
   </ul>
   {{end}}
   {{if .BodyHTML}}<div class="markdown">{{.BodyHTML}}</div>{{end}}
+  {{if and (eq .EventKind "browser_help_request") .BrowserProfile}}
+  <footer class="toolbar">
+    <button type="button" data-variant="primary" data-browser-drive="{{.BrowserProfile}}" data-conversation-id="{{.ConversationID}}">Drive the browser</button>
+  </footer>
+  {{end}}
 </article>
 {{end}}
 

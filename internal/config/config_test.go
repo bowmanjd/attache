@@ -238,3 +238,98 @@ func TestLoadMemberRosterRejectsHouseholdLoginAndDuplicates(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveBrowserProfilesFromRosterAndExplicitConfig(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CAMOFOX_ACCESS_KEY", "super-secret-camofox-key")
+
+	rosterJSON := `{
+		"members": [
+			{
+				"name": "alice",
+				"oidc_username": "alice-oidc",
+				"display_name": "Alice",
+				"camofox_instance": 1,
+				"camofox_user_id": "profile-alice"
+			},
+			{
+				"name": "bob",
+				"oidc_username": "bob-oidc",
+				"browser_profile": {"instance": 2, "user_id": "profile-bob"}
+			}
+		],
+		"household": {
+			"camofox_instance": 5,
+			"camofox_user_id": "profile-household"
+		}
+	}`
+	rosterPath := filepath.Join(dir, "members.json")
+	if err := os.WriteFile(rosterPath, []byte(rosterJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(dir, "attache.json")
+	cfgJSON := `{
+		"state_dir": "` + filepath.Join(dir, "state") + `",
+		"members": {"file": "` + rosterPath + `"},
+		"browser": {
+			"base_port": 9401,
+			"vnc_socket_template": "/run/camofox-{instance}/vnc.sock",
+			"profiles": {
+				"bob": {
+					"rest_url": "http://127.0.0.1:9999",
+					"vnc_tcp_addr": "127.0.0.1:5902",
+					"vnc_password": "secret"
+				}
+			}
+		}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Browser.DriveDisconnectExpiry.Duration != 5*time.Minute {
+		t.Errorf("DriveDisconnectExpiry = %v, want 5m", cfg.Browser.DriveDisconnectExpiry.Duration)
+	}
+	if cfg.Browser.KeepAliveInterval.Duration != 60*time.Second {
+		t.Errorf("KeepAliveInterval = %v, want 60s", cfg.Browser.KeepAliveInterval.Duration)
+	}
+
+	roster, err := cfg.LoadMemberRoster()
+	if err != nil {
+		t.Fatalf("LoadMemberRoster: %v", err)
+	}
+	if !cfg.HasBrowserProfiles(roster) {
+		t.Fatalf("expected HasBrowserProfiles == true")
+	}
+
+	profiles := cfg.ResolveBrowserProfiles(roster)
+	if len(profiles) != 3 {
+		t.Fatalf("len(profiles) = %d (%+v), want 3", len(profiles), profiles)
+	}
+
+	alice := profiles["alice"]
+	if alice.RestURL != "http://127.0.0.1:9401" || alice.VNCSocket != "/run/camofox-1/vnc.sock" || alice.UserID != "profile-alice" || alice.AccessKey != "super-secret-camofox-key" {
+		t.Errorf("unexpected alice profile: %+v", alice)
+	}
+
+	bob := profiles["bob"]
+	if bob.RestURL != "http://127.0.0.1:9999" || bob.VNCSocket != "/run/camofox-2/vnc.sock" || bob.VNCTCPAddr != "127.0.0.1:5902" || bob.VNCPassword != "secret" || bob.UserID != "profile-bob" || bob.AccessKey != "super-secret-camofox-key" {
+		t.Errorf("unexpected bob profile: %+v", bob)
+	}
+
+	house := profiles["household"]
+	if house.RestURL != "http://127.0.0.1:9405" || house.VNCSocket != "/run/camofox-5/vnc.sock" || house.UserID != "profile-household" || house.AccessKey != "super-secret-camofox-key" {
+		t.Errorf("unexpected household profile: %+v", house)
+	}
+
+	// Default config without profiles or roster browser entries reports disabled.
+	emptyCfg := config.Default()
+	if emptyCfg.HasBrowserProfiles(nil) {
+		t.Errorf("expected HasBrowserProfiles == false when no browser profiles configured")
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bowmanjd/attache/internal/auth"
+	"github.com/bowmanjd/attache/internal/browser"
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/models"
@@ -39,6 +40,7 @@ type Options struct {
 	Hub            *events.Hub
 	Push           *push.Service
 	Voice          *voice.Service
+	Browser        *browser.Service
 	AgentCallbacks AgentCallbackTracker
 }
 
@@ -48,6 +50,7 @@ type Server struct {
 	hub            *events.Hub
 	push           *push.Service
 	voice          *voice.Service
+	browser        *browser.Service
 	agentCallbacks AgentCallbackTracker
 }
 
@@ -69,6 +72,7 @@ func New(opts Options) *Server {
 		hub:            opts.Hub,
 		push:           pushSvc,
 		voice:          opts.Voice,
+		browser:        opts.Browser,
 		agentCallbacks: opts.AgentCallbacks,
 	}
 }
@@ -111,6 +115,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/conversations/{id}/attachments/{att_id}", s.handleGetAttachment)
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 	s.registerVoiceRoutes(mux)
+	s.registerBrowserRoutes(mux)
 	s.registerInternalAgentRoutes(mux)
 }
 

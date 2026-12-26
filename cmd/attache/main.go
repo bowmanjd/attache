@@ -19,6 +19,7 @@ import (
 	"github.com/bowmanjd/attache/extensions"
 	"github.com/bowmanjd/attache/internal/agent"
 	"github.com/bowmanjd/attache/internal/auth"
+	"github.com/bowmanjd/attache/internal/browser"
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
@@ -250,6 +251,7 @@ func runServe(args []string, stderr io.Writer) error {
 	embeddedExts, err := extensions.Materialize(filepath.Join(runtimeDir, "extensions"), extensions.Options{
 		WebSearchEnabled:     strings.TrimSpace(cfg.WebSearch.URL) != "",
 		HomeAssistantEnabled: strings.TrimSpace(cfg.HomeAssistant.URL) != "",
+		BrowserEnabled:       cfg.HasBrowserProfiles(roster),
 	})
 	if err != nil {
 		return err
@@ -343,19 +345,30 @@ func runServe(args []string, stderr io.Writer) error {
 		Hub:    hub,
 	})
 
+	browserSvc := browser.NewService(browser.Options{
+		Config:    cfg,
+		Roster:    roster,
+		Store:     st,
+		Chat:      chatSvc,
+		Hub:       hub,
+		Announcer: voiceSvc.Announcer(),
+	})
+
 	api := httpapi.New(httpapi.Options{
 		Auth:           authSvc,
 		Chat:           chatSvc,
 		Hub:            hub,
 		Push:           pushSvc,
 		Voice:          voiceSvc,
+		Browser:        browserSvc,
 		AgentCallbacks: mgr,
 	})
 	ui, err := web.New(web.Options{
-		Auth: authSvc,
-		Chat: chatSvc,
-		Hub:  hub,
-		Push: pushSvc,
+		Auth:    authSvc,
+		Chat:    chatSvc,
+		Hub:     hub,
+		Push:    pushSvc,
+		Browser: browserSvc,
 	})
 	if err != nil {
 		_ = ln.Close()
@@ -386,6 +399,7 @@ func runServe(args []string, stderr io.Writer) error {
 
 	select {
 	case err := <-errCh:
+		browserSvc.Close()
 		voiceSvc.Close()
 		hub.Close()
 		chatSvc.Close()
@@ -395,6 +409,7 @@ func runServe(args []string, stderr io.Writer) error {
 		slog.Info("shutting down Attaché")
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		browserSvc.Close()
 		voiceSvc.Close()
 		hub.Close()
 		chatSvc.Close()

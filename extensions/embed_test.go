@@ -21,16 +21,17 @@ func TestMaterializeActivatesExtensionsStrictlyFromConfig(t *testing.T) {
 		t.Fatalf("default extensions = %v, want [attache-secret-guard.ts, attache-models.ts]", paths)
 	}
 
-	// Enable web_search and home_assistant.
+	// Enable web_search, home_assistant, and browser.
 	pathsAll, err := extensions.Materialize(dir, extensions.Options{
 		WebSearchEnabled:     true,
 		HomeAssistantEnabled: true,
+		BrowserEnabled:       true,
 	})
 	if err != nil {
 		t.Fatalf("Materialize all: %v", err)
 	}
-	if len(pathsAll) != 4 {
-		t.Fatalf("got %d extensions (%v), want 4", len(pathsAll), pathsAll)
+	if len(pathsAll) != 5 {
+		t.Fatalf("got %d extensions (%v), want 5", len(pathsAll), pathsAll)
 	}
 	if filepath.Base(pathsAll[0]) != "attache-secret-guard.ts" {
 		t.Errorf("first extension = %s, want attache-secret-guard.ts first", pathsAll[0])
@@ -41,6 +42,7 @@ func TestMaterializeActivatesExtensionsStrictlyFromConfig(t *testing.T) {
 		"attache-models.ts":         false,
 		"attache-web-search.ts":     false,
 		"attache-home-assistant.ts": false,
+		"attache-browser.ts":        false,
 	}
 	for _, p := range pathsAll {
 		base := filepath.Base(p)
@@ -55,6 +57,33 @@ func TestMaterializeActivatesExtensionsStrictlyFromConfig(t *testing.T) {
 		}
 		if strings.Contains(text, "/srv/") || strings.Contains(text, "/var/lib/attache") {
 			t.Errorf("%s must not contain deployment-specific hardcoded filesystem paths", base)
+		}
+		if base == "attache-browser.ts" {
+			wantTools := []string{
+				"browser_navigate",
+				"browser_snapshot",
+				"browser_click",
+				"browser_type",
+				"browser_press",
+				"browser_select",
+				"browser_scroll",
+				"browser_back",
+				"browser_wait",
+				"browser_screenshot",
+				"browser_tabs",
+				"request_user_driven_browsing",
+			}
+			for _, tool := range wantTools {
+				if !strings.Contains(text, `"`+tool+`"`) {
+					t.Errorf("attache-browser.ts missing tool %q", tool)
+				}
+			}
+			if !strings.Contains(text, "/internal/agent/browser/request-help") {
+				t.Errorf("attache-browser.ts must call /internal/agent/browser/request-help")
+			}
+			if strings.Contains(text, "conversation_id") || strings.Contains(text, "browser_profile") {
+				t.Errorf("attache-browser.ts must not send conversation_id or browser_profile parameters")
+			}
 		}
 	}
 	for name, seen := range wantBases {
