@@ -1,0 +1,279 @@
+package events
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// All 14 Attaché SSE event types.
+const (
+	TypeConnected           = "connected"
+	TypeMessageCreated      = "message_created"
+	TypeAnswerDelta         = "answer_delta"
+	TypeAnswerStatus        = "answer_status"
+	TypeMessageCompleted    = "message_completed"
+	TypeTurnAborted         = "turn_aborted"
+	TypeTurnError           = "turn_error"
+	TypeQueueChanged        = "queue_changed"
+	TypeConversationUpdated = "conversation_updated"
+	TypeParticipantsChanged = "participants_changed"
+	TypePresenceChanged     = "presence_changed"
+	TypeSharedModelStatus   = "shared_model_status"
+	TypeBrowserStatus       = "browser_status"
+	TypeResync              = "resync"
+)
+
+const defaultRingCapacity = 2048
+const subscriberBufferSize = 128
+
+// Event is an Attaché-domain event distributed to JSON and HTML SSE clients.
+type Event struct {
+	ID             string   `json:"id,omitempty"`
+	Seq            uint64   `json:"-"`
+	Type           string   `json:"type"`
+	ConversationID string   `json:"conversation_id,omitempty"`
+	Participants   []string `json:"-"`
+	Global         bool     `json:"-"`
+	Data           any      `json:"data,omitempty"`
+}
+
+type SubscribeOptions struct {
+	ConversationID string
+	Mode           string // "" or "final" (suppresses answer_delta)
+	LastEventID    string
+}
+
+type Subscription struct {
+	StreamID string
+	Events   <-chan Event
+	closeFn  func()
+}
+
+func (s *Subscription) Close() {
+	if s != nil && s.closeFn != nil {
+		s.closeFn()
+	}
+}
+
+type subscriber struct {
+	id       string
+	memberID string
+	opts     SubscribeOptions
+	ch       chan Event
+	closed   bool
+}
+
+type Hub struct {
+	mu          sync.Mutex
+	bootID      string
+	nextSeq     uint64
+	ringCap     int
+	ring        []Event
+	subscribers map[string]*subscriber
+}
+
+func NewHub(ringCapacity int) *Hub {
+	if ringCapacity <= 0 {
+		ringCapacity = defaultRingCapacity
+	}
+	return &Hub{
+		bootID:      randomHex(6),
+		ringCap:     ringCapacity,
+		ring:        make([]Event, 0, ringCapacity),
+		subscribers: make(map[string]*subscriber),
+	}
+}
+
+func (h *Hub) BootID() string {
+	return h.bootID
+}
+
+// Publish records an event in the ring buffer with a boot-prefixed monotonic ID
+// and fans it out non-blockingly to every matching subscriber.
+func (h *Hub) Publish(evt Event) Event {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.nextSeq++
+	evt.Seq = h.nextSeq
+	evt.ID = fmt.Sprintf("%s:%d", h.bootID, evt.Seq)
+
+	if len(h.ring) == h.ringCap {
+		copy(h.ring, h.ring[1:])
+		h.ring[len(h.ring)-1] = evt
+	} else {
+		h.ring = append(h.ring, evt)
+	}
+
+	for _, sub := range h.subscribers {
+		if sub.closed || !matchesSubscriber(sub, evt) {
+			continue
+		}
+		select {
+		case sub.ch <- evt:
+		default:
+			// Slow subscriber dropped an event: try to signal resync without blocking Publish.
+			select {
+			case <-sub.ch:
+			default:
+			}
+			select {
+			case sub.ch <- Event{
+				ID:   evt.ID,
+				Type: TypeResync,
+				Data: map[string]any{"reason": "buffer_overflow"},
+			}:
+			default:
+			}
+		}
+	}
+
+	return evt
+}
+
+// Subscribe opens a new SSE subscription, replaying missed events from the ring
+// buffer when LastEventID is valid or emitting a resync event when expired/unknown.
+func (h *Hub) Subscribe(ctx context.Context, memberID string, opts SubscribeOptions) *Subscription {
+	streamID := "stream_" + randomHex(8)
+	ch := make(chan Event, subscriberBufferSize)
+	sub := &subscriber{
+		id:       streamID,
+		memberID: memberID,
+		opts:     opts,
+		ch:       ch,
+	}
+
+	h.mu.Lock()
+	var initial []Event
+	if strings.TrimSpace(opts.LastEventID) != "" {
+		replay, needResync, reason := h.replayLocked(sub, opts.LastEventID)
+		if needResync {
+			initial = []Event{{
+				ID:   h.currentIDLocked(),
+				Type: TypeResync,
+				Data: map[string]any{"reason": reason},
+			}}
+		} else {
+			initial = replay
+		}
+	}
+	h.subscribers[streamID] = sub
+	for _, e := range initial {
+		select {
+		case ch <- e:
+		default:
+			// Ring replay larger than subscriber buffer; fall back to resync.
+			discardBufferedEvents(ch)
+			ch <- Event{
+				ID:   h.currentIDLocked(),
+				Type: TypeResync,
+				Data: map[string]any{"reason": "replay_overflow"},
+			}
+			break
+		}
+	}
+	h.mu.Unlock()
+
+	var once sync.Once
+	closeFn := func() {
+		once.Do(func() {
+			h.mu.Lock()
+			if s, ok := h.subscribers[streamID]; ok {
+				s.closed = true
+				delete(h.subscribers, streamID)
+				close(s.ch)
+			}
+			h.mu.Unlock()
+		})
+	}
+
+	go func() {
+		<-ctx.Done()
+		closeFn()
+	}()
+
+	return &Subscription{
+		StreamID: streamID,
+		Events:   ch,
+		closeFn:  closeFn,
+	}
+}
+
+func (h *Hub) currentIDLocked() string {
+	return fmt.Sprintf("%s:%d", h.bootID, h.nextSeq)
+}
+
+func (h *Hub) replayLocked(sub *subscriber, lastEventID string) (events []Event, needResync bool, reason string) {
+	boot, seqStr, ok := strings.Cut(strings.TrimSpace(lastEventID), ":")
+	if !ok || boot != h.bootID {
+		return nil, true, "boot_mismatch"
+	}
+	lastSeq, err := strconv.ParseUint(seqStr, 10, 64)
+	if err != nil {
+		return nil, true, "invalid_event_id"
+	}
+	if lastSeq > h.nextSeq {
+		return nil, true, "unknown_event_id"
+	}
+	if lastSeq == h.nextSeq {
+		return nil, false, ""
+	}
+	if len(h.ring) == 0 {
+		return nil, true, "expired"
+	}
+	// If the event right after lastSeq has already been evicted, replay is incomplete.
+	oldestSeq := h.ring[0].Seq
+	if lastSeq+1 < oldestSeq {
+		return nil, true, "expired"
+	}
+
+	for _, evt := range h.ring {
+		if evt.Seq <= lastSeq {
+			continue
+		}
+		if matchesSubscriber(sub, evt) {
+			events = append(events, evt)
+		}
+	}
+	return events, false, ""
+}
+
+func matchesSubscriber(sub *subscriber, evt Event) bool {
+	if sub.opts.Mode == "final" && evt.Type == TypeAnswerDelta {
+		return false
+	}
+	if evt.Global {
+		return true
+	}
+	if sub.opts.ConversationID != "" && evt.ConversationID != "" && evt.ConversationID != sub.opts.ConversationID {
+		return false
+	}
+	if len(evt.Participants) > 0 && !slices.Contains(evt.Participants, sub.memberID) {
+		return false
+	}
+	return true
+}
+
+func discardBufferedEvents(ch chan Event) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(fmt.Sprintf("crypto/rand failed: %v", err))
+	}
+	return hex.EncodeToString(b)
+}

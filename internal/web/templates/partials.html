@@ -1,0 +1,25 @@
+{{define "sidebar_items"}}
+{{range .Conversations}}
+<li>
+  <a href="/c/{{.ID}}"{{if eq .ID $.ActiveID}} aria-current="page"{{end}}>{{.Title}}</a>
+</li>
+{{end}}
+{{end}}
+
+{{define "message"}}
+<article class="message" data-variant="{{.SenderKind}}">
+  <header>
+    <strong>{{.SenderDisplayName}}</strong>
+    <time datetime="{{.CreatedAt}}">{{.CreatedAt}}</time>
+  </header>
+  {{if .ToolSummary}}
+  <details>
+    <summary>Used {{.ToolSummary.Count}} tool{{if ne .ToolSummary.Count 1}}s{{end}}</summary>
+    <ul>
+      {{range .ToolSummary.Names}}<li>{{.}}</li>{{end}}
+    </ul>
+  </details>
+  {{end}}
+  <div class="markdown">{{.BodyHTML}}</div>
+</article>
+{{end}}

@@ -1,0 +1,65 @@
+/* Catppuccin Latte (light) / Mocha (dark) syntax highlighting for Chroma classes. */
+.chroma {
+  background-color: light-dark(#e6e9ef, #181825);
+  color: light-dark(#4c4f69, #cdd6f4);
+}
+.chroma .err { color: light-dark(#d20f39, #f38ba8); }
+.chroma .ln,
+.chroma .lnt { color: light-dark(#8c8fa1, #6c7086); }
+.chroma .hl { background-color: light-dark(#dce0e8, #313244); }
+.chroma .k,
+.chroma .kc,
+.chroma .kd,
+.chroma .kn,
+.chroma .kp,
+.chroma .kr { color: light-dark(#8839ef, #cba6f7); }
+.chroma .kt { color: light-dark(#df8e1d, #f9e2af); }
+.chroma .na { color: light-dark(#1e66f5, #89b4fa); }
+.chroma .nb,
+.chroma .bp { color: light-dark(#04a5e5, #89dceb); }
+.chroma .nc,
+.chroma .nn { color: light-dark(#df8e1d, #f9e2af); }
+.chroma .no,
+.chroma .nd { color: light-dark(#fe640b, #fab387); }
+.chroma .ne { color: light-dark(#d20f39, #f38ba8); }
+.chroma .nf,
+.chroma .fm { color: light-dark(#1e66f5, #89b4fa); }
+.chroma .nt { color: light-dark(#8839ef, #cba6f7); }
+.chroma .nv,
+.chroma .vc,
+.chroma .vg,
+.chroma .vi { color: light-dark(#dc8a78, #f5e0dc); }
+.chroma .s,
+.chroma .sa,
+.chroma .sb,
+.chroma .sc,
+.chroma .dl,
+.chroma .sd,
+.chroma .s2,
+.chroma .sh,
+.chroma .si,
+.chroma .sx,
+.chroma .s1 { color: light-dark(#40a02b, #a6e3a1); }
+.chroma .se,
+.chroma .sr,
+.chroma .ss { color: light-dark(#ea76cb, #f5c2e7); }
+.chroma .m,
+.chroma .mb,
+.chroma .mf,
+.chroma .mh,
+.chroma .mi,
+.chroma .il,
+.chroma .mo { color: light-dark(#fe640b, #fab387); }
+.chroma .o,
+.chroma .ow { color: light-dark(#04a5e5, #89dceb); }
+.chroma .p { color: light-dark(#6c6f85, #9399b2); }
+.chroma .c,
+.chroma .ch,
+.chroma .cm,
+.chroma .c1,
+.chroma .cs { color: light-dark(#7c7f93, #7f849c); font-style: italic; }
+.chroma .cp,
+.chroma .cpf { color: light-dark(#179299, #94e2d5); }
+.chroma .gd { color: light-dark(#d20f39, #f38ba8); }
+.chroma .gi { color: light-dark(#40a02b, #a6e3a1); }
+.chroma .gu { color: light-dark(#1e66f5, #89b4fa); font-weight: 600; }
