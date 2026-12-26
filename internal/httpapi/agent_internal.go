@@ -2,11 +2,13 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"strings"
 
 	"github.com/bowmanjd/attache/internal/agent"
+	"github.com/bowmanjd/attache/internal/chat"
 )
 
 const agentScopeContextKey contextKey = "attache_agent_scope"
@@ -66,6 +68,37 @@ func (s *Server) RegisterAgentRoute(mux *http.ServeMux, pattern string, handler 
 func (s *Server) registerInternalAgentRoutes(mux *http.ServeMux) {
 	s.RegisterAgentRoute(mux, "GET /internal/agent/health", s.handleAgentHealth)
 	s.RegisterAgentRoute(mux, "GET /internal/agent/context", s.handleAgentContext)
+	s.RegisterAgentRoute(mux, "GET /internal/agent/bootstrap", s.handleAgentBootstrap)
+	s.RegisterAgentRoute(mux, "POST /internal/agent/switch-model", s.handleAgentSwitchModel)
+}
+
+func (s *Server) handleAgentBootstrap(w http.ResponseWriter, r *http.Request) {
+	scope, ok := AgentScopeFromContext(r.Context())
+	if !ok {
+		WriteError(w, http.StatusUnauthorized, "unauthorized", "missing agent callback scope", nil)
+		return
+	}
+	payload := s.chat.BootstrapForAgent(r.Context(), scope)
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleAgentSwitchModel(w http.ResponseWriter, r *http.Request) {
+	scope, ok := AgentScopeFromContext(r.Context())
+	if !ok {
+		WriteError(w, http.StatusUnauthorized, "unauthorized", "missing agent callback scope", nil)
+		return
+	}
+	var req chat.AgentSwitchModelRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
+		return
+	}
+	res, err := s.chat.SwitchModelForAgent(r.Context(), scope, req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleAgentHealth(w http.ResponseWriter, r *http.Request) {

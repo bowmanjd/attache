@@ -16,6 +16,7 @@ import (
 	"github.com/bowmanjd/attache/internal/auth"
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/events"
+	"github.com/bowmanjd/attache/internal/models"
 	"github.com/bowmanjd/attache/internal/store"
 )
 
@@ -237,7 +238,7 @@ func (s *Server) handleSetSharedModel(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
 		return
 	}
-	state, err := s.chat.SetSharedModel(r.Context(), req.Model)
+	state, err := s.chat.SetSharedModel(r.Context(), req.Model, req.Force)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -259,7 +260,7 @@ func (s *Server) handleSetConversationModel(w http.ResponseWriter, r *http.Reque
 		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
 		return
 	}
-	conv, err := s.chat.SetConversationModel(r.Context(), member, r.PathValue("id"), req.Model, req.Thinking)
+	conv, err := s.chat.SetConversationModel(r.Context(), member, r.PathValue("id"), req.Model, req.Thinking, req.Force)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -773,7 +774,20 @@ func WriteError(w http.ResponseWriter, status int, code, message string, details
 
 func writeServiceError(w http.ResponseWriter, err error) {
 	var linkConflict chat.ChannelAlreadyLinkedError
+	var visionErr chat.ModelLacksVisionError
 	switch {
+	case errors.Is(err, models.ErrSharedModelBusy):
+		WriteError(w, http.StatusConflict, "shared_model_busy", models.ErrSharedModelBusy.Error(), nil)
+	case errors.As(err, &visionErr):
+		WriteError(w, http.StatusConflict, "model_lacks_vision", visionErr.Error(), map[string]any{
+			"active_model":        visionErr.ActiveModel,
+			"active_display_name": visionErr.ActiveDisplayName,
+			"vision_models":       visionErr.VisionModels,
+		})
+	case errors.Is(err, models.ErrUnknownModel):
+		WriteError(w, http.StatusBadRequest, "unknown_model", err.Error(), nil)
+	case errors.Is(err, models.ErrSwitchFailed):
+		WriteError(w, http.StatusBadGateway, "shared_model_switch_failed", err.Error(), nil)
 	case errors.As(err, &linkConflict):
 		WriteError(w, http.StatusConflict, "channel_already_linked", linkConflict.Error(), map[string]any{
 			"conversation_id": linkConflict.ConversationID,

@@ -27,9 +27,18 @@ a {
 
 button,
 input,
+select,
 textarea {
   font: inherit;
   color: inherit;
+}
+
+select {
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  padding-block: var(--space-xs);
+  padding-inline: var(--space-sm);
 }
 
 button {
@@ -201,6 +210,7 @@ li > code {
 
 .topbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-sm);
@@ -217,6 +227,28 @@ li > code {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+}
+
+.model-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+  flex-shrink: 0;
+
+  label {
+    display: flex;
+    align-items: center;
+    gap: var(--space-xs);
+    font-size: 0.85rem;
+    color: var(--color-text-muted);
+  }
+}
+
+.dialog-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
 }
 
 .actions {

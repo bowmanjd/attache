@@ -635,3 +635,98 @@ func TestSpawnPassesAgentDirExtensionsSkillsProxyEnvAndStripsGatewaySecrets(t *t
 		}
 	}
 }
+
+func TestAvailableModelsSetModelTelemetryAndHasActiveTurns(t *testing.T) {
+	ctx := context.Background()
+	logPath := filepath.Join(t.TempDir(), "pi-models.log")
+
+	modelEvents := make(chan agent.Event, 8)
+	deltaCh := make(chan string, 16)
+	doneCh := make(chan agent.Event, 8)
+
+	mgr := newTestManager(t, logPath, 5*time.Minute, 2*time.Second, func(e agent.Event) {
+		switch e.Kind {
+		case agent.EventModelChanged:
+			modelEvents <- e
+		case agent.EventAnswerDelta:
+			deltaCh <- e.Delta
+		case agent.EventTurnCompleted, agent.EventTurnAborted, agent.EventTurnError:
+			doneCh <- e
+		}
+	})
+	defer mgr.Shutdown(ctx)
+
+	spec := agent.ConversationSpec{
+		ConversationID: "conv_models",
+		Owner:          "alice",
+		Origin:         "web",
+		Provider:       "local",
+		ModelID:        "smart",
+		ThinkingLevel:  "medium",
+	}
+
+	avail, err := mgr.ListAvailableModels(ctx, spec)
+	if err != nil {
+		t.Fatalf("ListAvailableModels: %v", err)
+	}
+	if len(avail) == 0 {
+		t.Fatal("expected at least one available model from fake-pi")
+	}
+	var foundExt bool
+	for _, m := range avail {
+		if m.Provider == "member-ext" && m.ModelID == "ext-vision" && m.SupportsImages {
+			foundExt = true
+		}
+	}
+	if !foundExt {
+		t.Fatalf("expected member-ext/ext-vision with SupportsImages=true, got %+v", avail)
+	}
+
+	// SetModel and SetThinkingLevel should emit EventModelChanged via extension_ui_request setStatus.
+	if err := mgr.SetModel(ctx, spec.ConversationID, "member-ext", "ext-vision"); err != nil {
+		t.Fatalf("SetModel: %v", err)
+	}
+	select {
+	case ev := <-modelEvents:
+		if ev.ModelProvider != "member-ext" || ev.ModelID != "ext-vision" {
+			t.Fatalf("EventModelChanged = %+v, want member-ext/ext-vision", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for EventModelChanged from setStatus")
+	}
+
+	if err := mgr.SetThinkingLevel(ctx, spec.ConversationID, "high"); err != nil {
+		t.Fatalf("SetThinkingLevel: %v", err)
+	}
+	select {
+	case ev := <-modelEvents:
+		if ev.ThinkingLevel != "high" {
+			t.Fatalf("EventModelChanged thinking = %q, want high", ev.ThinkingLevel)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for EventModelChanged after SetThinkingLevel")
+	}
+
+	// HasActiveTurns reflects active work accurately.
+	if mgr.HasActiveTurns() {
+		t.Fatal("expected HasActiveTurns=false before sending prompt")
+	}
+	if err := mgr.SendPrompt(ctx, spec, "SLOW", agent.DeliveryDefault); err != nil {
+		t.Fatalf("SendPrompt SLOW: %v", err)
+	}
+	select {
+	case <-deltaCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SLOW delta")
+	}
+	if !mgr.HasActiveTurns() {
+		t.Fatal("expected HasActiveTurns=true while turn is active")
+	}
+	if err := mgr.Stop(ctx, spec.ConversationID); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	_ = waitEvent(t, doneCh)
+	if mgr.HasActiveTurns() {
+		t.Fatal("expected HasActiveTurns=false after turn settled")
+	}
+}

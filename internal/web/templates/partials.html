@@ -38,6 +38,107 @@
 <p id="archived-banner" class="banner" data-variant="warning" role="status"{{if not .ArchivedAt}} hidden{{end}}>This Conversation is archived. Sending a new message restores it automatically.</p>
 {{end}}
 
+{{define "shared_model_banner"}}
+<p id="shared-model-banner" class="banner" data-variant="{{if .Variant}}{{.Variant}}{{else}}warning{{end}}" role="status"{{if not .Visible}} hidden{{end}}>{{.Text}}</p>
+{{end}}
+
+{{define "model_controls"}}
+{{if .ShowModelPicker}}
+<form id="model-controls" class="model-controls" method="post" action="/ui/conversations/{{.ConversationID}}/model" hx-post="/ui/conversations/{{.ConversationID}}/model" hx-swap="none" hx-trigger="change" hx-status:409="target:#confirm-dialog, swap:innerHTML">
+  <label>
+    <span>Model</span>
+    <select name="model" aria-label="Active model">
+      {{if or .SharedModels .UnlistedShared}}
+      <optgroup label="For everyone">
+        {{range .SharedModels}}
+        <option value="{{.Alias}}"{{if eq .Alias $.ActiveModel}} selected{{end}}>{{.DisplayName}}</option>
+        {{end}}
+        {{if .UnlistedShared}}
+        <option value="shared"{{if eq .UnlistedShared $.ActiveModel}} selected{{end}}>{{.UnlistedShared}}</option>
+        {{end}}
+      </optgroup>
+      {{end}}
+      {{if .ConvModels}}
+      <optgroup label="Only this Conversation">
+        {{range .ConvModels}}
+        <option value="{{.Alias}}"{{if eq .Alias $.ActiveModel}} selected{{end}}>{{.DisplayName}}</option>
+        {{end}}
+      </optgroup>
+      {{end}}
+      {{if .ExtModels}}
+      <optgroup label="{{.ExtGroupLabel}}">
+        {{range .ExtModels}}
+        <option value="{{.Alias}}"{{if eq .Alias $.ActiveModel}} selected{{end}}>{{.DisplayName}}</option>
+        {{end}}
+      </optgroup>
+      {{end}}
+    </select>
+  </label>
+  {{if .ShowThinking}}
+  <label>
+    <span>Thinking</span>
+    <select name="thinking" aria-label="Thinking level">
+      {{range .ThinkingOptions}}
+      <option value="{{.Value}}"{{if eq .Value $.ThinkingLevel}} selected{{end}}>{{.Label}}</option>
+      {{end}}
+    </select>
+  </label>
+  {{end}}
+</form>
+{{else}}
+<span id="model-controls" hidden></span>
+{{end}}
+{{end}}
+
+{{define "dialog_shared_model_busy"}}
+<form method="post" action="/ui/conversations/{{.ConversationID}}/model" hx-post="/ui/conversations/{{.ConversationID}}/model" hx-swap="none" data-dialog-close-on-submit{{if or .RetryBody .RetryAttachmentIDs}} data-clear-composer{{end}}>
+  <h3>Switch Shared Model?</h3>
+  <p>The current model is busy. Switching now will interrupt it.</p>
+  <input type="hidden" name="model" value="{{.Model}}">
+  {{if .Thinking}}<input type="hidden" name="thinking" value="{{.Thinking}}">{{end}}
+  <input type="hidden" name="force" value="true">
+  {{if .RetryBody}}<input type="hidden" name="retry_body" value="{{.RetryBody}}">{{end}}
+  {{range .RetryAttachmentIDs}}<input type="hidden" name="retry_attachment_ids" value="{{.}}">{{end}}
+  <div class="toolbar">
+    <button type="button" data-dialog-close>Cancel</button>
+    <button type="submit" data-variant="danger">Switch to {{.DisplayName}} anyway</button>
+  </div>
+</form>
+{{end}}
+
+{{define "dialog_model_lacks_vision"}}
+<div class="dialog-stack">
+  <h3>Current model cannot read images</h3>
+  <p>{{.ActiveName}} cannot read images. Your uploaded images are still attached in the composer.</p>
+  {{if .VisionModels}}
+  <form method="post" action="/ui/conversations/{{.ConversationID}}/messages" hx-post="/ui/conversations/{{.ConversationID}}/messages" hx-swap="none" hx-status:409="target:#confirm-dialog, swap:innerHTML" data-dialog-close-on-submit data-clear-composer>
+    <label>
+      <span>Switch to a vision-capable model</span>
+      <select name="switch_model">
+        {{range .VisionModels}}
+        <option value="{{.Alias}}">{{.DisplayName}}{{if eq .Kind "shared"}} (For everyone){{end}}</option>
+        {{end}}
+      </select>
+    </label>
+    <input type="hidden" name="body" value="{{.Body}}">
+    {{range .AttachmentIDs}}<input type="hidden" name="attachment_ids" value="{{.}}">{{end}}
+    <div class="toolbar">
+      <button type="submit" data-variant="primary">Switch model and send</button>
+    </div>
+  </form>
+  {{end}}
+  <div class="toolbar">
+    <button type="button" data-dialog-close>Cancel</button>
+    {{if .Body}}
+    <form method="post" action="/ui/conversations/{{.ConversationID}}/messages" hx-post="/ui/conversations/{{.ConversationID}}/messages" hx-swap="none" data-dialog-close-on-submit data-clear-composer>
+      <input type="hidden" name="body" value="{{.Body}}">
+      <button type="submit">Send without images</button>
+    </form>
+    {{end}}
+  </div>
+</div>
+{{end}}
+
 {{define "history_loader"}}
 {{if .HasMore}}
 <div id="history-loader" class="history-loader">

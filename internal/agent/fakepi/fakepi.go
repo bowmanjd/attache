@@ -28,22 +28,25 @@ func MaybeRun() {
 }
 
 type fakeState struct {
-	mu           sync.Mutex
-	outMu        sync.Mutex
-	stdout       io.Writer
-	sessionID    string
-	sessionFile  string
-	sessionDir   string
-	logPath      string
-	lastEntryID  string
-	isStreaming  bool
-	messageCount int
-	steering     []string
-	followUp     []string
-	steerCh      chan string
-	abortCh      chan struct{}
-	hangOnEOF    bool
-	turnWG       sync.WaitGroup
+	mu            sync.Mutex
+	outMu         sync.Mutex
+	stdout        io.Writer
+	sessionID     string
+	sessionFile   string
+	sessionDir    string
+	logPath       string
+	lastEntryID   string
+	isStreaming   bool
+	messageCount  int
+	provider      string
+	modelID       string
+	thinkingLevel string
+	steering      []string
+	followUp      []string
+	steerCh       chan string
+	abortCh       chan struct{}
+	hangOnEOF     bool
+	turnWG        sync.WaitGroup
 }
 
 func run(args []string) int {
@@ -66,7 +69,31 @@ func run(args []string) int {
 				i++
 				st.sessionFile = args[i]
 			}
+		case "--provider":
+			if i+1 < len(args) {
+				i++
+				st.provider = args[i]
+			}
+		case "--model":
+			if i+1 < len(args) {
+				i++
+				st.modelID = args[i]
+			}
+		case "--thinking":
+			if i+1 < len(args) {
+				i++
+				st.thinkingLevel = args[i]
+			}
 		}
+	}
+	if st.provider == "" {
+		st.provider = "local"
+	}
+	if st.modelID == "" {
+		st.modelID = "smart"
+	}
+	if st.thinkingLevel == "" {
+		st.thinkingLevel = "medium"
 	}
 
 	if st.sessionFile != "" {
@@ -269,6 +296,107 @@ func (s *fakeState) handleLine(raw string) {
 					{"name": "skill:weather", "description": "Check weather", "source": "skill"},
 				},
 			},
+		})
+
+	case "get_available_models":
+		modelsList := []map[string]any{
+			{
+				"id":        "smart",
+				"name":      "Shared Model",
+				"provider":  "local",
+				"reasoning": true,
+				"input":     []string{"text", "image"},
+			},
+			{
+				"id":        "ext-vision",
+				"name":      "Extension Vision",
+				"provider":  "member-ext",
+				"reasoning": true,
+				"input":     []string{"text", "image"},
+			},
+		}
+		if raw := strings.TrimSpace(os.Getenv("FAKE_PI_MODELS")); raw != "" {
+			var custom []map[string]any
+			if json.Unmarshal([]byte(raw), &custom) == nil {
+				modelsList = custom
+			}
+		}
+		s.writeJSON(map[string]any{
+			"id":      id,
+			"type":    "response",
+			"command": "get_available_models",
+			"success": true,
+			"data": map[string]any{
+				"models": modelsList,
+			},
+		})
+
+	case "set_model":
+		prov, _ := cmd["provider"].(string)
+		mid, _ := cmd["modelId"].(string)
+		s.mu.Lock()
+		if prov != "" {
+			s.provider = prov
+		}
+		if mid != "" {
+			s.modelID = mid
+		}
+		curProv := s.provider
+		curModel := s.modelID
+		curThink := s.thinkingLevel
+		s.mu.Unlock()
+		s.logEvent("set_model", curProv+"/"+curModel)
+		s.writeJSON(map[string]any{
+			"id":      id,
+			"type":    "response",
+			"command": "set_model",
+			"success": true,
+			"data": map[string]any{
+				"provider": curProv,
+				"id":       curModel,
+			},
+		})
+		statusPayload, _ := json.Marshal(map[string]string{
+			"provider":      curProv,
+			"modelId":       curModel,
+			"thinkingLevel": curThink,
+		})
+		s.writeJSON(map[string]any{
+			"type":       "extension_ui_request",
+			"id":         "ui-" + randomID(),
+			"method":     "setStatus",
+			"statusKey":  "attache-model",
+			"statusText": string(statusPayload),
+		})
+
+	case "set_thinking_level":
+		lvl, _ := cmd["level"].(string)
+		s.mu.Lock()
+		if lvl != "" {
+			s.thinkingLevel = lvl
+		}
+		curProv := s.provider
+		curModel := s.modelID
+		curThink := s.thinkingLevel
+		s.mu.Unlock()
+		s.logEvent("set_thinking_level", curThink)
+		s.writeJSON(map[string]any{
+			"id":      id,
+			"type":    "response",
+			"command": "set_thinking_level",
+			"success": true,
+		})
+		statusPayload, _ := json.Marshal(map[string]string{
+			"provider":      curProv,
+			"modelId":       curModel,
+			"thinkingLevel": curThink,
+		})
+		s.writeJSON(map[string]any{
+			"type":       "extension_ui_request",
+			"id":         "ui-" + randomID(),
+			"method":     "setStatus",
+			"statusKey":  "attache-model",
+			"statusText": string(statusPayload),
 		})
 
 	case "prompt":

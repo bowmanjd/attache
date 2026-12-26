@@ -46,6 +46,15 @@ class AttacheComposer extends HTMLElement {
         this.hideMenu();
       }
     });
+    document.addEventListener("htmx:after:request", (e) => {
+      const status = e.detail?.ctx?.response?.status ?? 200;
+      const body = e.detail?.ctx?.text ?? "";
+      if (e.target?.closest?.("form[data-clear-composer]") && status >= 200 && status < 400 && !body.includes('role="alert"')) {
+        this.input.value = "";
+        this.clearAttachments();
+        this.hideMenu();
+      }
+    });
   }
 
   canSubmit() {
