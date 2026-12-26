@@ -1,6 +1,6 @@
 {{define "sidebar_items"}}
 {{range .Conversations}}
-<li>
+<li data-conversation-id="{{.ID}}" data-unread="{{.UnreadCount}}">
   <a href="/c/{{.ID}}"{{if eq .ID $.ActiveID}} aria-current="page"{{end}}>
     <span>{{.Title}}</span>
     {{if gt .UnreadCount 0}}<small class="badge" data-variant="unread">{{.UnreadCount}}</small>{{end}}
@@ -31,6 +31,18 @@
 {{else}}
 <span id="group-mode-control" hidden></span>
 {{end}}
+{{end}}
+
+{{define "mute_control"}}
+<form id="mute-control" method="post" action="/ui/conversations/{{.ID}}/mute" hx-post="/ui/conversations/{{.ID}}/mute" hx-swap="none">
+  {{if .Muted}}
+  <input type="hidden" name="muted" value="false">
+  <button type="submit" aria-pressed="true" title="Notifications are muted for this Conversation">Unmute</button>
+  {{else}}
+  <input type="hidden" name="muted" value="true">
+  <button type="submit" aria-pressed="false" title="Silence notifications for this Conversation">Mute</button>
+  {{end}}
+</form>
 {{end}}
 
 {{define "mention_menu"}}

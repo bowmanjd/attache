@@ -116,6 +116,47 @@ func TestHubScopesEventsByParticipantAndConversation(t *testing.T) {
 	}
 }
 
+func TestHubUpdatePresenceBindsPushSubscriptionID(t *testing.T) {
+	hub := events.NewHub(16)
+	defer hub.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sub := hub.Subscribe(ctx, "alice", events.SubscribeOptions{
+		PresenceConversationID: "conv_1",
+		Visible:                true,
+	})
+	defer sub.Close()
+
+	if got := hub.ActivePushSubscriptions("alice", "conv_1"); len(got) != 0 {
+		t.Fatalf("initial ActivePushSubscriptions = %v, want empty", got)
+	}
+
+	subID := "push_laptop_1"
+	if err := hub.UpdatePresenceWithPush(sub.StreamID, "alice", "conv_1", true, &subID); err != nil {
+		t.Fatalf("UpdatePresenceWithPush error = %v", err)
+	}
+	got := hub.ActivePushSubscriptions("alice", "conv_1")
+	if len(got) != 1 || got[0] != "push_laptop_1" {
+		t.Fatalf("ActivePushSubscriptions = %v, want [push_laptop_1]", got)
+	}
+
+	// Updating visibility without passing push_subscription_id preserves the bound ID.
+	if err := hub.UpdatePresence(sub.StreamID, "alice", "conv_1", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := hub.ActivePushSubscriptions("alice", "conv_1"); len(got) != 0 {
+		t.Fatalf("hidden tab ActivePushSubscriptions = %v, want empty", got)
+	}
+	if err := hub.UpdatePresence(sub.StreamID, "alice", "conv_1", true); err != nil {
+		t.Fatal(err)
+	}
+	got = hub.ActivePushSubscriptions("alice", "conv_1")
+	if len(got) != 1 || got[0] != "push_laptop_1" {
+		t.Fatalf("re-visible tab ActivePushSubscriptions = %v, want [push_laptop_1]", got)
+	}
+}
+
 func recvEvent(t *testing.T, ch <-chan events.Event) events.Event {
 	t.Helper()
 	select {

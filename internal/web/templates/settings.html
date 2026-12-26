@@ -4,9 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Settings — Attaché</title>
+  <link rel="manifest" href="/static/manifest.webmanifest">
+  <link rel="icon" href="/static/icons/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/css/variables.css">
   <link rel="stylesheet" href="/static/css/app.css">
   <script src="/static/vendor/htmx.min.js" defer></script>
+  <script type="module" src="/static/js/presence-push.js"></script>
 </head>
 <body>
   <main class="settings-page">
@@ -23,10 +26,64 @@
       </nav>
     </header>
 
+    {{template "push_section" .}}
     {{template "token_section" .}}
   </main>
 </body>
 </html>
+
+{{define "push_section"}}
+<section id="push-section" class="settings-panel">
+  <h2>Notifications</h2>
+  <p>Enable Web Push notifications on each device you want notified. Attaché never prompts for notification permission automatically.</p>
+
+  <p class="notice" data-variant="warning" data-ios-install-hint hidden>To receive notifications on iPhone or iPad, add Attaché to your Home Screen first, then open Attaché from the Home Screen and enable notifications here.</p>
+
+  {{if .PushError}}
+  <p class="banner" data-variant="danger" role="alert">{{.PushError}}</p>
+  {{end}}
+  <p class="banner" data-push-status role="status" hidden></p>
+
+  {{if .PushEnabled}}
+  <div class="token-form" data-push-controls>
+    <label>
+      Device label
+      <input type="text" name="label" placeholder="e.g. Phone or Laptop" data-push-label>
+    </label>
+    <button type="button" data-variant="primary" data-push-enable>Enable notifications on this device</button>
+  </div>
+
+  {{if .PushSubscriptions}}
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th scope="col">Device</th>
+        <th scope="col">Subscribed</th>
+        <th scope="col">Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .PushSubscriptions}}
+      <tr>
+        <td>{{.Label}}</td>
+        <td><time datetime="{{.CreatedAt}}">{{.CreatedAt}}</time></td>
+        <td>
+          <form method="post" action="/ui/push/subscriptions/{{.ID}}/delete" hx-post="/ui/push/subscriptions/{{.ID}}/delete" hx-target="#push-section" hx-swap="outerHTML">
+            <button type="submit" data-variant="danger" data-push-remove="{{.ID}}">Remove</button>
+          </form>
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p>No subscribed devices yet.</p>
+  {{end}}
+  {{else}}
+  <p>Web Push notifications are unavailable on this server.</p>
+  {{end}}
+</section>
+{{end}}
 
 {{define "token_section"}}
 <section id="token-section" class="settings-panel">

@@ -16,6 +16,7 @@ import (
 	"github.com/bowmanjd/attache/internal/auth"
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/events"
+	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
 )
 
@@ -34,6 +35,7 @@ type Options struct {
 	Auth           *auth.Service
 	Chat           *chat.Service
 	Hub            *events.Hub
+	Push           *push.Service
 	AgentCallbacks AgentCallbackTracker
 }
 
@@ -41,6 +43,7 @@ type Server struct {
 	auth           *auth.Service
 	chat           *chat.Service
 	hub            *events.Hub
+	push           *push.Service
 	agentCallbacks AgentCallbackTracker
 }
 
@@ -52,10 +55,15 @@ func New(opts Options) *Server {
 			DevMember: opts.DevMember,
 		})
 	}
+	pushSvc := opts.Push
+	if pushSvc == nil && opts.Chat != nil {
+		pushSvc = opts.Chat.PushService()
+	}
 	return &Server{
 		auth:           authSvc,
 		chat:           opts.Chat,
 		hub:            opts.Hub,
+		push:           pushSvc,
 		agentCallbacks: opts.AgentCallbacks,
 	}
 }
@@ -85,9 +93,14 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/conversations/{id}/abort", s.handleAbort)
 	mux.HandleFunc("POST /api/v1/conversations/{id}/compact", s.handleCompact)
 	mux.HandleFunc("POST /api/v1/conversations/{id}/read", s.handleMarkRead)
+	mux.HandleFunc("PUT /api/v1/conversations/{id}/mute", s.handleSetMute)
 	mux.HandleFunc("POST /api/v1/conversations/{id}/participants", s.handleAddParticipants)
 	mux.HandleFunc("DELETE /api/v1/conversations/{id}/participants/me", s.handleLeaveConversation)
 	mux.HandleFunc("DELETE /api/v1/conversations/{id}/participants/{member}", s.handleRemoveParticipant)
+	mux.HandleFunc("GET /api/v1/push/vapid-key", s.handlePushVAPIDKey)
+	mux.HandleFunc("GET /api/v1/push/subscriptions", s.handleListPushSubscriptions)
+	mux.HandleFunc("POST /api/v1/push/subscriptions", s.handleCreatePushSubscription)
+	mux.HandleFunc("DELETE /api/v1/push/subscriptions/{id}", s.handleDeletePushSubscription)
 	mux.HandleFunc("POST /api/v1/presence", s.handlePresence)
 	mux.HandleFunc("POST /api/v1/attachments", s.handleUploadAttachment)
 	mux.HandleFunc("GET /api/v1/conversations/{id}/attachments/{att_id}", s.handleGetAttachment)
@@ -614,6 +627,136 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleSetMute(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Muted *bool `json:"muted"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
+		return
+	}
+	if req.Muted == nil {
+		WriteError(w, http.StatusBadRequest, "invalid_input", "muted boolean is required", nil)
+		return
+	}
+	convID := r.PathValue("id")
+	muted, err := s.chat.SetConversationMuted(r.Context(), member, convID, *req.Muted)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"conversation_id": convID,
+		"muted":           muted,
+	})
+}
+
+func (s *Server) handlePushVAPIDKey(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireMember(w, r); !ok {
+		return
+	}
+	if s.push == nil {
+		WriteError(w, http.StatusServiceUnavailable, "push_unavailable", "Web Push is not enabled", nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"public_key": s.push.PublicKey(),
+	})
+}
+
+func (s *Server) handleListPushSubscriptions(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	if s.push == nil {
+		WriteError(w, http.StatusServiceUnavailable, "push_unavailable", "Web Push is not enabled", nil)
+		return
+	}
+	subs, err := s.push.ListSubscriptions(r.Context(), member)
+	if err != nil {
+		WriteError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"subscriptions": subs,
+	})
+}
+
+func (s *Server) handleCreatePushSubscription(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	if s.push == nil {
+		WriteError(w, http.StatusServiceUnavailable, "push_unavailable", "Web Push is not enabled", nil)
+		return
+	}
+	var req struct {
+		Label    string `json:"label"`
+		Endpoint string `json:"endpoint"`
+		P256DH   string `json:"p256dh"`
+		Auth     string `json:"auth"`
+		Keys     *struct {
+			P256DH string `json:"p256dh"`
+			Auth   string `json:"auth"`
+		} `json:"keys"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
+		return
+	}
+	p256dh := strings.TrimSpace(req.P256DH)
+	authKey := strings.TrimSpace(req.Auth)
+	if req.Keys != nil {
+		if p256dh == "" {
+			p256dh = strings.TrimSpace(req.Keys.P256DH)
+		}
+		if authKey == "" {
+			authKey = strings.TrimSpace(req.Keys.Auth)
+		}
+	}
+	sub, err := s.push.Subscribe(r.Context(), member, push.SubscribeRequest{
+		Label:    req.Label,
+		Endpoint: req.Endpoint,
+		P256DH:   p256dh,
+		Auth:     authKey,
+	})
+	if err != nil {
+		if errors.Is(err, push.ErrInvalidInput) {
+			WriteError(w, http.StatusBadRequest, "invalid_input", err.Error(), nil)
+			return
+		}
+		WriteError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
+		return
+	}
+	writeJSON(w, http.StatusCreated, sub)
+}
+
+func (s *Server) handleDeletePushSubscription(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	if s.push == nil {
+		WriteError(w, http.StatusServiceUnavailable, "push_unavailable", "Web Push is not enabled", nil)
+		return
+	}
+	if err := s.push.Unsubscribe(r.Context(), member, r.PathValue("id")); err != nil {
+		if errors.Is(err, push.ErrNotFound) {
+			WriteError(w, http.StatusNotFound, "not_found", "push subscription not found", nil)
+			return
+		}
+		WriteError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) handleAddParticipants(w http.ResponseWriter, r *http.Request) {
 	member, ok := s.requireMember(w, r)
 	if !ok {
@@ -676,9 +819,10 @@ func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		StreamID       string `json:"stream_id"`
-		ConversationID string `json:"conversation_id"`
-		Visible        bool   `json:"visible"`
+		StreamID           string  `json:"stream_id"`
+		ConversationID     string  `json:"conversation_id"`
+		Visible            bool    `json:"visible"`
+		PushSubscriptionID *string `json:"push_subscription_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
@@ -695,7 +839,7 @@ func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.hub.UpdatePresence(req.StreamID, member, convID, req.Visible); err != nil {
+	if err := s.hub.UpdatePresenceWithPush(req.StreamID, member, convID, req.Visible, req.PushSubscriptionID); err != nil {
 		if errors.Is(err, events.ErrStreamNotFound) {
 			WriteError(w, http.StatusNotFound, "not_found", "active stream not found", nil)
 			return

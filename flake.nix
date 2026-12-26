@@ -18,7 +18,7 @@
         version = "0.1.0";
         src = self;
         env.CGO_ENABLED = 0;
-        vendorHash = "sha256-2ItKo/q+wE6GXfIpP9kZD1Lzoa6Dx9eAJT7UntOvdzM=";
+        vendorHash = "sha256-qc2aOCq1dTlZHFFc8KN8EVGc/YUG0PAIP5qEjRQe3Zo=";
         meta = {
           description = "Standalone Go gateway and web chat application for pi --mode rpc";
           mainProgram = "attache";

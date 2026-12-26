@@ -49,6 +49,7 @@ type Conversation struct {
 	LastMessagePreview string   `json:"last_message_preview,omitempty"`
 	UnreadCount        int      `json:"unread_count"`
 	LastReadMessageID  *int64   `json:"last_read_message_id,omitempty"`
+	Muted              bool     `json:"muted"`
 }
 
 type Attachment struct {
@@ -605,6 +606,7 @@ func (s *Store) ListConversations(ctx context.Context, memberID string, opts Con
 		       c.archived_at, c.created_at, c.updated_at,
 		       COALESCE((SELECT m.body_markdown FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1), ''),
 		       p.last_read_message_id,
+		       p.muted,
 		       (SELECT COUNT(*) FROM messages m
 		        WHERE m.conversation_id = c.id
 		          AND m.id > COALESCE(p.last_read_message_id, 0)
@@ -626,8 +628,9 @@ func (s *Store) ListConversations(ctx context.Context, memberID string, opts Con
 	for rows.Next() {
 		var preview string
 		var lastRead sql.NullInt64
+		var mutedInt int
 		var unread int
-		conv, err := scanConversationWithUnread(rows, &preview, &lastRead, &unread)
+		conv, err := scanConversationWithUnread(rows, &preview, &lastRead, &mutedInt, &unread)
 		if err != nil {
 			return nil, err
 		}
@@ -635,6 +638,7 @@ func (s *Store) ListConversations(ctx context.Context, memberID string, opts Con
 			conv.LastMessagePreview = truncatePreview(preview, 120)
 		}
 		conv.UnreadCount = unread
+		conv.Muted = mutedInt != 0
 		if lastRead.Valid {
 			v := lastRead.Int64
 			conv.LastReadMessageID = &v
@@ -1293,13 +1297,13 @@ func scanConversationWithPreview(r rowScanner, preview *string) (Conversation, e
 	return c, nil
 }
 
-func scanConversationWithUnread(r rowScanner, preview *string, lastRead *sql.NullInt64, unread *int) (Conversation, error) {
+func scanConversationWithUnread(r rowScanner, preview *string, lastRead *sql.NullInt64, mutedInt *int, unread *int) (Conversation, error) {
 	var c Conversation
 	var voiceSat, agentFile, modelOverride, archivedAt sql.NullString
 	err := r.Scan(
 		&c.ID, &c.Owner, &c.Title, &c.TitleSource, &c.Origin,
 		&voiceSat, &agentFile, &modelOverride, &c.ThinkingLevel,
-		&c.GroupReplyMode, &archivedAt, &c.CreatedAt, &c.UpdatedAt, preview, lastRead, unread,
+		&c.GroupReplyMode, &archivedAt, &c.CreatedAt, &c.UpdatedAt, preview, lastRead, mutedInt, unread,
 	)
 	if err != nil {
 		return Conversation{}, err

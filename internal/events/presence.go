@@ -30,6 +30,12 @@ func (h *Hub) Close() {
 
 // UpdatePresence updates the visible Conversation of an active SSE stream without reconnecting it.
 func (h *Hub) UpdatePresence(streamID, memberID, conversationID string, visible bool) error {
+	return h.UpdatePresenceWithPush(streamID, memberID, conversationID, visible, nil)
+}
+
+// UpdatePresenceWithPush updates the visible Conversation and optionally binds
+// or updates the device push_subscription_id of an active SSE stream.
+func (h *Hub) UpdatePresenceWithPush(streamID, memberID, conversationID string, visible bool, pushSubscriptionID *string) error {
 	streamID = strings.TrimSpace(streamID)
 	convID := strings.TrimSpace(conversationID)
 
@@ -40,6 +46,10 @@ func (h *Hub) UpdatePresence(streamID, memberID, conversationID string, visible 
 	if !ok || sub.closed || sub.memberID != memberID {
 		h.mu.Unlock()
 		return ErrStreamNotFound
+	}
+
+	if pushSubscriptionID != nil {
+		sub.pushSubscriptionID = strings.TrimSpace(*pushSubscriptionID)
 	}
 
 	oldConv := sub.activeConvID
