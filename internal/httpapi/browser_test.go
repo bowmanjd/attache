@@ -1,0 +1,1435 @@
+package httpapi_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bowmanjd/attache/internal/agent"
+	"github.com/bowmanjd/attache/internal/agent/fakepi"
+	"github.com/bowmanjd/attache/internal/auth"
+	"github.com/bowmanjd/attache/internal/browser"
+	"github.com/bowmanjd/attache/internal/chat"
+	"github.com/bowmanjd/attache/internal/config"
+	"github.com/bowmanjd/attache/internal/events"
+	"github.com/bowmanjd/attache/internal/httpapi"
+	"github.com/bowmanjd/attache/internal/push"
+	"github.com/bowmanjd/attache/internal/store"
+	"github.com/bowmanjd/attache/internal/voice"
+)
+
+// mockCamofox implements Camofox v1.19.0 REST endpoints for deterministic tests.
+type mockCamofox struct {
+	mu           sync.Mutex
+	accessKey    string
+	expectedUser string
+	nextTabSeq   int
+	tabs         map[string]*mockCamofoxTab
+	pngBytes     []byte
+
+	snapshotPollsUntilMatch int
+	snapshotMatchText       string
+	evaluateSupported       bool
+	evaluateMatchAfter      int
+	evaluateCalls           int
+
+	screenshotCalls     int
+	activateCalls       []string
+	keepAliveCalls      []string
+	storageStateCalls   []string
+	selectPayloads      []map[string]any
+	waitPayloads        []map[string]any
+	clickPayloads       []map[string]any
+	typePayloads        []map[string]any
+	pressPayloads       []map[string]any
+	scrollPayloads      []map[string]any
+	backCalls           []string
+	createTabPayloads   []map[string]any
+	navigatePayloads    []map[string]any
+	closeTabCalls       []string
+	unauthorizedAttempt int
+}
+
+type mockCamofoxTab struct {
+	TabID      string `json:"tabId"`
+	TargetID   string `json:"targetId"`
+	URL        string `json:"url"`
+	Title      string `json:"title"`
+	ListItemID string `json:"listItemId"`
+	UserID     string `json:"-"`
+	Snapshot   string `json:"-"`
+	SnapCount  int    `json:"-"`
+}
+
+func newMockCamofox(accessKey, expectedUser string) *mockCamofox {
+	// Valid 1x1 PNG header + bytes so raw PNG verification is concrete.
+	pngBytes := []byte{
+		0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+	}
+	return &mockCamofox{
+		accessKey:    accessKey,
+		expectedUser: expectedUser,
+		tabs:         make(map[string]*mockCamofoxTab),
+		pngBytes:     pngBytes,
+	}
+}
+
+func (m *mockCamofox) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" && r.Method == http.MethodGet {
+			writeMockJSON(w, http.StatusOK, map[string]any{"ok": true, "browserRunning": true})
+			return
+		}
+
+		if m.accessKey != "" && r.Header.Get("Authorization") != "Bearer "+m.accessKey {
+			m.mu.Lock()
+			m.unauthorizedAttempt++
+			m.mu.Unlock()
+			writeMockJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+
+		path := r.URL.Path
+		switch {
+		case r.Method == http.MethodPost && path == "/tabs":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			userID, _ := body["userId"].(string)
+			sessionKey, _ := body["sessionKey"].(string)
+			urlStr, _ := body["url"].(string)
+			if urlStr == "" {
+				urlStr = "about:blank"
+			}
+			m.mu.Lock()
+			m.createTabPayloads = append(m.createTabPayloads, body)
+			m.nextTabSeq++
+			tabID := fmt.Sprintf("tab-%d", m.nextTabSeq)
+			m.tabs[tabID] = &mockCamofoxTab{
+				TabID:      tabID,
+				TargetID:   tabID,
+				URL:        urlStr,
+				Title:      "Page " + urlStr,
+				ListItemID: sessionKey,
+				UserID:     userID,
+				Snapshot:   fmt.Sprintf("- heading %q [e1]\n- textbox \"Search\" [e2]\n- button \"Go\" [e3]", urlStr),
+			}
+			m.mu.Unlock()
+			writeMockJSON(w, http.StatusOK, map[string]any{
+				"tabId":        tabID,
+				"url":          urlStr,
+				"httpStatus":   200,
+				"navigationOk": true,
+			})
+			return
+
+		case r.Method == http.MethodGet && path == "/tabs":
+			userID := r.URL.Query().Get("userId")
+			m.mu.Lock()
+			list := make([]mockCamofoxTab, 0, len(m.tabs))
+			for _, tab := range m.tabs {
+				if userID == "" || tab.UserID == userID {
+					list = append(list, *tab)
+				}
+			}
+			m.mu.Unlock()
+			writeMockJSON(w, http.StatusOK, map[string]any{
+				"running": true,
+				"tabs":    list,
+			})
+			return
+
+		case strings.HasPrefix(path, "/sessions/") && strings.HasSuffix(path, "/storage_state") && r.Method == http.MethodGet:
+			userID := strings.TrimSuffix(strings.TrimPrefix(path, "/sessions/"), "/storage_state")
+			m.mu.Lock()
+			m.storageStateCalls = append(m.storageStateCalls, userID)
+			m.mu.Unlock()
+			writeMockJSON(w, http.StatusOK, map[string]any{
+				"cookies": []map[string]any{{"name": "sid", "value": "secret-cookie-value"}},
+				"origins": []any{},
+			})
+			return
+
+		case strings.HasPrefix(path, "/tabs/"):
+			rest := strings.TrimPrefix(path, "/tabs/")
+			parts := strings.Split(rest, "/")
+			tabID := parts[0]
+
+			if len(parts) == 1 && r.Method == http.MethodDelete {
+				m.mu.Lock()
+				_, exists := m.tabs[tabID]
+				if exists {
+					delete(m.tabs, tabID)
+					m.closeTabCalls = append(m.closeTabCalls, tabID)
+				}
+				m.mu.Unlock()
+				if !exists {
+					writeMockJSON(w, http.StatusNotFound, map[string]any{"error": "tab not found"})
+					return
+				}
+				writeMockJSON(w, http.StatusOK, map[string]any{"ok": true})
+				return
+			}
+
+			if len(parts) != 2 {
+				writeMockJSON(w, http.StatusNotFound, map[string]any{"error": "unknown route"})
+				return
+			}
+			action := parts[1]
+
+			m.mu.Lock()
+			tab, exists := m.tabs[tabID]
+			m.mu.Unlock()
+			if !exists && action != "navigate" {
+				writeMockJSON(w, http.StatusNotFound, map[string]any{"error": "tab not found"})
+				return
+			}
+
+			switch action {
+			case "navigate":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				urlStr, _ := body["url"].(string)
+				userID, _ := body["userId"].(string)
+				sessionKey, _ := body["sessionKey"].(string)
+				m.mu.Lock()
+				m.navigatePayloads = append(m.navigatePayloads, body)
+				if !exists {
+					tab = &mockCamofoxTab{
+						TabID:      tabID,
+						TargetID:   tabID,
+						ListItemID: sessionKey,
+						UserID:     userID,
+					}
+					m.tabs[tabID] = tab
+				}
+				tab.URL = urlStr
+				tab.Title = "Page " + urlStr
+				tab.Snapshot = fmt.Sprintf("- heading %q [e1]\n- button \"Continue\" [e2]", urlStr)
+				m.mu.Unlock()
+				writeMockJSON(w, http.StatusOK, map[string]any{
+					"ok":           true,
+					"tabId":        tabID,
+					"url":          urlStr,
+					"httpStatus":   200,
+					"navigationOk": true,
+				})
+				return
+
+			case "snapshot":
+				m.mu.Lock()
+				tab.SnapCount++
+				snap := tab.Snapshot
+				if m.snapshotMatchText != "" && tab.SnapCount >= m.snapshotPollsUntilMatch {
+					snap = snap + "\n- text " + m.snapshotMatchText
+				}
+				urlStr := tab.URL
+				m.mu.Unlock()
+				writeMockJSON(w, http.StatusOK, map[string]any{
+					"url":        urlStr,
+					"snapshot":   snap,
+					"refsCount":  3,
+					"truncated":  false,
+					"totalChars": len(snap),
+					"hasMore":    false,
+					"nextOffset": 0,
+				})
+				return
+
+			case "click":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				m.mu.Lock()
+				m.clickPayloads = append(m.clickPayloads, body)
+				m.mu.Unlock()
+				writeMockJSON(w, http.StatusOK, map[string]any{"ok": true})
+				return
+
+			case "type":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				m.mu.Lock()
+				m.typePayloads = append(m.typePayloads, body)
+				m.mu.Unlock()
+				writeMockJSON(w, http.StatusOK, map[string]any{"ok": true})
+				return
+
+			case "press":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				m.mu.Lock()
+				m.pressPayloads = append(m.pressPayloads, body)
+				m.mu.Unlock()
+				writeMockJSON(w, http.StatusOK, map[string]any{"ok": true})
+				return
+
+			case "select":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				m.mu.Lock()
+				m.selectPayloads = append(m.selectPayloads, body)
+				m.mu.Unlock()
+				// Camofox v1.19.0 strictly requires "option" (non-empty string), NOT "value".
+				opt, _ := body["option"].(string)
+				if strings.TrimSpace(opt) == "" {
+					writeMockJSON(w, http.StatusBadRequest, map[string]any{"error": "option is required"})
+					return
+				}
+				if _, hasValue := body["value"]; hasValue {
+					writeMockJSON(w, http.StatusBadRequest, map[string]any{"error": "unexpected value field"})
+					return
+				}
+				writeMockJSON(w, http.StatusOK, map[string]any{"ok": true})
+				return
+
+			case "scroll":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				m.mu.Lock()
+				m.scrollPayloads = append(m.scrollPayloads, body)
+				m.mu.Unlock()
+				writeMockJSON(w, http.StatusOK, map[string]any{"ok": true})
+				return
+
+			case "back":
+				m.mu.Lock()
+				m.backCalls = append(m.backCalls, tabID)
+				tab.URL = "https://example.test/previous"
+				u := tab.URL
+				m.mu.Unlock()
+				writeMockJSON(w, http.StatusOK, map[string]any{"ok": true, "url": u})
+				return
+
+			case "wait":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				m.mu.Lock()
+				m.waitPayloads = append(m.waitPayloads, body)
+				m.mu.Unlock()
+				writeMockJSON(w, http.StatusOK, map[string]any{"ok": true, "ready": true})
+				return
+
+			case "evaluate":
+				m.mu.Lock()
+				supported := m.evaluateSupported
+				m.evaluateCalls++
+				calls := m.evaluateCalls
+				matchAfter := m.evaluateMatchAfter
+				m.mu.Unlock()
+				if !supported {
+					writeMockJSON(w, http.StatusNotFound, map[string]any{"error": "evaluate disabled"})
+					return
+				}
+				matched := matchAfter <= 0 || calls >= matchAfter
+				writeMockJSON(w, http.StatusOK, map[string]any{"ok": true, "result": matched})
+				return
+
+			case "screenshot":
+				m.mu.Lock()
+				m.screenshotCalls++
+				data := append([]byte(nil), m.pngBytes...)
+				m.mu.Unlock()
+				// Verified v1.19.0 behavior: raw image/png binary bytes (NOT JSON).
+				w.Header().Set("Content-Type", "image/png")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(data)
+				return
+
+			case "activate":
+				m.mu.Lock()
+				m.activateCalls = append(m.activateCalls, tabID)
+				m.mu.Unlock()
+				writeMockJSON(w, http.StatusOK, map[string]any{"ok": true, "tabId": tabID})
+				return
+
+			case "downloads":
+				if r.URL.Query().Get("consume") != "" {
+					writeMockJSON(w, http.StatusBadRequest, map[string]any{"error": "keep-alive must not pass consume"})
+					return
+				}
+				m.mu.Lock()
+				m.keepAliveCalls = append(m.keepAliveCalls, tabID)
+				m.mu.Unlock()
+				writeMockJSON(w, http.StatusOK, map[string]any{"downloads": []any{}})
+				return
+			}
+		}
+
+		writeMockJSON(w, http.StatusNotFound, map[string]any{"error": "unhandled route " + r.Method + " " + path})
+	})
+}
+
+func writeMockJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+type browserTestEnv struct {
+	server        *httptest.Server
+	store         *store.Store
+	hub           *events.Hub
+	agent         *agent.Manager
+	chat          *chat.Service
+	push          *push.Service
+	browser       *browser.Service
+	voice         *voice.Service
+	proxy         *mockSmartProxy
+	proxySrv      *httptest.Server
+	aliceCamofox  *mockCamofox
+	aliceCamoSrv  *httptest.Server
+	bobCamofox    *mockCamofox
+	bobCamoSrv    *httptest.Server
+	houseCamofox  *mockCamofox
+	houseCamoSrv  *httptest.Server
+	haSrv         *httptest.Server
+	pushSrv       *httptest.Server
+	aliceSecret   string
+	bobSecret     string
+	charlieSecret string
+	haSecret      string
+	envOutPath    string
+
+	annMu         sync.Mutex
+	announcements []recordedAnnouncement
+	announceCh    chan recordedAnnouncement
+
+	pushMu      sync.Mutex
+	pushBatches map[string]int
+	pushCh      chan string
+}
+
+type browserTestOpts struct {
+	driveExpiry time.Duration
+	keepAlive   time.Duration
+}
+
+func newBrowserTestEnv(t *testing.T, opts browserTestOpts) *browserTestEnv {
+	t.Helper()
+
+	accessKey := "camofox-secret-key-xyz"
+	t.Setenv("CAMOFOX_ACCESS_KEY", accessKey)
+
+	env := &browserTestEnv{
+		proxy:        newMockSmartProxy(),
+		aliceCamofox: newMockCamofox(accessKey, "uid-alice"),
+		bobCamofox:   newMockCamofox(accessKey, "uid-bob"),
+		houseCamofox: newMockCamofox(accessKey, "uid-household"),
+		haSecret:     "ha-browser-test-secret",
+		announceCh:   make(chan recordedAnnouncement, 16),
+		pushBatches:  make(map[string]int),
+		pushCh:       make(chan string, 16),
+	}
+	env.proxy.target = "medium"
+	env.proxy.candidates = map[string]string{
+		"medium":   "loaded",
+		"smart-pi": "unloaded",
+	}
+
+	env.proxySrv = httptest.NewServer(env.proxy.handler())
+	env.aliceCamoSrv = httptest.NewServer(env.aliceCamofox.handler())
+	env.bobCamoSrv = httptest.NewServer(env.bobCamofox.handler())
+	env.houseCamoSrv = httptest.NewServer(env.houseCamofox.handler())
+
+	env.haSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			EntityID    string `json:"entity_id"`
+			Message     string `json:"message"`
+			Preannounce bool   `json:"preannounce"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		rec := recordedAnnouncement{
+			EntityID:    body.EntityID,
+			Message:     body.Message,
+			Preannounce: body.Preannounce,
+			Query:       r.URL.RawQuery,
+			ReceivedAt:  time.Now(),
+		}
+		env.annMu.Lock()
+		env.announcements = append(env.announcements, rec)
+		env.annMu.Unlock()
+		env.announceCh <- rec
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`[]`))
+	}))
+
+	env.pushSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		deviceKey := strings.TrimPrefix(r.URL.Path, "/push/")
+		env.pushMu.Lock()
+		env.pushBatches[deviceKey]++
+		env.pushMu.Unlock()
+		env.pushCh <- deviceKey
+		w.WriteHeader(http.StatusCreated)
+	}))
+
+	dir := t.TempDir()
+	env.envOutPath = filepath.Join(dir, "pi-env.txt")
+
+	driveExpiry := opts.driveExpiry
+	if driveExpiry <= 0 {
+		driveExpiry = 200 * time.Millisecond
+	}
+	keepAlive := opts.keepAlive
+	if keepAlive <= 0 {
+		keepAlive = 50 * time.Millisecond
+	}
+
+	visionTrue := true
+	visionFalse := false
+	cfg := config.Default()
+	cfg.StateDir = dir
+	cfg.Members.Names = []string{"alice", "bob", "charlie"}
+	cfg.HomeAssistant.URL = env.haSrv.URL
+	cfg.Voice.DefaultSatelliteID = "assist_satellite.kitchen_default"
+	cfg.Models = config.ModelsConfig{
+		SmartProxyURL: env.proxySrv.URL,
+		DefaultShared: "medium",
+		Catalog: []config.ModelCatalogEntry{
+			{
+				Alias:          "medium",
+				DisplayName:    "Medium Vision",
+				Provider:       "local",
+				ModelID:        "smart",
+				Preset:         "medium",
+				Kind:           "shared",
+				SupportsImages: &visionTrue,
+			},
+			{
+				Alias:          "smart-pi",
+				DisplayName:    "Coding Text-Only",
+				Provider:       "local",
+				ModelID:        "smart",
+				Preset:         "smart-pi",
+				Kind:           "shared",
+				SupportsImages: &visionFalse,
+			},
+			{
+				Alias:          "fast",
+				DisplayName:    "Fast Text-Only",
+				Provider:       "local",
+				ModelID:        "fast",
+				Kind:           "conversation",
+				SupportsImages: &visionFalse,
+			},
+		},
+	}
+	cfg.Browser = config.BrowserConfig{
+		AccessKeyEnv:          "CAMOFOX_ACCESS_KEY",
+		DriveDisconnectExpiry: config.Duration{Duration: driveExpiry},
+		KeepAliveInterval:     config.Duration{Duration: keepAlive},
+		Profiles: map[string]config.BrowserProfileConfig{
+			"alice": {
+				RestURL: env.aliceCamoSrv.URL,
+				UserID:  "uid-alice",
+			},
+			"bob": {
+				RestURL: env.bobCamoSrv.URL,
+				UserID:  "uid-bob",
+			},
+			"household": {
+				RestURL: env.houseCamoSrv.URL,
+				UserID:  "uid-household",
+			},
+		},
+	}
+
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	env.store = st
+
+	roster, err := config.NewStaticMemberRoster([]string{"alice", "bob", "charlie"})
+	if err != nil {
+		t.Fatalf("NewStaticMemberRoster: %v", err)
+	}
+
+	t.Setenv("ATTACHE_HA_VOICE_TOKEN", env.haSecret)
+	authSvc, err := auth.New(context.Background(), auth.Options{
+		Config: cfg,
+		Store:  st,
+		Roster: roster,
+	})
+	if err != nil {
+		t.Fatalf("auth.New: %v", err)
+	}
+	_, env.aliceSecret, err = authSvc.CreateMemberToken(context.Background(), "alice", "alice-cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, env.bobSecret, err = authSvc.CreateMemberToken(context.Background(), "bob", "bob-cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, env.charlieSecret, err = authSvc.CreateMemberToken(context.Background(), "charlie", "charlie-cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env.hub = events.NewHub(256)
+	pushSvc, err := push.New(context.Background(), push.Options{
+		Store:      st,
+		Hub:        env.hub,
+		HTTPClient: env.pushSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("push.New: %v", err)
+	}
+	env.push = pushSvc
+
+	env.chat = chat.NewService(cfg, st, nil, env.hub)
+	env.chat.SetRoster(roster)
+	env.chat.SetPushService(pushSvc)
+
+	announcer := voice.NewAnnouncer(voice.AnnouncerConfig{
+		HomeAssistantURL:   env.haSrv.URL,
+		DefaultSatelliteID: cfg.Voice.DefaultSatelliteID,
+		HTTPClient:         env.haSrv.Client(),
+	})
+	env.voice = voice.NewService(voice.ServiceOptions{
+		Config:         cfg,
+		Store:          st,
+		Chat:           env.chat,
+		Hub:            env.hub,
+		Announcer:      announcer,
+		ModelSwapDelay: 10 * time.Millisecond,
+	})
+
+	env.browser = browser.NewService(browser.Options{
+		Config:                cfg,
+		Roster:                roster,
+		Store:                 st,
+		Chat:                  env.chat,
+		Hub:                   env.hub,
+		Announcer:             announcer,
+		DriveDisconnectExpiry: driveExpiry,
+		KeepAliveInterval:     keepAlive,
+		SelectorPollInterval:  15 * time.Millisecond,
+	})
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start HTTP server with a late-bound mux so InternalURL is known before agent.Manager spawns fake pi.
+	mux := http.NewServeMux()
+	srv := httptest.NewUnstartedServer(nil)
+	srv.Start()
+	env.server = srv
+
+	env.agent = agent.NewManager(agent.ManagerConfig{
+		Binary:        exe,
+		SessionsDir:   cfg.SessionsDir(),
+		InternalURL:   srv.URL,
+		IdleTimeout:   5 * time.Minute,
+		ShutdownGrace: 500 * time.Millisecond,
+		ExtraEnv: []string{
+			fakepi.EnvHelperMode + "=1",
+			"FAKE_PI_ENV_OUT=" + env.envOutPath,
+		},
+		OnEvent: env.chat.HandleAgentEvent,
+	})
+	env.chat.SetAgentManager(env.agent)
+
+	api := httpapi.New(httpapi.Options{
+		Auth:           authSvc,
+		Chat:           env.chat,
+		Hub:            env.hub,
+		Push:           env.push,
+		Voice:          env.voice,
+		Browser:        env.browser,
+		AgentCallbacks: env.agent,
+	})
+	api.Register(mux)
+	srv.Config.Handler = api.Wrap(mux)
+
+	t.Cleanup(func() {
+		env.browser.Close()
+		env.voice.Close()
+		announcer.Close()
+		env.hub.Close()
+		env.chat.Close()
+		_ = env.agent.Shutdown(context.Background())
+		env.server.Close()
+		env.proxySrv.Close()
+		env.aliceCamoSrv.Close()
+		env.bobCamoSrv.Close()
+		env.houseCamoSrv.Close()
+		env.haSrv.Close()
+		env.pushSrv.Close()
+		_ = env.store.Close()
+	})
+
+	return env
+}
+
+func (e *browserTestEnv) doJSON(t *testing.T, method, path, bearer string, body any) (int, map[string]any) {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, e.server.URL+path, r)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	var out map[string]any
+	if len(bytes.TrimSpace(raw)) > 0 {
+		_ = json.Unmarshal(raw, &out)
+	}
+	return resp.StatusCode, out
+}
+
+func (e *browserTestEnv) startConvAndGetAgentToken(t *testing.T, ownerSecret, prompt string) (string, string) {
+	t.Helper()
+	status, conv := e.doJSON(t, http.MethodPost, "/api/v1/conversations", ownerSecret, map[string]any{
+		"title": "Browser Session",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create conversation status = %d, body = %v", status, conv)
+	}
+	convID := conv["id"].(string)
+
+	status, msgResp := e.doJSON(t, http.MethodPost, "/api/v1/conversations/"+convID+"/messages", ownerSecret, map[string]any{
+		"body": prompt,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("post message status = %d, body = %v", status, msgResp)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if tok, ok := e.agent.ActiveTokenForTest(convID); ok && tok != "" {
+			return convID, tok
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for active agent token for %s", convID)
+	return "", ""
+}
+
+func TestBrowserAgentProxyAllToolsTabIsolationAndVisionGate(t *testing.T) {
+	env := newBrowserTestEnv(t, browserTestOpts{})
+
+	convID, agentTok := env.startConvAndGetAgentToken(t, env.aliceSecret, "Start browser test")
+
+	// Verify CAMOFOX_ACCESS_KEY was stripped from the spawned pi child process environment.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(env.envOutPath); err == nil && len(raw) > 0 {
+			if strings.Contains(string(raw), "CAMOFOX_ACCESS_KEY") || strings.Contains(string(raw), "camofox-secret-key-xyz") {
+				t.Fatalf("CAMOFOX_ACCESS_KEY leaked into pi child environment:\n%s", string(raw))
+			}
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// 1. browser_navigate auto-creates a tab with sessionKey = conversation_id.
+	status, nav := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", agentTok, map[string]any{
+		"url": "https://example.test/start",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("navigate status = %d, body = %v", status, nav)
+	}
+	tab1, _ := nav["tab_id"].(string)
+	if tab1 == "" {
+		t.Fatalf("expected tab_id from navigate, got %v", nav)
+	}
+	env.aliceCamofox.mu.Lock()
+	if len(env.aliceCamofox.createTabPayloads) != 1 {
+		t.Fatalf("expected 1 POST /tabs call, got %d", len(env.aliceCamofox.createTabPayloads))
+	}
+	if gotSK := env.aliceCamofox.createTabPayloads[0]["sessionKey"]; gotSK != convID {
+		t.Fatalf("sessionKey = %v, want %q", gotSK, convID)
+	}
+	if gotUID := env.aliceCamofox.createTabPayloads[0]["userId"]; gotUID != "uid-alice" {
+		t.Fatalf("userId = %v, want uid-alice", gotUID)
+	}
+	env.aliceCamofox.mu.Unlock()
+
+	// 2. browser_snapshot defaults to the Conversation's active tab.
+	status, snap := env.doJSON(t, http.MethodPost, "/internal/agent/browser/snapshot", agentTok, map[string]any{})
+	if status != http.StatusOK || !strings.Contains(fmt.Sprint(snap["snapshot"]), "https://example.test/start") {
+		t.Fatalf("snapshot status = %d, body = %v", status, snap)
+	}
+
+	// 3. browser_click, browser_type, browser_press, browser_scroll, browser_back.
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/click", agentTok, map[string]any{"ref": "e3"}); st != http.StatusOK {
+		t.Fatalf("click status = %d, body = %v", st, body)
+	}
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/type", agentTok, map[string]any{"ref": "e2", "text": "hello"}); st != http.StatusOK {
+		t.Fatalf("type status = %d, body = %v", st, body)
+	}
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/press", agentTok, map[string]any{"key": "Enter"}); st != http.StatusOK {
+		t.Fatalf("press status = %d, body = %v", st, body)
+	}
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/scroll", agentTok, map[string]any{"direction": "down", "amount": 300}); st != http.StatusOK {
+		t.Fatalf("scroll status = %d, body = %v", st, body)
+	}
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/back", agentTok, map[string]any{}); st != http.StatusOK || body["url"] != "https://example.test/previous" {
+		t.Fatalf("back status = %d, body = %v", st, body)
+	}
+
+	// 4. browser_select maps "value" -> Camofox "option".
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/select", agentTok, map[string]any{"ref": "e4", "value": "monthly"}); st != http.StatusOK {
+		t.Fatalf("select status = %d, body = %v", st, body)
+	}
+	env.aliceCamofox.mu.Lock()
+	if len(env.aliceCamofox.selectPayloads) != 1 || env.aliceCamofox.selectPayloads[0]["option"] != "monthly" {
+		t.Fatalf("expected Camofox select payload option=monthly, got %+v", env.aliceCamofox.selectPayloads)
+	}
+	env.aliceCamofox.mu.Unlock()
+
+	// 5. browser_wait with ms and with selector (polling snapshot when evaluate is disabled).
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/wait", agentTok, map[string]any{"ms": 20}); st != http.StatusOK {
+		t.Fatalf("wait ms status = %d, body = %v", st, body)
+	}
+	env.aliceCamofox.mu.Lock()
+	env.aliceCamofox.snapshotPollsUntilMatch = 2
+	env.aliceCamofox.snapshotMatchText = "Dashboard Ready"
+	env.aliceCamofox.mu.Unlock()
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/wait", agentTok, map[string]any{"selector": "Dashboard Ready", "ms": 1000}); st != http.StatusOK || body["ready"] != true {
+		t.Fatalf("wait selector status = %d, body = %v", st, body)
+	}
+
+	// 6. browser_screenshot on vision-capable active model reads raw image/png bytes and returns base64.
+	st, shot := env.doJSON(t, http.MethodPost, "/internal/agent/browser/screenshot", agentTok, map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("screenshot (vision model) status = %d, body = %v", st, shot)
+	}
+	rawDecoded, err := base64.StdEncoding.DecodeString(fmt.Sprint(shot["data"]))
+	if err != nil || !bytes.Equal(rawDecoded, env.aliceCamofox.pngBytes) {
+		t.Fatalf("screenshot decoded bytes mismatch (err=%v, len=%d)", err, len(rawDecoded))
+	}
+	if shot["mime_type"] != "image/png" {
+		t.Fatalf("screenshot mime_type = %v, want image/png", shot["mime_type"])
+	}
+
+	// 7. Switch Conversation to text-only model ("fast"): browser_screenshot MUST return 409 model_lacks_vision
+	// with actionable instructions WITHOUT hitting Camofox /screenshot.
+	swStatus, swBody := env.doJSON(t, http.MethodPut, "/api/v1/conversations/"+convID+"/model", env.aliceSecret, map[string]any{
+		"model": "fast",
+	})
+	if swStatus != http.StatusOK {
+		t.Fatalf("switch model to fast status = %d, body = %v", swStatus, swBody)
+	}
+	env.aliceCamofox.mu.Lock()
+	beforeShotCalls := env.aliceCamofox.screenshotCalls
+	env.aliceCamofox.mu.Unlock()
+
+	st, shotErr := env.doJSON(t, http.MethodPost, "/internal/agent/browser/screenshot", agentTok, map[string]any{})
+	if st != http.StatusConflict {
+		t.Fatalf("screenshot (text-only model) status = %d, want 409 (body=%v)", st, shotErr)
+	}
+	errMap, _ := shotErr["error"].(map[string]any)
+	if errMap["code"] != "model_lacks_vision" {
+		t.Fatalf("error.code = %v, want model_lacks_vision", errMap["code"])
+	}
+	errMsg := fmt.Sprint(errMap["message"])
+	if !strings.Contains(errMsg, "browser_snapshot") {
+		t.Fatalf("expected actionable error mentioning browser_snapshot, got %q", errMsg)
+	}
+	env.aliceCamofox.mu.Lock()
+	afterShotCalls := env.aliceCamofox.screenshotCalls
+	env.aliceCamofox.mu.Unlock()
+	if afterShotCalls != beforeShotCalls {
+		t.Fatalf("expected Camofox /screenshot not to be called for text-only model (calls %d -> %d)", beforeShotCalls, afterShotCalls)
+	}
+
+	// 8. browser_tabs list/open/activate/close scoped strictly to Conversation's tab group.
+	conv2ID, agentTok2 := env.startConvAndGetAgentToken(t, env.aliceSecret, "Second conversation")
+	st, nav2 := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", agentTok2, map[string]any{
+		"url": "https://other.test/page",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("conv2 navigate status = %d, body = %v", st, nav2)
+	}
+	conv2Tab := nav2["tab_id"].(string)
+
+	// Open a second tab in conv1.
+	st, opened := env.doJSON(t, http.MethodPost, "/internal/agent/browser/tabs", agentTok, map[string]any{
+		"action": "open",
+		"url":    "https://example.test/second",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("tabs open status = %d, body = %v", st, opened)
+	}
+	tab2 := opened["tab_id"].(string)
+
+	// Listing tabs in conv1 returns only conv1's 2 tabs, never conv2's tab.
+	st, listed := env.doJSON(t, http.MethodPost, "/internal/agent/browser/tabs", agentTok, map[string]any{
+		"action": "list",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("tabs list status = %d, body = %v", st, listed)
+	}
+	tabsArr, _ := listed["tabs"].([]any)
+	if len(tabsArr) != 2 {
+		t.Fatalf("conv1 tabs count = %d (%v), want 2", len(tabsArr), tabsArr)
+	}
+	for _, rawTab := range tabsArr {
+		tm := rawTab.(map[string]any)
+		if tm["tab_id"] == conv2Tab {
+			t.Fatalf("conv1 tabs list leaked conv2 tab %s", conv2Tab)
+		}
+	}
+
+	// conv1 cannot activate or close conv2's tab.
+	st, _ = env.doJSON(t, http.MethodPost, "/internal/agent/browser/tabs", agentTok, map[string]any{
+		"action": "activate",
+		"tab_id": conv2Tab,
+	})
+	if st != http.StatusForbidden && st != http.StatusNotFound {
+		t.Fatalf("activating another conversation's tab status = %d, want 403 or 404", st)
+	}
+	_ = conv2ID
+
+	// Activate tab1, then close tab2.
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/tabs", agentTok, map[string]any{"action": "activate", "tab_id": tab1}); st != http.StatusOK {
+		t.Fatalf("tabs activate status = %d, body = %v", st, body)
+	}
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/tabs", agentTok, map[string]any{"action": "close", "tab_id": tab2}); st != http.StatusOK {
+		t.Fatalf("tabs close status = %d, body = %v", st, body)
+	}
+}
+
+func TestBrowserDrivingLockKeepAliveStorageStateAndResume(t *testing.T) {
+	env := newBrowserTestEnv(t, browserTestOpts{
+		driveExpiry: 5 * time.Second,
+		keepAlive:   25 * time.Millisecond,
+	})
+
+	// Create Alice's group Conversation with Bob as a Participant, and a second Alice Conversation, plus Bob's own Conversation.
+	status, conv1 := env.doJSON(t, http.MethodPost, "/api/v1/conversations", env.aliceSecret, map[string]any{
+		"title":        "Alice Group",
+		"participants": []string{"bob"},
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create conv1 status = %d, body = %v", status, conv1)
+	}
+	conv1ID := conv1["id"].(string)
+
+	// Trigger fake pi in conv1 and navigate so conv1 has an active tab.
+	status, _ = env.doJSON(t, http.MethodPost, "/api/v1/conversations/"+conv1ID+"/messages", env.aliceSecret, map[string]any{
+		"body": "@atty open portal",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("post conv1 msg status = %d", status)
+	}
+	var tok1 string
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if tk, ok := env.agent.ActiveTokenForTest(conv1ID); ok && tk != "" {
+			tok1 = tk
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if tok1 == "" {
+		t.Fatal("timed out waiting for conv1 agent token")
+	}
+
+	st, nav1 := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", tok1, map[string]any{"url": "https://bank.test/login"})
+	if st != http.StatusOK {
+		t.Fatalf("navigate conv1 status = %d, body = %v", st, nav1)
+	}
+	tab1 := nav1["tab_id"].(string)
+
+	// Second Conversation owned by Alice (shares Alice's Browser Profile) + Conversation owned by Bob.
+	_, tokAlice2 := env.startConvAndGetAgentToken(t, env.aliceSecret, "Alice second conversation")
+	_, tokBob := env.startConvAndGetAgentToken(t, env.bobSecret, "Bob conversation")
+
+	// Profile access checks: Alice (owner), Bob (Participant in Alice's conv), household allowed; Charlie forbidden; unknown 404.
+	if st, _ := env.doJSON(t, http.MethodGet, "/api/v1/browser/alice/status", env.aliceSecret, nil); st != http.StatusOK {
+		t.Fatalf("alice own status = %d, want 200", st)
+	}
+	if st, _ := env.doJSON(t, http.MethodGet, "/api/v1/browser/alice/status?conversation_id="+conv1ID, env.bobSecret, nil); st != http.StatusOK {
+		t.Fatalf("bob participant status = %d, want 200", st)
+	}
+	if st, _ := env.doJSON(t, http.MethodGet, "/api/v1/browser/household/status", env.charlieSecret, nil); st != http.StatusOK {
+		t.Fatalf("charlie household status = %d, want 200", st)
+	}
+	if st, _ := env.doJSON(t, http.MethodGet, "/api/v1/browser/alice/status", env.charlieSecret, nil); st != http.StatusForbidden {
+		t.Fatalf("charlie non-participant status = %d, want 403", st)
+	}
+	if st, _ := env.doJSON(t, http.MethodGet, "/api/v1/browser/nonexistent/status", env.aliceSecret, nil); st != http.StatusNotFound {
+		t.Fatalf("unknown profile status = %d, want 404", st)
+	}
+
+	// Subscribe to SSE events to observe browser_status broadcasts.
+	sseSub := env.hub.Subscribe(context.Background(), "alice", events.SubscribeOptions{ConversationID: conv1ID})
+	defer sseSub.Close()
+
+	// Bob (Participant in Alice's group Conversation) starts driving Alice's Browser Profile.
+	st, driveResp := env.doJSON(t, http.MethodPost, "/api/v1/browser/alice/drive", env.bobSecret, map[string]any{
+		"conversation_id": conv1ID,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("POST /drive status = %d, body = %v", st, driveResp)
+	}
+	if driveResp["mode"] != "driving" || driveResp["driver"] != "bob" {
+		t.Fatalf("unexpected drive status: %+v", driveResp)
+	}
+
+	// Verify active tab was raised via POST /tabs/:tabId/activate.
+	env.aliceCamofox.mu.Lock()
+	activated := append([]string(nil), env.aliceCamofox.activateCalls...)
+	env.aliceCamofox.mu.Unlock()
+	if len(activated) == 0 || activated[len(activated)-1] != tab1 {
+		t.Fatalf("expected POST /tabs/%s/activate on drive start, got %v", tab1, activated)
+	}
+
+	// Verify browser_status SSE event was broadcast.
+	waitForEventType(t, sseSub.Events, events.TypeBrowserStatus, 2*time.Second)
+
+	// Another Member (Alice) cannot start driving while Bob holds the lock.
+	if st, body := env.doJSON(t, http.MethodPost, "/api/v1/browser/alice/drive", env.aliceSecret, map[string]any{"conversation_id": conv1ID}); st != http.StatusConflict {
+		t.Fatalf("second driver status = %d, want 409 (body=%v)", st, body)
+	}
+
+	// Verify EVERY /internal/agent/browser/* route on Alice's profile fails with 409 browser_in_user_driven_mode naming "bob",
+	// both in conv1 AND in Alice's second Conversation!
+	agentRoutes := []struct {
+		path string
+		body map[string]any
+	}{
+		{"/internal/agent/browser/navigate", map[string]any{"url": "https://example.test"}},
+		{"/internal/agent/browser/snapshot", map[string]any{}},
+		{"/internal/agent/browser/click", map[string]any{"ref": "e1"}},
+		{"/internal/agent/browser/type", map[string]any{"ref": "e1", "text": "x"}},
+		{"/internal/agent/browser/press", map[string]any{"key": "Enter"}},
+		{"/internal/agent/browser/select", map[string]any{"ref": "e1", "value": "a"}},
+		{"/internal/agent/browser/scroll", map[string]any{"direction": "down"}},
+		{"/internal/agent/browser/back", map[string]any{}},
+		{"/internal/agent/browser/wait", map[string]any{"ms": 10}},
+		{"/internal/agent/browser/screenshot", map[string]any{}},
+		{"/internal/agent/browser/tabs", map[string]any{"action": "list"}},
+		{"/internal/agent/browser/request-help", map[string]any{"reason": "stuck"}},
+	}
+	wantMsg := "bob is driving the browser right now. Wait until they hand back before using browser tools."
+	for _, rt := range agentRoutes {
+		st, body := env.doJSON(t, http.MethodPost, rt.path, tok1, rt.body)
+		if st != http.StatusConflict {
+			t.Fatalf("%s during driving status = %d, want 409 (body=%v)", rt.path, st, body)
+		}
+		errObj, _ := body["error"].(map[string]any)
+		if errObj["code"] != "browser_in_user_driven_mode" || errObj["message"] != wantMsg {
+			t.Fatalf("%s error = %+v, want code=browser_in_user_driven_mode message=%q", rt.path, errObj, wantMsg)
+		}
+	}
+	// Second Alice Conversation sharing Alice's Browser Profile is also locked.
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", tokAlice2, map[string]any{"url": "https://a2.test"}); st != http.StatusConflict {
+		t.Fatalf("alice conv2 during driving status = %d, want 409 (body=%v)", st, body)
+	}
+	// Bob's own Browser Profile is completely unaffected!
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", tokBob, map[string]any{"url": "https://bob.test"}); st != http.StatusOK {
+		t.Fatalf("bob profile navigate while alice profile locked status = %d, want 200 (body=%v)", st, body)
+	}
+
+	// Wait for at least 2 keep-alive pings to GET /tabs/:tabId/downloads?userId=uid-alice.
+	kaDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(kaDeadline) {
+		env.aliceCamofox.mu.Lock()
+		n := len(env.aliceCamofox.keepAliveCalls)
+		env.aliceCamofox.mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	env.aliceCamofox.mu.Lock()
+	if len(env.aliceCamofox.keepAliveCalls) < 2 || env.aliceCamofox.keepAliveCalls[0] != tab1 {
+		t.Fatalf("expected >=2 keep-alive pings for %s, got %v", tab1, env.aliceCamofox.keepAliveCalls)
+	}
+	env.aliceCamofox.mu.Unlock()
+
+	// Alice cannot hand back Bob's active driving session.
+	if st, _ := env.doJSON(t, http.MethodPost, "/api/v1/browser/alice/hand-back", env.aliceSecret, map[string]any{
+		"conversation_id": conv1ID,
+	}); st != http.StatusForbidden {
+		t.Fatalf("non-driver hand-back status = %d, want 403", st)
+	}
+
+	// Bob hands back with an optional note.
+	st, hbResp := env.doJSON(t, http.MethodPost, "/api/v1/browser/alice/hand-back", env.bobSecret, map[string]any{
+		"conversation_id": conv1ID,
+		"note":            "Signed in and passed 2FA",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("POST /hand-back status = %d, body = %v", st, hbResp)
+	}
+	if hbResp["mode"] != "idle" || hbResp["driving"] != false {
+		t.Fatalf("unexpected status after hand-back: %+v", hbResp)
+	}
+
+	// Verify GET /sessions/uid-alice/storage_state was called on hand-back.
+	env.aliceCamofox.mu.Lock()
+	savedUsers := append([]string(nil), env.aliceCamofox.storageStateCalls...)
+	env.aliceCamofox.mu.Unlock()
+	if len(savedUsers) != 1 || savedUsers[0] != "uid-alice" {
+		t.Fatalf("expected 1 storage_state call for uid-alice, got %v", savedUsers)
+	}
+
+	// Verify keep-alive stops after hand-back.
+	time.Sleep(80 * time.Millisecond)
+	env.aliceCamofox.mu.Lock()
+	kaAfter1 := len(env.aliceCamofox.keepAliveCalls)
+	env.aliceCamofox.mu.Unlock()
+	time.Sleep(80 * time.Millisecond)
+	env.aliceCamofox.mu.Lock()
+	kaAfter2 := len(env.aliceCamofox.keepAliveCalls)
+	env.aliceCamofox.mu.Unlock()
+	if kaAfter2 != kaAfter1 {
+		t.Fatalf("keep-alive continued after hand-back: %d -> %d", kaAfter1, kaAfter2)
+	}
+
+	// Verify browser_drive_started, browser_drive_ended, and Atty's resumed reply containing Bob's note appear in messages!
+	var sawStart, sawEnd, sawResume bool
+	msgDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(msgDeadline) {
+		msgs, err := env.store.ListAllMessages(context.Background(), conv1ID)
+		if err == nil {
+			for _, m := range msgs {
+				if m.EventKind != nil && *m.EventKind == "browser_drive_started" {
+					sawStart = true
+				}
+				if m.EventKind != nil && *m.EventKind == "browser_drive_ended" {
+					sawEnd = true
+				}
+				if m.SenderKind == "agent" && strings.Contains(m.BodyMarkdown, "Signed in and passed 2FA") {
+					sawResume = true
+				}
+			}
+			if sawStart && sawEnd && sawResume {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !sawStart || !sawEnd || !sawResume {
+		t.Fatalf("expected browser_drive_started (%v), browser_drive_ended (%v), and resumed Atty message with note (%v)", sawStart, sawEnd, sawResume)
+	}
+
+	// Agent browser tools work again after hand-back.
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/snapshot", tok1, map[string]any{}); st != http.StatusOK {
+		t.Fatalf("snapshot after hand-back status = %d, want 200 (body=%v)", st, body)
+	}
+}
+
+func TestBrowserDisconnectExpiryAutoHandBackAndReconnectCancel(t *testing.T) {
+	env := newBrowserTestEnv(t, browserTestOpts{
+		driveExpiry: 120 * time.Millisecond,
+		keepAlive:   500 * time.Millisecond,
+	})
+
+	convID, tok := env.startConvAndGetAgentToken(t, env.aliceSecret, "Disconnect expiry test")
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", tok, map[string]any{"url": "https://expiry.test"}); st != http.StatusOK {
+		t.Fatalf("navigate status = %d, body = %v", st, body)
+	}
+
+	if st, body := env.doJSON(t, http.MethodPost, "/api/v1/browser/alice/drive", env.aliceSecret, map[string]any{"conversation_id": convID}); st != http.StatusOK {
+		t.Fatalf("drive status = %d, body = %v", st, body)
+	}
+
+	// Disconnect then reconnect BEFORE expiry: timer must cancel and lock must remain held.
+	env.browser.NotifyDriverDisconnected("alice", "alice")
+	time.Sleep(40 * time.Millisecond)
+	env.browser.NotifyDriverConnected("alice", "alice")
+	time.Sleep(150 * time.Millisecond)
+
+	stObj, err := env.browser.Status("alice")
+	if err != nil || !stObj.Driving {
+		t.Fatalf("expected driving lock to remain active after reconnect before expiry, got %+v (err=%v)", stObj, err)
+	}
+
+	// Now disconnect and let expiry elapse: auto-hand-back runs storage_state, releases lock, posts notice, resumes Atty.
+	env.browser.NotifyDriverDisconnected("alice", "alice")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		stObj, _ = env.browser.Status("alice")
+		if !stObj.Driving {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if stObj.Driving {
+		t.Fatalf("expected driving lock to auto-release after disconnect expiry, still %+v", stObj)
+	}
+
+	env.aliceCamofox.mu.Lock()
+	saved := append([]string(nil), env.aliceCamofox.storageStateCalls...)
+	env.aliceCamofox.mu.Unlock()
+	if len(saved) != 1 || saved[0] != "uid-alice" {
+		t.Fatalf("expected storage_state save on disconnect expiry, got %v", saved)
+	}
+
+	// Verify browser_drive_ended notice and agent tool unlocked.
+	msgs, err := env.store.ListAllMessages(context.Background(), convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawEnd bool
+	for _, m := range msgs {
+		if m.EventKind != nil && *m.EventKind == "browser_drive_ended" {
+			sawEnd = true
+		}
+	}
+	if !sawEnd {
+		t.Fatalf("expected browser_drive_ended notice after disconnect expiry")
+	}
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/snapshot", tok, map[string]any{}); st != http.StatusOK {
+		t.Fatalf("snapshot after disconnect expiry status = %d, want 200 (body=%v)", st, body)
+	}
+}
+
+func waitForEventType(t *testing.T, ch <-chan events.Event, wantType string, timeout time.Duration) events.Event {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case evt, ok := <-ch:
+			if !ok {
+				t.Fatalf("event channel closed waiting for %s", wantType)
+			}
+			if evt.Type == wantType {
+				return evt
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for SSE event %s", wantType)
+		}
+	}
+}
+
+func TestBrowserRequestHelpPushNotificationsVoiceExceptionAndSingleAnnouncement(t *testing.T) {
+	env := newBrowserTestEnv(t, browserTestOpts{})
+
+	// Subscribe Alice and Bob push devices using valid P-256 keys from apiPushDevice helper.
+	aliceDev := newAPIPushDevice(t, "Alice Phone", "/push/alice-phone")
+	bobDev := newAPIPushDevice(t, "Bob Phone", "/push/bob-phone")
+
+	if st, body := env.doJSON(t, http.MethodPost, "/api/v1/push/subscriptions", env.aliceSecret, map[string]any{
+		"label":    aliceDev.label,
+		"endpoint": env.pushSrv.URL + aliceDev.path,
+		"p256dh":   aliceDev.p256dhB64,
+		"auth":     aliceDev.authB64,
+	}); st != http.StatusCreated {
+		t.Fatalf("subscribe alice push status = %d, body = %v", st, body)
+	}
+	if st, body := env.doJSON(t, http.MethodPost, "/api/v1/push/subscriptions", env.bobSecret, map[string]any{
+		"label":    bobDev.label,
+		"endpoint": env.pushSrv.URL + bobDev.path,
+		"p256dh":   bobDev.p256dhB64,
+		"auth":     bobDev.authB64,
+	}); st != http.StatusCreated {
+		t.Fatalf("subscribe bob push status = %d, body = %v", st, body)
+	}
+
+	// --- Case 1: Web Conversation -> raises tab, persists browser_help_request, pushes to Participant, suppresses turn's Atty-answer push. ---
+	convID, tok := env.startConvAndGetAgentToken(t, env.aliceSecret, "Open site")
+	// Drain the push from the initial "Open site" answer.
+	select {
+	case <-env.pushCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected initial answer push for alice")
+	}
+
+	st, nav := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", tok, map[string]any{"url": "https://shop.test/checkout"})
+	if st != http.StatusOK {
+		t.Fatalf("navigate status = %d, body = %v", st, nav)
+	}
+	tabID := nav["tab_id"].(string)
+
+	// Send message that makes fake pi call POST /internal/agent/browser/request-help over loopback!
+	if st, body := env.doJSON(t, http.MethodPost, "/api/v1/conversations/"+convID+"/messages", env.aliceSecret, map[string]any{
+		"body": "BROWSER_HELP:Solve the checkout CAPTCHA",
+	}); st != http.StatusCreated {
+		t.Fatalf("post BROWSER_HELP status = %d, body = %v", st, body)
+	}
+
+	// Wait for push delivery from browser_help_request.
+	select {
+	case got := <-env.pushCh:
+		if got != "alice-phone" {
+			t.Fatalf("unexpected push recipient %q, want alice-phone", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for browser_help_request push")
+	}
+
+	// Confirm the turn's Atty-answer push was suppressed (no second push arrives after turn completes).
+	time.Sleep(150 * time.Millisecond)
+	select {
+	case extra := <-env.pushCh:
+		t.Fatalf("expected Atty-answer push to be suppressed after browser_help_request, got extra push for %q", extra)
+	default:
+	}
+
+	// Confirm active tab was raised and browser_help_request system message was persisted.
+	env.aliceCamofox.mu.Lock()
+	acts := append([]string(nil), env.aliceCamofox.activateCalls...)
+	env.aliceCamofox.mu.Unlock()
+	if len(acts) == 0 || acts[len(acts)-1] != tabID {
+		t.Fatalf("expected tab %s to be raised on request-help, got %v", tabID, acts)
+	}
+	msgs, err := env.store.ListAllMessages(context.Background(), convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawHelpMsg bool
+	for _, m := range msgs {
+		if m.EventKind != nil && *m.EventKind == "browser_help_request" && strings.Contains(m.BodyMarkdown, "Solve the checkout CAPTCHA") {
+			sawHelpMsg = true
+		}
+	}
+	if !sawHelpMsg {
+		t.Fatalf("expected browser_help_request message in SQLite, got %+v", msgs)
+	}
+
+	// Confirm web Conversation triggered ZERO satellite announcements.
+	env.annMu.Lock()
+	webAnns := len(env.announcements)
+	env.annMu.Unlock()
+	if webAnns != 0 {
+		t.Fatalf("expected 0 satellite announcements for web conversation, got %d", webAnns)
+	}
+
+	// --- Case 2: Member-owned voice_delegation Conversation -> updates voice_tasks to needs_browser,
+	// sends Web Push to owner Member (exception!), AND announces ONCE on originating satellite. ---
+	reqVoiceMember, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/voice/ask", bytes.NewBufferString(`{
+		"task": "BROWSER_HELP:Sign into Alice's library account",
+		"satellite_id": "assist_satellite.office_dot"
+	}`))
+	reqVoiceMember.Header.Set("Authorization", "Bearer "+env.haSecret)
+	reqVoiceMember.Header.Set("Content-Type", "application/json")
+	reqVoiceMember.Header.Set("X-Attache-Speaker", "alice")
+	respVM, err := http.DefaultClient.Do(reqVoiceMember)
+	if err != nil {
+		t.Fatalf("POST /api/v1/voice/ask (member): %v", err)
+	}
+	var vmBody map[string]any
+	_ = json.NewDecoder(respVM.Body).Decode(&vmBody)
+	respVM.Body.Close()
+	if respVM.StatusCode != http.StatusOK {
+		t.Fatalf("voice ask member status = %d, body = %v", respVM.StatusCode, vmBody)
+	}
+	memberTaskID := vmBody["task_id"].(string)
+
+	// Expect Web Push to Alice (Member-owned voice Conversation exception!).
+	select {
+	case got := <-env.pushCh:
+		if got != "alice-phone" {
+			t.Fatalf("member voice help push went to %q, want alice-phone", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Member-owned voice browser_help_request push")
+	}
+
+	// Expect satellite announcement on assist_satellite.office_dot.
+	select {
+	case ann := <-env.announceCh:
+		if ann.EntityID != "assist_satellite.office_dot" {
+			t.Fatalf("announcement entity = %q, want assist_satellite.office_dot", ann.EntityID)
+		}
+		if !strings.Contains(ann.Message, "library account") {
+			t.Fatalf("announcement message = %q, want reference to library account", ann.Message)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for satellite announcement on member voice help request")
+	}
+
+	// Wait briefly to confirm ONLY ONE announcement was emitted (not repeated on turn completion!).
+	time.Sleep(200 * time.Millisecond)
+	select {
+	case dup := <-env.announceCh:
+		t.Fatalf("expected only ONE satellite announcement for browser_help_request, got duplicate: %+v", dup)
+	default:
+	}
+
+	// Confirm voice_tasks row transitioned to needs_browser.
+	vt, err := env.store.GetVoiceTask(context.Background(), memberTaskID)
+	if err != nil || vt.Status != "needs_browser" {
+		t.Fatalf("member voice task status = %q (err=%v), want needs_browser", vt.Status, err)
+	}
+
+	// --- Case 3: household voice_delegation Conversation -> updates voice_tasks to needs_browser,
+	// announces ONCE on satellite, and sends ZERO Web Push notifications! ---
+	reqVoiceHouse, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/voice/ask", bytes.NewBufferString(`{
+		"task": "BROWSER_HELP:Log into the shared grocery store",
+		"satellite_id": "assist_satellite.kitchen_dot"
+	}`))
+	reqVoiceHouse.Header.Set("Authorization", "Bearer "+env.haSecret)
+	reqVoiceHouse.Header.Set("Content-Type", "application/json")
+	respVH, err := http.DefaultClient.Do(reqVoiceHouse)
+	if err != nil {
+		t.Fatalf("POST /api/v1/voice/ask (household): %v", err)
+	}
+	var vhBody map[string]any
+	_ = json.NewDecoder(respVH.Body).Decode(&vhBody)
+	respVH.Body.Close()
+	if respVH.StatusCode != http.StatusOK {
+		t.Fatalf("voice ask household status = %d, body = %v", respVH.StatusCode, vhBody)
+	}
+	houseTaskID := vhBody["task_id"].(string)
+
+	// Expect satellite announcement on assist_satellite.kitchen_dot.
+	select {
+	case ann := <-env.announceCh:
+		if ann.EntityID != "assist_satellite.kitchen_dot" {
+			t.Fatalf("household announcement entity = %q, want assist_satellite.kitchen_dot", ann.EntityID)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for household voice browser help announcement")
+	}
+
+	// Confirm NO duplicate announcement and ZERO Web Push notifications for household voice Conversation!
+	time.Sleep(200 * time.Millisecond)
+	select {
+	case dup := <-env.announceCh:
+		t.Fatalf("expected only ONE satellite announcement for household voice help request, got duplicate: %+v", dup)
+	default:
+	}
+	select {
+	case leakedPush := <-env.pushCh:
+		t.Fatalf("household voice browser_help_request must stay silent on phones, got push for %q", leakedPush)
+	default:
+	}
+
+	vhTask, err := env.store.GetVoiceTask(context.Background(), houseTaskID)
+	if err != nil || vhTask.Status != "needs_browser" {
+		t.Fatalf("household voice task status = %q (err=%v), want needs_browser", vhTask.Status, err)
+	}
+}

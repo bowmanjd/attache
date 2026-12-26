@@ -87,6 +87,45 @@ func (s *Store) UpdateVoiceTask(ctx context.Context, id string, p UpdateVoiceTas
 	return s.GetVoiceTask(ctx, id)
 }
 
+// MarkActiveVoiceTasksNeedsBrowser transitions any active voice_tasks row for
+// conversationID to status 'needs_browser' when Atty requests User-Driven Browsing.
+func (s *Store) MarkActiveVoiceTasksNeedsBrowser(ctx context.Context, conversationID, summary string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE voice_tasks
+		SET status = 'needs_browser',
+		    summary = COALESCE(NULLIF(?, ''), summary)
+		WHERE conversation_id = ?
+		  AND status IN ('waiting_for_model', 'running')`,
+		strings.TrimSpace(summary), strings.TrimSpace(conversationID),
+	)
+	if err != nil {
+		return fmt.Errorf("mark voice_tasks needs_browser for %s: %w", conversationID, err)
+	}
+	return nil
+}
+
+// MemberParticipatesInOwnerConversation reports whether memberID is a Participant
+// in any Conversation owned by owner (case-insensitive).
+func (s *Store) MemberParticipatesInOwnerConversation(ctx context.Context, memberID, owner string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT 1
+		FROM participants p
+		JOIN conversations c ON c.id = p.conversation_id
+		WHERE LOWER(p.member_id) = LOWER(?)
+		  AND LOWER(c.owner) = LOWER(?)
+		LIMIT 1`,
+		strings.TrimSpace(memberID), strings.TrimSpace(owner),
+	).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check participant access to owner %s: %w", owner, err)
+	}
+	return true, nil
+}
+
 func (s *Store) GetVoiceTask(ctx context.Context, id string) (VoiceTask, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT vt.id, vt.conversation_id, c.owner, c.title, vt.satellite_id,

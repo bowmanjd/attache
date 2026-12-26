@@ -16,6 +16,7 @@ import (
 
 	"github.com/bowmanjd/attache/internal/agent"
 	"github.com/bowmanjd/attache/internal/auth"
+	"github.com/bowmanjd/attache/internal/browser"
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/models"
@@ -30,6 +31,7 @@ type Options struct {
 	Chat     *chat.Service
 	Hub      *events.Hub
 	Push     *push.Service
+	Browser  *browser.Service
 	PageSize int
 }
 
@@ -38,6 +40,7 @@ type Server struct {
 	chat     *chat.Service
 	hub      *events.Hub
 	push     *push.Service
+	browser  *browser.Service
 	pageSize int
 	renderer *Renderer
 	tmpl     *template.Template
@@ -53,6 +56,8 @@ type messageView struct {
 	BodyHTML          template.HTML
 	Attachments       []store.Attachment
 	ToolSummary       *agent.ToolSummary
+	EventKind         string
+	BrowserProfile    string
 }
 
 type stepView struct {
@@ -213,6 +218,7 @@ func New(opts Options) (*Server, error) {
 		chat:     opts.Chat,
 		hub:      opts.Hub,
 		push:     pushSvc,
+		browser:  opts.Browser,
 		pageSize: pageSize,
 		renderer: NewRenderer(),
 		tmpl:     tmpl,
@@ -337,7 +343,7 @@ func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) 
 		Active:            &active,
 		CanArchive:        canAdmin,
 		CanDelete:         canAdmin,
-		Messages:          s.toMessageViews(page.Messages, active.Participants),
+		Messages:          s.toMessageViews(page.Messages, active.Participants, active.Owner),
 		HistoryLoader:     loader,
 		IsStreaming:       s.chat.IsStreaming(convID),
 		SlashCommands:     s.chat.SlashMenuCommands(r.Context(), member, convID),
@@ -732,7 +738,7 @@ func (s *Server) handleOlderMessages(w http.ResponseWriter, r *http.Request) {
 		}))
 	}
 	for _, m := range page.Messages {
-		out.WriteString(s.renderMessageHTML(m, conv.Participants))
+		out.WriteString(s.renderMessageHTML(m, conv.Participants, conv.Owner))
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(out.String()))
@@ -1417,11 +1423,13 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 							_, _, _ = s.chat.MarkConversationRead(r.Context(), member, activeConvID, msg.ID)
 						}
 						var participants []string
+						var owner string
 						if conv, err := s.chat.GetConversation(r.Context(), member, activeConvID); err == nil {
 							participants = conv.Participants
+							owner = conv.Owner
 						}
 						out.WriteString(`<hx-partial hx-target="#message-list" hx-swap="beforeend">`)
-						out.WriteString(s.renderMessageHTML(msg, participants))
+						out.WriteString(s.renderMessageHTML(msg, participants, owner))
 						out.WriteString(`</hx-partial>`)
 						if msg.SenderKind == "member" && s.chat.IsStreaming(activeConvID) {
 							out.WriteString(s.renderStopButtonPartial(activeConvID, true))
@@ -1446,15 +1454,17 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 							_, _, _ = s.chat.MarkConversationRead(r.Context(), member, activeConvID, msg.ID)
 						}
 						var participants []string
+						var owner string
 						if conv, err := s.chat.GetConversation(r.Context(), member, activeConvID); err == nil {
 							participants = conv.Participants
+							owner = conv.Owner
 						}
 						out.WriteString(`<hx-partial hx-target="#stream-finished" hx-swap="innerHTML"></hx-partial>`)
 						out.WriteString(`<hx-partial hx-target="#stream-trailing" hx-swap="innerHTML"></hx-partial>`)
 						out.WriteString(`<hx-partial hx-target="#stream-status" hx-swap="innerHTML"></hx-partial>`)
 						out.WriteString(s.renderStopButtonPartial(activeConvID, false))
 						out.WriteString(`<hx-partial hx-target="#message-list" hx-swap="beforeend">`)
-						out.WriteString(s.renderMessageHTML(msg, participants))
+						out.WriteString(s.renderMessageHTML(msg, participants, owner))
 						out.WriteString(`</hx-partial>`)
 					}
 				}
@@ -1487,11 +1497,13 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 				if m, ok := evt.Data.(map[string]any); ok {
 					if persisted, ok := m["message"].(*store.Message); ok && persisted != nil {
 						var participants []string
+						var owner string
 						if conv, err := s.chat.GetConversation(r.Context(), member, activeConvID); err == nil {
 							participants = conv.Participants
+							owner = conv.Owner
 						}
 						out.WriteString(`<hx-partial hx-target="#message-list" hx-swap="beforeend">`)
-						out.WriteString(s.renderMessageHTML(*persisted, participants))
+						out.WriteString(s.renderMessageHTML(*persisted, participants, owner))
 						out.WriteString(`</hx-partial>`)
 					}
 				}
@@ -1510,7 +1522,7 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 				if m, ok := evt.Data.(map[string]any); ok {
 					if sysMsg, ok := m["system_message"].(store.Message); ok {
 						out.WriteString(`<hx-partial hx-target="#message-list" hx-swap="beforeend">`)
-						out.WriteString(s.renderMessageHTML(sysMsg, nil))
+						out.WriteString(s.renderMessageHTML(sysMsg, nil, ""))
 						out.WriteString(`</hx-partial>`)
 					}
 				}
@@ -1611,11 +1623,13 @@ func (s *Server) renderResyncPartials(ctx context.Context, member, activeConvID 
 				}))
 			}
 			var participants []string
+			var owner string
 			if conv, err := s.chat.GetConversation(ctx, member, activeConvID); err == nil {
 				participants = conv.Participants
+				owner = conv.Owner
 			}
 			for _, m := range page.Messages {
-				out.WriteString(s.renderMessageHTML(m, participants))
+				out.WriteString(s.renderMessageHTML(m, participants, owner))
 			}
 			out.WriteString(`</hx-partial>`)
 			out.WriteString(s.renderPresenceBarPartial(s.buildPresenceBar(activeConvID, member)))
@@ -1638,15 +1652,15 @@ func (s *Server) renderTemplate(w http.ResponseWriter, name string, data any) {
 	_, _ = buf.WriteTo(w)
 }
 
-func (s *Server) toMessageViews(msgs []store.Message, participants []string) []messageView {
+func (s *Server) toMessageViews(msgs []store.Message, participants []string, owner string) []messageView {
 	views := make([]messageView, 0, len(msgs))
 	for _, m := range msgs {
-		views = append(views, s.toMessageView(m, participants))
+		views = append(views, s.toMessageView(m, participants, owner))
 	}
 	return views
 }
 
-func (s *Server) toMessageView(m store.Message, participants []string) messageView {
+func (s *Server) toMessageView(m store.Message, participants []string, owner string) messageView {
 	html, _ := s.renderer.RenderMarkdownWithMentions(m.BodyMarkdown, participants)
 	var summary *agent.ToolSummary
 	if m.ToolSummaryJSON != nil && *m.ToolSummaryJSON != "" {
@@ -1654,6 +1668,14 @@ func (s *Server) toMessageView(m store.Message, participants []string) messageVi
 		if err := json.Unmarshal([]byte(*m.ToolSummaryJSON), &ts); err == nil && (ts.Count > 0 || ts.HasThinking) {
 			summary = &ts
 		}
+	}
+	var eventKind string
+	if m.EventKind != nil {
+		eventKind = *m.EventKind
+	}
+	var browserProfile string
+	if eventKind == "browser_help_request" && s.browser != nil && s.browser.Enabled() && owner != "" && s.browser.HasProfile(owner) {
+		browserProfile = strings.ToLower(strings.TrimSpace(owner))
 	}
 	return messageView{
 		ID:                m.ID,
@@ -1664,12 +1686,14 @@ func (s *Server) toMessageView(m store.Message, participants []string) messageVi
 		BodyHTML:          html,
 		Attachments:       m.Attachments,
 		ToolSummary:       summary,
+		EventKind:         eventKind,
+		BrowserProfile:    browserProfile,
 	}
 }
 
-func (s *Server) renderMessageHTML(m store.Message, participants []string) string {
+func (s *Server) renderMessageHTML(m store.Message, participants []string, owner string) string {
 	var buf bytes.Buffer
-	_ = s.tmpl.ExecuteTemplate(&buf, "message", s.toMessageView(m, participants))
+	_ = s.tmpl.ExecuteTemplate(&buf, "message", s.toMessageView(m, participants, owner))
 	return buf.String()
 }
 

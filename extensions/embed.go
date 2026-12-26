@@ -15,6 +15,7 @@ var embeddedFS embed.FS
 type Options struct {
 	WebSearchEnabled     bool
 	HomeAssistantEnabled bool
+	BrowserEnabled       bool
 }
 
 // Materialize writes enabled embedded TypeScript extensions into dir and returns
@@ -31,6 +32,9 @@ func Materialize(dir string, opts Options) ([]string, error) {
 	}
 	if opts.HomeAssistantEnabled {
 		names = append(names, "attache-home-assistant.ts")
+	}
+	if opts.BrowserEnabled {
+		names = append(names, "attache-browser.ts")
 	}
 
 	paths := make([]string, 0, len(names))
