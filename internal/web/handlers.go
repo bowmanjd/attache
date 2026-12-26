@@ -47,6 +47,7 @@ type messageView struct {
 	SenderDisplayName string
 	CreatedAt         string
 	BodyHTML          template.HTML
+	Attachments       []store.Attachment
 	ToolSummary       *agent.ToolSummary
 }
 
@@ -852,10 +853,19 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := r.FormValue("body")
+	var attachmentIDs []string
+	for _, raw := range r.Form["attachment_ids"] {
+		for _, part := range strings.Split(raw, ",") {
+			if id := strings.TrimSpace(part); id != "" {
+				attachmentIDs = append(attachmentIDs, id)
+			}
+		}
+	}
 
 	res, err := s.chat.SendMessage(r.Context(), member, convID, chat.SendMessageRequest{
-		Body:   body,
-		Origin: "web",
+		Body:          body,
+		AttachmentIDs: attachmentIDs,
+		Origin:        "web",
 	})
 	if err != nil {
 		switch {
@@ -967,6 +977,7 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 		lastTrailing    string
 		trailingDirty   bool
 		lastDeltaEvtID  string
+		slashMenuSynced bool
 		flushTicker     = time.NewTicker(100 * time.Millisecond)
 		keepaliveTicker = time.NewTicker(25 * time.Second)
 	)
@@ -1120,6 +1131,13 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 				if convs, err := s.chat.ListConversations(r.Context(), member, store.ConversationListOptions{}); err == nil {
 					out.WriteString(`<hx-partial hx-target="#sidebar-list" hx-swap="innerHTML">`)
 					out.WriteString(s.renderSidebarItemsHTML(convs, activeConvID))
+					out.WriteString(`</hx-partial>`)
+				}
+				if evt.ConversationID == activeConvID && !slashMenuSynced {
+					slashMenuSynced = true
+					cmds := s.chat.SlashMenuCommands(r.Context(), member, activeConvID)
+					out.WriteString(`<hx-partial hx-target="#slash-menu" hx-swap="innerHTML">`)
+					out.WriteString(s.renderSlashMenuItemsHTML(cmds))
 					out.WriteString(`</hx-partial>`)
 				}
 				if out.Len() > 0 {
@@ -1289,6 +1307,7 @@ func (s *Server) toMessageView(m store.Message, participants []string) messageVi
 		SenderDisplayName: m.SenderDisplayName,
 		CreatedAt:         m.CreatedAt,
 		BodyHTML:          html,
+		Attachments:       m.Attachments,
 		ToolSummary:       summary,
 	}
 }
@@ -1425,6 +1444,12 @@ func (s *Server) renderSidebarItemsHTML(convs []store.Conversation, activeID str
 		Conversations: convs,
 		ActiveID:      activeID,
 	})
+	return buf.String()
+}
+
+func (s *Server) renderSlashMenuItemsHTML(cmds []agent.SlashCommand) string {
+	var buf bytes.Buffer
+	_ = s.tmpl.ExecuteTemplate(&buf, "slash_menu_items", cmds)
 	return buf.String()
 }
 

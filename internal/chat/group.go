@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -265,6 +266,20 @@ func (s *Service) dispatchUnsentAndSend(ctx context.Context, conv store.Conversa
 		promptText = unsent[0].BodyMarkdown
 	}
 
+	var agentImages []agent.ImageAttachment
+	for _, m := range unsent {
+		for _, att := range m.Attachments {
+			raw, err := os.ReadFile(att.StoragePath)
+			if err != nil {
+				return false, fmt.Errorf("read attachment %s: %w", att.ID, err)
+			}
+			agentImages = append(agentImages, agent.ImageAttachment{
+				MimeType: att.MimeType,
+				Data:     raw,
+			})
+		}
+	}
+
 	if err := s.store.MarkMessagesSentToAgent(ctx, conv.ID, ids); err != nil {
 		return false, err
 	}
@@ -279,7 +294,7 @@ func (s *Service) dispatchUnsentAndSend(ctx context.Context, conv store.Conversa
 	if err == nil {
 		conv = latestConv
 	}
-	if err := s.agent.SendPrompt(ctx, s.conversationSpec(conv), promptText, mode); err != nil {
+	if err := s.agent.SendPrompt(ctx, s.conversationSpec(conv), promptText, mode, agentImages...); err != nil {
 		return false, err
 	}
 	return true, nil

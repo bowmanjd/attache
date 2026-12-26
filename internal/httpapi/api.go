@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -86,6 +89,8 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/v1/conversations/{id}/participants/me", s.handleLeaveConversation)
 	mux.HandleFunc("DELETE /api/v1/conversations/{id}/participants/{member}", s.handleRemoveParticipant)
 	mux.HandleFunc("POST /api/v1/presence", s.handlePresence)
+	mux.HandleFunc("POST /api/v1/attachments", s.handleUploadAttachment)
+	mux.HandleFunc("GET /api/v1/conversations/{id}/attachments/{att_id}", s.handleGetAttachment)
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 	s.registerInternalAgentRoutes(mux)
 }
@@ -502,12 +507,13 @@ func (s *Server) handleCreateMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Body            string `json:"body"`
-		Delivery        string `json:"delivery"`
-		Trigger         string `json:"trigger"`
-		ExternalUserID  string `json:"external_user_id"`
-		DisplayName     string `json:"display_name"`
-		SourceMessageID string `json:"source_message_id"`
+		Body            string   `json:"body"`
+		AttachmentIDs   []string `json:"attachment_ids"`
+		Delivery        string   `json:"delivery"`
+		Trigger         string   `json:"trigger"`
+		ExternalUserID  string   `json:"external_user_id"`
+		DisplayName     string   `json:"display_name"`
+		SourceMessageID string   `json:"source_message_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
@@ -536,17 +542,18 @@ func (s *Server) handleCreateMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := s.chat.SendMessage(r.Context(), p.MemberID, r.PathValue("id"), chat.SendMessageRequest{
-		Body:     req.Body,
-		Origin:   "api",
-		Delivery: req.Delivery,
-		Trigger:  req.Trigger,
+		Body:          req.Body,
+		AttachmentIDs: req.AttachmentIDs,
+		Origin:        "api",
+		Delivery:      req.Delivery,
+		Trigger:       req.Trigger,
 	})
 	if err != nil {
 		writeServiceError(w, err)
 		return
 	}
 	status := http.StatusCreated
-	if res.Action == "compacted" {
+	if res.Action == "compacted" || res.Action == "model" {
 		status = http.StatusOK
 	}
 	writeJSON(w, status, res)
@@ -702,6 +709,106 @@ func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
 		"visible":         req.Visible,
 		"members":         s.hub.PresentMembers(convID),
 	})
+}
+
+func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+
+	maxBytes := s.chat.AttachmentMaxBytes()
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	mediaType, _, _ := mime.ParseMediaType(ct)
+
+	var (
+		src          io.Reader = r.Body
+		declaredMIME           = ct
+	)
+
+	if strings.EqualFold(mediaType, "multipart/form-data") {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			WriteError(w, http.StatusBadRequest, "invalid_input", "invalid multipart/form-data upload", nil)
+			return
+		}
+		var foundPart io.ReadCloser
+		for {
+			part, err := mr.NextPart()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				WriteError(w, http.StatusBadRequest, "invalid_input", "failed to read multipart upload", nil)
+				return
+			}
+			if part.FormName() == "file" {
+				foundPart = part
+				declaredMIME = part.Header.Get("Content-Type")
+				break
+			}
+			_ = part.Close()
+		}
+		if foundPart == nil {
+			WriteError(w, http.StatusBadRequest, "invalid_input", "multipart upload must include a file field", nil)
+			return
+		}
+		defer foundPart.Close()
+		src = foundPart
+	}
+
+	att, err := s.chat.SaveAttachment(r.Context(), member, declaredMIME, src)
+	if err != nil {
+		if errors.Is(err, chat.ErrAttachmentTooLarge) {
+			WriteError(w, http.StatusRequestEntityTooLarge, "attachment_too_large", err.Error(), map[string]any{
+				"max_bytes": maxBytes,
+			})
+			return
+		}
+		writeServiceError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id":         att.ID,
+		"mime_type":  att.MimeType,
+		"size_bytes": att.SizeBytes,
+	})
+}
+
+func (s *Server) handleGetAttachment(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+
+	att, err := s.chat.GetConversationAttachment(r.Context(), member, r.PathValue("id"), r.PathValue("att_id"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+
+	f, err := os.Open(att.StoragePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			WriteError(w, http.StatusNotFound, "not_found", "attachment file not found", nil)
+			return
+		}
+		WriteError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
+		return
+	}
+	defer f.Close()
+
+	var modTime time.Time
+	if info, err := f.Stat(); err == nil {
+		modTime = info.ModTime()
+	}
+
+	w.Header().Set("Content-Type", att.MimeType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	w.Header().Set("ETag", fmt.Sprintf("%q", att.ID))
+	http.ServeContent(w, r, att.ID, modTime, f)
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {

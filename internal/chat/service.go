@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -59,10 +60,11 @@ type ConversationPatch struct {
 }
 
 type SendMessageRequest struct {
-	Body     string
-	Origin   string
-	Delivery string // "", "steer", "follow_up"
-	Trigger  string // "", "auto", "always", "never"
+	Body          string
+	AttachmentIDs []string
+	Origin        string
+	Delivery      string // "", "steer", "follow_up"
+	Trigger       string // "", "auto", "always", "never"
 }
 
 type BridgeMessageRequest struct {
@@ -101,10 +103,11 @@ type Service struct {
 	transcript *transcript.Writer
 	httpClient *http.Client
 
-	bgCtx    context.Context
-	bgCancel context.CancelFunc
-	bgWG     sync.WaitGroup
-	group    *groupCoordinator
+	bgCtx       context.Context
+	bgCancel    context.CancelFunc
+	bgWG        sync.WaitGroup
+	cleanupOnce sync.Once
+	group       *groupCoordinator
 
 	streamMu     sync.Mutex
 	streamStatus map[string]string
@@ -977,15 +980,15 @@ func (s *Service) SendMessage(ctx context.Context, memberID, conversationID stri
 	}
 
 	body := strings.TrimSpace(req.Body)
-	if body == "" {
-		return SendMessageResult{}, fmt.Errorf("%w: message body cannot be empty", ErrInvalidInput)
+	if body == "" && len(req.AttachmentIDs) == 0 {
+		return SendMessageResult{}, fmt.Errorf("%w: message body or attachments required", ErrInvalidInput)
 	}
 
 	if strings.HasPrefix(body, "/") {
 		return s.handleSlashCommand(ctx, memberID, conv, body, req)
 	}
 
-	return s.persistAndDispatch(ctx, memberID, conv, body, req.Delivery, req.Trigger)
+	return s.persistAndDispatch(ctx, memberID, conv, body, req.AttachmentIDs, req.Delivery, req.Trigger)
 }
 
 func (s *Service) handleSlashCommand(ctx context.Context, memberID string, conv store.Conversation, body string, req SendMessageRequest) (SendMessageResult, error) {
@@ -1011,12 +1014,45 @@ func (s *Service) handleSlashCommand(ctx context.Context, memberID string, conv 
 			Action: "compacted",
 		}, nil
 
+	case "/model":
+		notice := s.describeActiveModel(conv)
+		msg, err := s.store.CreateMessage(ctx, store.CreateMessageParams{
+			ConversationID:    conv.ID,
+			SenderKind:        "system",
+			SenderDisplayName: "System",
+			BodyMarkdown:      notice,
+			SentToAgent:       true,
+		})
+		if err != nil {
+			return SendMessageResult{}, err
+		}
+		s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
+		return SendMessageResult{
+			Action:  "model",
+			Message: &msg,
+		}, nil
+
 	default:
 		if s.isAllowedAgentSlashCommand(cmd) {
-			return s.persistAndDispatch(ctx, memberID, conv, body, req.Delivery, "always")
+			return s.persistAndDispatch(ctx, memberID, conv, body, req.AttachmentIDs, req.Delivery, "always")
 		}
 		return SendMessageResult{}, fmt.Errorf("%w: %s", ErrUnknownCommand, fields[0])
 	}
+}
+
+func (s *Service) describeActiveModel(conv store.Conversation) string {
+	if conv.ModelOverride != nil && strings.TrimSpace(*conv.ModelOverride) != "" {
+		return fmt.Sprintf("Active model for this Conversation: %s", strings.TrimSpace(*conv.ModelOverride))
+	}
+	if s.cfg != nil {
+		if m := strings.TrimSpace(s.cfg.Models.DefaultShared); m != "" {
+			return fmt.Sprintf("Active Shared Model: %s", m)
+		}
+		if m := strings.TrimSpace(s.cfg.Pi.Model); m != "" {
+			return fmt.Sprintf("Active model: %s", m)
+		}
+	}
+	return "Active model: default configured model."
 }
 
 func (s *Service) isAllowedAgentSlashCommand(cmd string) bool {
@@ -1024,7 +1060,7 @@ func (s *Service) isAllowedAgentSlashCommand(cmd string) bool {
 		return true
 	}
 	bare := strings.TrimPrefix(cmd, "/")
-	for _, allowed := range s.cfg.Pi.ExtraAllowedCommands {
+	for _, allowed := range s.cfg.Pi.AllExtraSlashCommands() {
 		norm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(allowed), "/"))
 		if norm != "" && norm == bare {
 			return true
@@ -1033,7 +1069,7 @@ func (s *Service) isAllowedAgentSlashCommand(cmd string) bool {
 	return false
 }
 
-func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv store.Conversation, body, delivery, trigger string) (SendMessageResult, error) {
+func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv store.Conversation, body string, attachmentIDs []string, delivery, trigger string) (SendMessageResult, error) {
 	existingCount, err := s.store.CountMessages(ctx, conv.ID)
 	if err != nil {
 		return SendMessageResult{}, err
@@ -1065,15 +1101,32 @@ func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv 
 		SenderDisplayName: s.MemberDisplayName(memberID),
 		BodyMarkdown:      body,
 		SentToAgent:       false,
+		AttachmentIDs:     attachmentIDs,
+		ExpectedUploader:  memberID,
 	})
 	if err != nil {
-		return SendMessageResult{}, err
+		switch {
+		case errors.Is(err, store.ErrAttachmentForbidden):
+			return SendMessageResult{}, fmt.Errorf("%w: %s", ErrForbidden, err.Error())
+		case errors.Is(err, store.ErrAttachmentNotFound), errors.Is(err, store.ErrAttachmentAlreadyLinked):
+			return SendMessageResult{}, fmt.Errorf("%w: %s", ErrInvalidInput, err.Error())
+		default:
+			return SendMessageResult{}, err
+		}
 	}
 
 	convUpdated := wasArchived
 	// Set an immediate ~60-character title snippet on the first message.
 	if existingCount == 0 && conv.TitleSource == "auto" && (conv.Title == "" || conv.Title == "New Conversation") {
-		title := snippetTitle(body, 60)
+		titleSrc := body
+		if titleSrc == "" && len(msg.Attachments) > 0 {
+			if len(msg.Attachments) == 1 {
+				titleSrc = "Image attachment"
+			} else {
+				titleSrc = fmt.Sprintf("%d image attachments", len(msg.Attachments))
+			}
+		}
+		title := snippetTitle(titleSrc, 60)
 		if err := s.store.UpdateConversationTitle(ctx, conv.ID, title, "auto"); err == nil {
 			convUpdated = true
 		}
@@ -1133,40 +1186,142 @@ func (s *Service) Compact(ctx context.Context, memberID, conversationID string) 
 func (s *Service) SlashMenuCommands(ctx context.Context, memberID, conversationID string) []agent.SlashCommand {
 	cmds := []agent.SlashCommand{
 		{Name: "/new", Description: "Start a new Conversation", Source: "attache"},
+		{Name: "/model", Description: "View or switch the active model", Source: "attache"},
 		{Name: "/compact", Description: "Compact Conversation context", Source: "attache"},
 	}
-	for _, extra := range s.cfg.Pi.ExtraAllowedCommands {
-		trimmed := strings.TrimSpace(extra)
-		if trimmed == "" {
-			continue
+	addUnique := func(cmd agent.SlashCommand) {
+		name := strings.TrimSpace(cmd.Name)
+		if name == "" {
+			return
 		}
-		if !strings.HasPrefix(trimmed, "/") {
-			trimmed = "/" + trimmed
+		if !strings.HasPrefix(name, "/") {
+			name = "/" + name
 		}
-		cmds = append(cmds, agent.SlashCommand{Name: trimmed, Source: "config"})
+		cmd.Name = name
+		if !slices.ContainsFunc(cmds, func(c agent.SlashCommand) bool {
+			return strings.EqualFold(c.Name, cmd.Name)
+		}) {
+			cmds = append(cmds, cmd)
+		}
 	}
-	if conversationID != "" && s.agent != nil && s.agent.IsRunning(conversationID) {
-		if conv, err := s.GetConversation(ctx, memberID, conversationID); err == nil {
-			if agentCmds, err := s.agent.ListSlashCommands(ctx, s.conversationSpec(conv)); err == nil {
-				for _, ac := range agentCmds {
-					name := ac.Name
-					if !strings.HasPrefix(name, "/") {
-						name = "/" + name
-					}
-					if strings.HasPrefix(strings.ToLower(name), "/skill:") && !slices.ContainsFunc(cmds, func(c agent.SlashCommand) bool {
-						return c.Name == name
-					}) {
-						cmds = append(cmds, agent.SlashCommand{
-							Name:        name,
-							Description: ac.Description,
-							Source:      ac.Source,
-						})
-					}
+
+	for _, extra := range s.cfg.Pi.AllExtraSlashCommands() {
+		addUnique(agent.SlashCommand{Name: extra, Source: "config"})
+	}
+
+	// Discover installed skills from shared skills_dir and owner's agent skills directory
+	// so /skill:name entries appear even before a pi subprocess is spawned.
+	skillDirs := make([]string, 0, 2)
+	if strings.TrimSpace(s.cfg.Pi.SkillsDir) != "" {
+		skillDirs = append(skillDirs, s.cfg.Pi.SkillsDir)
+	}
+	var conv *store.Conversation
+	if conversationID != "" {
+		if c, err := s.GetConversation(ctx, memberID, conversationID); err == nil {
+			conv = &c
+			if agentDir := s.cfg.AgentDirForOwner(c.Owner); agentDir != "" {
+				skillDirs = append(skillDirs, filepath.Join(agentDir, "skills"))
+			}
+		}
+	} else if memberID != "" {
+		if agentDir := s.cfg.AgentDirForOwner(memberID); agentDir != "" {
+			skillDirs = append(skillDirs, filepath.Join(agentDir, "skills"))
+		}
+	}
+	for _, dir := range skillDirs {
+		for _, sc := range discoverDiskSkills(dir) {
+			addUnique(sc)
+		}
+	}
+
+	if conv != nil && s.agent != nil && s.agent.IsRunning(conversationID) {
+		if agentCmds, err := s.agent.ListSlashCommands(ctx, s.conversationSpec(*conv)); err == nil {
+			for _, ac := range agentCmds {
+				name := strings.TrimSpace(ac.Name)
+				if !strings.HasPrefix(name, "/") {
+					name = "/" + name
+				}
+				if strings.HasPrefix(strings.ToLower(name), "/skill:") {
+					addUnique(agent.SlashCommand{
+						Name:        name,
+						Description: ac.Description,
+						Source:      ac.Source,
+					})
 				}
 			}
 		}
 	}
 	return cmds
+}
+
+func discoverDiskSkills(dir string) []agent.SlashCommand {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []agent.SlashCommand
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		if e.IsDir() {
+			skillFile := filepath.Join(dir, e.Name(), "SKILL.md")
+			raw, err := os.ReadFile(skillFile)
+			if err != nil {
+				continue
+			}
+			name, desc := parseSkillFrontmatter(string(raw), e.Name())
+			out = append(out, agent.SlashCommand{
+				Name:        "/skill:" + name,
+				Description: desc,
+				Source:      "skill",
+			})
+			continue
+		}
+		if strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+			raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			if err != nil {
+				continue
+			}
+			stem := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+			name, desc := parseSkillFrontmatter(string(raw), stem)
+			out = append(out, agent.SlashCommand{
+				Name:        "/skill:" + name,
+				Description: desc,
+				Source:      "skill",
+			})
+		}
+	}
+	return out
+}
+
+func parseSkillFrontmatter(content, fallbackName string) (name, desc string) {
+	name = fallbackName
+	normalized := strings.ReplaceAll(content, "\r\n", "\n")
+	if !strings.HasPrefix(normalized, "---\n") {
+		return name, ""
+	}
+	rest := strings.TrimPrefix(normalized, "---\n")
+	endIdx := strings.Index(rest, "\n---")
+	if endIdx < 0 {
+		return name, ""
+	}
+	for _, line := range strings.Split(rest[:endIdx], "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		val := strings.Trim(strings.TrimSpace(v), `"'`)
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "name":
+			if val != "" {
+				name = val
+			}
+		case "description":
+			desc = val
+		}
+	}
+	return name, desc
 }
 
 func (s *Service) HandleAgentEvent(evt agent.Event) {

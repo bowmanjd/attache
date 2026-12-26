@@ -99,6 +99,7 @@ type PiConfig struct {
 	ExtensionsDir        string   `json:"extensions_dir,omitempty"`
 	SkillsDir            string   `json:"skills_dir,omitempty"`
 	IdleTimeout          Duration `json:"idle_timeout,omitempty"`
+	ExtraSlashCommands   []string `json:"extra_slash_commands,omitempty"`
 	ExtraAllowedCommands []string `json:"extra_allowed_commands,omitempty"`
 	Tools                string   `json:"tools,omitempty"`
 	Provider             string   `json:"provider,omitempty"`
@@ -295,6 +296,28 @@ func (c *Config) applyDefaults() {
 // ExpandMemberPath replaces "{member}" placeholders in a configured path template.
 func ExpandMemberPath(tmpl, member string) string {
 	return strings.ReplaceAll(tmpl, "{member}", member)
+}
+
+// AllExtraSlashCommands returns configured extra slash commands from both
+// extra_slash_commands and legacy extra_allowed_commands, deduplicated in order.
+func (p PiConfig) AllExtraSlashCommands() []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, list := range [][]string{p.ExtraSlashCommands, p.ExtraAllowedCommands} {
+		for _, item := range list {
+			trimmed := strings.TrimSpace(item)
+			if trimmed == "" {
+				continue
+			}
+			key := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func (c *Config) DBPath() string {

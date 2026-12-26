@@ -273,6 +273,11 @@ func (s *fakeState) handleLine(raw string) {
 
 	case "prompt":
 		msg, _ := cmd["message"].(string)
+		if rawImgs, ok := cmd["images"]; ok && rawImgs != nil {
+			if b, err := json.Marshal(rawImgs); err == nil {
+				s.logEvent("images", string(b))
+			}
+		}
 		s.mu.Lock()
 		if s.isStreaming {
 			behavior, _ := cmd["streamingBehavior"].(string)
@@ -327,6 +332,11 @@ func (s *fakeState) handleLine(raw string) {
 
 	case "steer":
 		msg, _ := cmd["message"].(string)
+		if rawImgs, ok := cmd["images"]; ok && rawImgs != nil {
+			if b, err := json.Marshal(rawImgs); err == nil {
+				s.logEvent("images", string(b))
+			}
+		}
 		s.mu.Lock()
 		s.steering = append(s.steering, msg)
 		steeringCopy := append([]string(nil), s.steering...)
@@ -351,6 +361,11 @@ func (s *fakeState) handleLine(raw string) {
 
 	case "follow_up":
 		msg, _ := cmd["message"].(string)
+		if rawImgs, ok := cmd["images"]; ok && rawImgs != nil {
+			if b, err := json.Marshal(rawImgs); err == nil {
+				s.logEvent("images", string(b))
+			}
+		}
 		s.mu.Lock()
 		s.followUp = append(s.followUp, msg)
 		steeringCopy := append([]string(nil), s.steering...)

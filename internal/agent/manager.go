@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -69,6 +70,12 @@ type SlashCommand struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Source      string `json:"source,omitempty"`
+}
+
+// ImageAttachment carries raw image bytes and MIME type to the agent boundary.
+type ImageAttachment struct {
+	MimeType string
+	Data     []byte
 }
 
 type ConversationSpec struct {
@@ -207,21 +214,27 @@ func (m *Manager) EndCallback(token string) {
 	a.stateMu.Unlock()
 }
 
-func (m *Manager) SendPrompt(ctx context.Context, spec ConversationSpec, message string, delivery DeliveryMode) error {
+func (m *Manager) SendPrompt(ctx context.Context, spec ConversationSpec, message string, delivery DeliveryMode, images ...ImageAttachment) error {
 	a, err := m.getOrSpawn(spec)
 	if err != nil {
 		return err
 	}
+
+	encodedImages := encodeWireImages(images)
 
 	if a.isStreaming() {
 		cmdType := "steer"
 		if delivery == DeliveryFollowUp {
 			cmdType = "follow_up"
 		}
-		resp, err := a.call(ctx, map[string]any{
+		payload := map[string]any{
 			"type":    cmdType,
 			"message": message,
-		})
+		}
+		if len(encodedImages) > 0 {
+			payload["images"] = encodedImages
+		}
+		resp, err := a.call(ctx, payload)
 		if err != nil {
 			return err
 		}
@@ -242,10 +255,15 @@ func (m *Manager) SendPrompt(ctx context.Context, spec ConversationSpec, message
 	a.lastActive = time.Now()
 	a.stateMu.Unlock()
 
-	resp, err := a.call(ctx, map[string]any{
+	payload := map[string]any{
 		"type":    "prompt",
 		"message": message,
-	})
+	}
+	if len(encodedImages) > 0 {
+		payload["images"] = encodedImages
+	}
+
+	resp, err := a.call(ctx, payload)
 	if err != nil {
 		a.stateMu.Lock()
 		a.turnActive = false
@@ -274,6 +292,24 @@ func (m *Manager) SendPrompt(ctx context.Context, spec ConversationSpec, message
 	}
 
 	return nil
+}
+
+func encodeWireImages(images []ImageAttachment) []map[string]any {
+	if len(images) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(images))
+	for _, img := range images {
+		if len(img.Data) == 0 || strings.TrimSpace(img.MimeType) == "" {
+			continue
+		}
+		out = append(out, map[string]any{
+			"type":     "image",
+			"data":     base64.StdEncoding.EncodeToString(img.Data),
+			"mimeType": img.MimeType,
+		})
+	}
+	return out
 }
 
 // Stop sends clear_queue followed by abort to an active Conversation process.

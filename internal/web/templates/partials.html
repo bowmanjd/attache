@@ -109,6 +109,16 @@
 </div>
 {{end}}
 
+{{define "slash_menu_items"}}
+{{range .}}
+<li>
+  <button type="button" data-command="{{.Name}}">
+    <span>{{.Name}}</span>
+    <span>{{.Description}}</span>
+  </button>
+</li>
+{{end}}
+{{end}}
 {{define "archive_control"}}
 <form id="archive-control" method="post" action="/ui/conversations/{{.ID}}/archive" hx-post="/ui/conversations/{{.ID}}/archive" hx-swap="none">
   {{if .ArchivedAt}}
@@ -147,7 +157,20 @@
     </div>
   </details>
   {{end}}
-  <div class="markdown">{{.BodyHTML}}</div>
+  {{if .Attachments}}
+  <ul class="attachments">
+    {{range .Attachments}}
+    <li>
+      <figure>
+        <a href="/api/v1/conversations/{{$.ConversationID}}/attachments/{{.ID}}" target="_blank" rel="noopener">
+          <img src="/api/v1/conversations/{{$.ConversationID}}/attachments/{{.ID}}" alt="Attached image" loading="lazy">
+        </a>
+      </figure>
+    </li>
+    {{end}}
+  </ul>
+  {{end}}
+  {{if .BodyHTML}}<div class="markdown">{{.BodyHTML}}</div>{{end}}
 </article>
 {{end}}
 

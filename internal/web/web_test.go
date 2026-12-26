@@ -2,7 +2,12 @@ package web_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -449,6 +454,209 @@ func TestWebSearchPaginationArchiveDeleteAndOnDemandToolSteps(t *testing.T) {
 	transcriptPath := filepath.Join(transcriptDir, "alice", "conversations", conv.CreatedAt[:10]+"_"+conv.ID+".md")
 	if _, err := os.Stat(transcriptPath); !os.IsNotExist(err) {
 		t.Fatalf("expected transcript deleted after UI delete, stat err=%v", err)
+	}
+}
+
+func TestWebAttachmentsComposerAndSlashAutocomplete(t *testing.T) {
+	dir := t.TempDir()
+	skillsDir := filepath.Join(dir, "skills")
+	recipeDir := filepath.Join(skillsDir, "recipes")
+	if err := os.MkdirAll(recipeDir, 0o750); err != nil {
+		t.Fatalf("mkdir skills: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(recipeDir, "SKILL.md"), []byte("---\nname: recipes\ndescription: Family recipe lookup\n---\n# Recipes\n"), 0o644); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.StateDir = dir
+	cfg.Pi.SkillsDir = skillsDir
+	cfg.Pi.ExtraSlashCommands = []string{"/export"}
+	logPath := filepath.Join(dir, "fake-pi.log")
+
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	hub := events.NewHub(64)
+	chatSvc := chat.NewService(cfg, st, nil, hub)
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	mgr := agent.NewManager(agent.ManagerConfig{
+		Binary:        exe,
+		SessionsDir:   cfg.SessionsDir(),
+		IdleTimeout:   5 * time.Minute,
+		ShutdownGrace: 2 * time.Second,
+		ExtraEnv: []string{
+			fakepi.EnvHelperMode + "=1",
+			"FAKE_PI_LOG=" + logPath,
+		},
+		OnEvent: chatSvc.HandleAgentEvent,
+	})
+	chatSvc.SetAgentManager(mgr)
+
+	api := httpapi.New(httpapi.Options{DevMember: "alice", Chat: chatSvc, Hub: hub})
+	ui, err := web.New(web.Options{Chat: chatSvc, Hub: hub})
+	if err != nil {
+		t.Fatalf("web.New: %v", err)
+	}
+	mux := http.NewServeMux()
+	api.Register(mux)
+	ui.Register(mux)
+	srv := httptest.NewServer(api.Wrap(mux))
+	defer func() {
+		srv.Close()
+		chatSvc.Close()
+		_ = mgr.Shutdown(context.Background())
+		_ = st.Close()
+	}()
+
+	conv, err := chatSvc.CreateConversation(context.Background(), "alice", "Photos", "web")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+
+	// 1. Initial GET /c/{id} renders composer inputs, camera capture, and slash autocomplete menu.
+	pageResp, err := http.Get(srv.URL + "/c/" + conv.ID)
+	if err != nil {
+		t.Fatalf("GET /c/{id}: %v", err)
+	}
+	pageBytes, _ := io.ReadAll(pageResp.Body)
+	pageResp.Body.Close()
+	pageHTML := string(pageBytes)
+
+	for _, want := range []string{
+		`accept="image/*"`,
+		`capture="environment"`,
+		`class="attachment-previews"`,
+		`data-command="/new"`,
+		`data-command="/model"`,
+		`data-command="/compact"`,
+		`data-command="/skill:recipes"`,
+		`data-command="/export"`,
+	} {
+		if !strings.Contains(pageHTML, want) {
+			t.Fatalf("page HTML missing %q", want)
+		}
+	}
+	if strings.Contains(pageHTML, "style=") {
+		t.Fatalf("rendered page HTML contains forbidden inline style attribute")
+	}
+
+	// 2. Upload PNG via /api/v1/attachments.
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	img.Set(0, 0, color.RGBA{R: 50, G: 120, B: 220, A: 255})
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	upReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/attachments", bytes.NewReader(pngBuf.Bytes()))
+	upReq.Header.Set("Content-Type", "image/png")
+	upResp, err := http.DefaultClient.Do(upReq)
+	if err != nil {
+		t.Fatalf("upload attachment: %v", err)
+	}
+	var att struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(upResp.Body).Decode(&att)
+	upResp.Body.Close()
+	if upResp.StatusCode != http.StatusCreated || att.ID == "" {
+		t.Fatalf("upload failed: status=%d id=%q", upResp.StatusCode, att.ID)
+	}
+
+	// 3. Open /ui/events SSE stream and post message with attachment_ids via /ui/conversations/{id}/messages.
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, srv.URL+"/ui/events?conversation_id="+conv.ID, nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /ui/events: %v", err)
+	}
+	defer sseResp.Body.Close()
+	sseReader := bufio.NewReader(sseResp.Body)
+	_ = readNextSSEData(t, sseReader) // connected
+
+	formVals := url.Values{
+		"body":           {"Check this photo"},
+		"attachment_ids": {att.ID},
+	}
+	postReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/ui/conversations/"+conv.ID+"/messages", strings.NewReader(formVals.Encode()))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.Header.Set("HX-Request", "true")
+	postResp, err := http.DefaultClient.Do(postReq)
+	if err != nil {
+		t.Fatalf("POST /ui/conversations/{id}/messages: %v", err)
+	}
+	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST message status = %d, want 200", postResp.StatusCode)
+	}
+
+	wantImgURL := "/api/v1/conversations/" + conv.ID + "/attachments/" + att.ID
+	sawLiveThumb := false
+	sawReply := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && (!sawLiveThumb || !sawReply) {
+		chunk := readNextSSEData(t, sseReader)
+		if strings.Contains(chunk, "<figure") && strings.Contains(chunk, wantImgURL) {
+			sawLiveThumb = true
+		}
+		if strings.Contains(chunk, "Echo: Check this photo") {
+			sawReply = true
+		}
+	}
+	if !sawLiveThumb {
+		t.Fatalf("live SSE message_created partial did not include <figure>/<img> for %s", wantImgURL)
+	}
+	if !sawReply {
+		t.Fatalf("did not receive assistant reply on SSE")
+	}
+
+	// 4. Reload /c/{id}: history renders thumbnail AND slash menu includes /skill:weather from running fake-pi get_commands.
+	reloadResp, err := http.Get(srv.URL + "/c/" + conv.ID)
+	if err != nil {
+		t.Fatalf("reload GET /c/{id}: %v", err)
+	}
+	reloadBytes, _ := io.ReadAll(reloadResp.Body)
+	reloadResp.Body.Close()
+	reloadHTML := string(reloadBytes)
+	if !strings.Contains(reloadHTML, "<figure") || !strings.Contains(reloadHTML, wantImgURL) {
+		t.Fatalf("reloaded Conversation history missing attachment thumbnail %s", wantImgURL)
+	}
+	if !strings.Contains(reloadHTML, `data-command="/skill:weather"`) {
+		t.Fatalf("reloaded slash menu missing /skill:weather from running pi get_commands")
+	}
+
+	// 5. /model and configured /export succeed without error alert, while unknown /bogus returns alert.
+	for _, cmd := range []string{"/model", "/export"} {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/ui/conversations/"+conv.ID+"/messages",
+			strings.NewReader(url.Values{"body": {cmd}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("HX-Request", "true")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", cmd, err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK || strings.Contains(string(b), `role="alert"`) {
+			t.Fatalf("POST %s returned status=%d body=%s, expected success without alert", cmd, r.StatusCode, string(b))
+		}
+	}
+
+	bogusReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/ui/conversations/"+conv.ID+"/messages",
+		strings.NewReader(url.Values{"body": {"/bogus"}}.Encode()))
+	bogusReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	bogusReq.Header.Set("HX-Request", "true")
+	bogusResp, _ := http.DefaultClient.Do(bogusReq)
+	bogusBytes, _ := io.ReadAll(bogusResp.Body)
+	bogusResp.Body.Close()
+	if !strings.Contains(string(bogusBytes), `role="alert"`) {
+		t.Fatalf("expected error alert for /bogus, got: %s", string(bogusBytes))
 	}
 }
 
