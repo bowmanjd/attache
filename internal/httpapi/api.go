@@ -85,6 +85,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/v1/conversations/{id}", s.handlePatchConversation)
 	mux.HandleFunc("DELETE /api/v1/conversations/{id}", s.handleDeleteConversation)
 	mux.HandleFunc("GET /api/v1/conversations/{id}/messages", s.handleListMessages)
+	mux.HandleFunc("GET /api/v1/conversations/{id}/messages/{msg_id}/steps", s.handleMessageSteps)
 	mux.HandleFunc("POST /api/v1/conversations/{id}/messages", s.handleCreateMessage)
 	mux.HandleFunc("POST /api/v1/conversations/{id}/abort", s.handleAbort)
 	mux.HandleFunc("POST /api/v1/conversations/{id}/compact", s.handleCompact)
@@ -211,11 +212,32 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
-	after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
-	limit, _ := strconv.Atoi(q.Get("limit"))
+	var before, after int64
+	var limit int
+	var err error
+	if raw := strings.TrimSpace(q.Get("before")); raw != "" {
+		before, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || before <= 0 {
+			WriteError(w, http.StatusBadRequest, "invalid_input", "before must be a positive integer message ID", nil)
+			return
+		}
+	}
+	if raw := strings.TrimSpace(q.Get("after")); raw != "" {
+		after, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || after <= 0 {
+			WriteError(w, http.StatusBadRequest, "invalid_input", "after must be a positive integer message ID", nil)
+			return
+		}
+	}
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		limit, err = strconv.Atoi(raw)
+		if err != nil || limit <= 0 {
+			WriteError(w, http.StatusBadRequest, "invalid_input", "limit must be a positive integer", nil)
+			return
+		}
+	}
 
-	msgs, err := s.chat.ListMessages(r.Context(), member, r.PathValue("id"), store.MessageListOptions{
+	page, err := s.chat.ListMessagesPage(r.Context(), member, r.PathValue("id"), store.MessageListOptions{
 		BeforeID: before,
 		AfterID:  after,
 		Limit:    limit,
@@ -224,10 +246,39 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	msgs := page.Messages
 	if msgs == nil {
 		msgs = []store.Message{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+	resp := map[string]any{
+		"messages": msgs,
+		"has_more": page.HasMore,
+	}
+	if page.HasMore && len(msgs) > 0 && after == 0 {
+		resp["next_before"] = msgs[0].ID
+	}
+	if page.HasMore && len(msgs) > 0 && after > 0 {
+		resp["next_after"] = msgs[len(msgs)-1].ID
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleMessageSteps(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	msgID, err := strconv.ParseInt(r.PathValue("msg_id"), 10, 64)
+	if err != nil || msgID <= 0 {
+		WriteError(w, http.StatusBadRequest, "invalid_input", "msg_id must be a positive integer", nil)
+		return
+	}
+	steps, err := s.chat.MessageSteps(r.Context(), member, r.PathValue("id"), msgID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"steps": steps})
 }
 
 func (s *Server) handleCreateMessage(w http.ResponseWriter, r *http.Request) {

@@ -35,6 +35,7 @@ type fakeState struct {
 	sessionFile  string
 	sessionDir   string
 	logPath      string
+	lastEntryID  string
 	isStreaming  bool
 	messageCount int
 	steering     []string
@@ -70,6 +71,7 @@ func run(args []string) int {
 
 	if st.sessionFile != "" {
 		st.sessionID = strings.TrimSuffix(filepath.Base(st.sessionFile), ".jsonl")
+		st.loadLastEntryID()
 	} else {
 		st.sessionID = randomID()
 		if st.sessionDir != "" {
@@ -150,20 +152,51 @@ func (s *fakeState) ensureSessionFile() {
 	_ = os.WriteFile(s.sessionFile, append(b, '\n'), 0o600)
 }
 
-func (s *fakeState) appendMessageEntry(role, text string) {
+func (s *fakeState) loadLastEntryID() {
+	f, err := os.Open(s.sessionFile)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	r := bufio.NewReaderSize(f, 256*1024)
+	for {
+		line, err := r.ReadBytes('\n')
+		if len(line) > 0 {
+			var e struct {
+				Type string `json:"type"`
+				ID   string `json:"id"`
+			}
+			if json.Unmarshal(line, &e) == nil && e.Type != "session" && e.ID != "" {
+				s.lastEntryID = e.ID
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+}
+
+func (s *fakeState) appendMessagePayload(msg map[string]any) {
 	if s.sessionFile == "" {
 		return
 	}
 	s.ensureSessionFile()
+
+	s.mu.Lock()
+	var parent any
+	if s.lastEntryID != "" {
+		parent = s.lastEntryID
+	}
+	id := randomID()
+	s.lastEntryID = id
+	s.mu.Unlock()
+
 	entry := map[string]any{
 		"type":      "message",
-		"id":        randomID(),
-		"parentId":  nil,
+		"id":        id,
+		"parentId":  parent,
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
-		"message": map[string]any{
-			"role":    role,
-			"content": []map[string]any{{"type": "text", "text": text}},
-		},
+		"message":   msg,
 	}
 	b, _ := json.Marshal(entry)
 	f, err := os.OpenFile(s.sessionFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -172,6 +205,18 @@ func (s *fakeState) appendMessageEntry(role, text string) {
 	}
 	defer f.Close()
 	_, _ = f.Write(append(b, '\n'))
+
+	s.writeJSON(map[string]any{
+		"type":  "entry_appended",
+		"entry": entry,
+	})
+}
+
+func (s *fakeState) appendMessageEntry(role, text string) {
+	s.appendMessagePayload(map[string]any{
+		"role":    role,
+		"content": []map[string]any{{"type": "text", "text": text}},
+	})
 }
 
 func (s *fakeState) handleLine(raw string) {
@@ -419,17 +464,56 @@ func (s *fakeState) runTurn(prompt string) {
 
 	if strings.Contains(prompt, "TOOL") {
 		s.writeJSON(map[string]any{
+			"type": "message_update",
+			"assistantMessageEvent": map[string]any{
+				"type":         "thinking_start",
+				"contentIndex": 0,
+			},
+		})
+		s.writeJSON(map[string]any{
+			"type": "message_update",
+			"assistantMessageEvent": map[string]any{
+				"type":         "thinking_delta",
+				"contentIndex": 0,
+				"delta":        "Planning a web search.",
+			},
+		})
+		s.writeJSON(map[string]any{
+			"type": "message_update",
+			"assistantMessageEvent": map[string]any{
+				"type":         "thinking_end",
+				"contentIndex": 0,
+				"content":      "Planning a web search.",
+			},
+		})
+		toolCallID := "call_" + randomID()
+		args := map[string]any{"query": prompt}
+		s.appendMessagePayload(map[string]any{
+			"role": "assistant",
+			"content": []map[string]any{
+				{"type": "thinking", "thinking": "Planning a web search."},
+				{"type": "toolCall", "id": toolCallID, "name": "web_search", "arguments": args},
+			},
+		})
+		s.writeJSON(map[string]any{
 			"type":       "tool_execution_start",
-			"toolCallId": "call_1",
+			"toolCallId": toolCallID,
 			"toolName":   "web_search",
-			"args":       map[string]any{"query": "test"},
+			"args":       args,
 		})
 		time.Sleep(10 * time.Millisecond)
+		s.appendMessagePayload(map[string]any{
+			"role":       "toolResult",
+			"toolCallId": toolCallID,
+			"toolName":   "web_search",
+			"content":    []map[string]any{{"type": "text", "text": "Search result for " + prompt}},
+			"isError":    false,
+		})
 		s.writeJSON(map[string]any{
 			"type":       "tool_execution_end",
-			"toolCallId": "call_1",
+			"toolCallId": toolCallID,
 			"toolName":   "web_search",
-			"result":     map[string]any{"content": []map[string]any{{"type": "text", "text": "ok"}}},
+			"result":     map[string]any{"content": []map[string]any{{"type": "text", "text": "Search result for " + prompt}}},
 			"isError":    false,
 		})
 	}

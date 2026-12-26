@@ -1,19 +1,25 @@
 package chat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/bowmanjd/attache/internal/agent"
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/store"
+	"github.com/bowmanjd/attache/internal/transcript"
 )
 
 var (
@@ -36,23 +42,43 @@ type SendMessageResult struct {
 }
 
 type Service struct {
-	cfg   *config.Config
-	store *store.Store
-	agent *agent.Manager
-	hub   *events.Hub
+	cfg        *config.Config
+	store      *store.Store
+	agent      *agent.Manager
+	hub        *events.Hub
+	transcript *transcript.Writer
+	httpClient *http.Client
+
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
 
 	streamMu     sync.Mutex
 	streamStatus map[string]string
 }
 
 func NewService(cfg *config.Config, st *store.Store, mgr *agent.Manager, hub *events.Hub) *Service {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Service{
 		cfg:          cfg,
 		store:        st,
 		agent:        mgr,
 		hub:          hub,
+		transcript:   transcript.New(cfg.Transcripts),
+		httpClient:   &http.Client{Timeout: 15 * time.Second},
+		bgCtx:        bgCtx,
+		bgCancel:     bgCancel,
 		streamStatus: make(map[string]string),
 	}
+}
+
+// Close cancels and waits for background tasks such as auto-titling before store shutdown.
+func (s *Service) Close() {
+	if s == nil {
+		return
+	}
+	s.bgCancel()
+	s.bgWG.Wait()
 }
 
 func (s *Service) SetAgentManager(mgr *agent.Manager) {
@@ -134,6 +160,7 @@ func (s *Service) UpdateConversation(ctx context.Context, memberID, conversation
 	if err != nil {
 		return store.Conversation{}, err
 	}
+	s.syncTranscript(ctx, updated)
 	s.hub.Publish(events.Event{
 		Type:           events.TypeConversationUpdated,
 		ConversationID: updated.ID,
@@ -151,15 +178,36 @@ func (s *Service) DeleteConversation(ctx context.Context, memberID, conversation
 	if conv.Owner != "household" && conv.Owner != memberID {
 		return ErrForbidden
 	}
-	if s.agent != nil {
-		_ = s.agent.Stop(ctx, conversationID)
+
+	attachmentPaths, _ := s.store.ListConversationAttachmentPaths(ctx, conversationID)
+
+	var agentFilePath string
+	if conv.AgentFilePath != nil {
+		agentFilePath = *conv.AgentFilePath
 	}
+	if s.agent != nil {
+		if closedPath, err := s.agent.CloseConversation(ctx, conversationID); err == nil && closedPath != "" {
+			agentFilePath = closedPath
+		}
+	}
+
 	if err := s.store.DeleteConversation(ctx, conversationID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return ErrNotFound
 		}
 		return err
 	}
+
+	if agentFilePath != "" {
+		_ = os.Remove(agentFilePath)
+	}
+	for _, p := range attachmentPaths {
+		_ = os.Remove(p)
+	}
+	if s.transcript != nil {
+		_ = s.transcript.Delete(conv)
+	}
+
 	s.hub.Publish(events.Event{
 		Type:           events.TypeConversationUpdated,
 		ConversationID: conversationID,
@@ -170,10 +218,61 @@ func (s *Service) DeleteConversation(ctx context.Context, memberID, conversation
 }
 
 func (s *Service) ListMessages(ctx context.Context, memberID, conversationID string, opts store.MessageListOptions) ([]store.Message, error) {
-	if _, err := s.GetConversation(ctx, memberID, conversationID); err != nil {
+	page, err := s.ListMessagesPage(ctx, memberID, conversationID, opts)
+	if err != nil {
 		return nil, err
 	}
-	return s.store.ListMessages(ctx, conversationID, opts)
+	return page.Messages, nil
+}
+
+func (s *Service) ListMessagesPage(ctx context.Context, memberID, conversationID string, opts store.MessageListOptions) (store.MessagePage, error) {
+	if _, err := s.GetConversation(ctx, memberID, conversationID); err != nil {
+		return store.MessagePage{}, err
+	}
+	return s.store.ListMessagesPage(ctx, conversationID, opts)
+}
+
+func (s *Service) MessageSteps(ctx context.Context, memberID, conversationID string, messageID int64) ([]agent.Step, error) {
+	conv, err := s.GetConversation(ctx, memberID, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	msg, err := s.store.GetMessage(ctx, messageID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if msg.ConversationID != conversationID {
+		return nil, ErrNotFound
+	}
+	if msg.SenderKind != "agent" {
+		return []agent.Step{}, nil
+	}
+	if conv.AgentFilePath == nil || *conv.AgentFilePath == "" {
+		return []agent.Step{}, nil
+	}
+
+	var traceToken string
+	if msg.ToolSummaryJSON != nil && *msg.ToolSummaryJSON != "" {
+		var summary agent.ToolSummary
+		if err := json.Unmarshal([]byte(*msg.ToolSummaryJSON), &summary); err == nil {
+			traceToken = summary.TraceToken
+		}
+	}
+	turnIdx, err := s.store.AssistantTurnIndex(ctx, conversationID, messageID)
+	if err != nil {
+		return nil, err
+	}
+	steps, err := agent.ReadTurnSteps(*conv.AgentFilePath, traceToken, turnIdx)
+	if err != nil {
+		return nil, err
+	}
+	if steps == nil {
+		steps = []agent.Step{}
+	}
+	return steps, nil
 }
 
 func (s *Service) SendMessage(ctx context.Context, memberID, conversationID string, req SendMessageRequest) (SendMessageResult, error) {
@@ -245,6 +344,7 @@ func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv 
 		return SendMessageResult{}, err
 	}
 
+	wasArchived := conv.ArchivedAt != nil
 	msg, err := s.store.CreateMessage(ctx, store.CreateMessageParams{
 		ConversationID:    conv.ID,
 		SenderKind:        "member",
@@ -257,11 +357,19 @@ func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv 
 		return SendMessageResult{}, err
 	}
 
+	convUpdated := wasArchived
 	// Set an immediate ~60-character title snippet on the first message.
 	if existingCount == 0 && conv.TitleSource == "auto" && (conv.Title == "" || conv.Title == "New Conversation") {
 		title := snippetTitle(body, 60)
 		if err := s.store.UpdateConversationTitle(ctx, conv.ID, title, "auto"); err == nil {
-			conv.Title = title
+			convUpdated = true
+		}
+	}
+
+	if updatedConv, err := s.store.GetConversation(ctx, conv.ID); err == nil {
+		conv = updatedConv
+		s.syncTranscript(ctx, conv)
+		if convUpdated {
 			s.hub.Publish(events.Event{
 				Type:           events.TypeConversationUpdated,
 				ConversationID: conv.ID,
@@ -393,8 +501,11 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 
 	case agent.EventTurnCompleted:
 		s.clearStreamStatus(conv.ID)
+		if evt.ConversationFilePath != "" {
+			_ = s.store.SetConversationAgentFilePath(ctx, conv.ID, evt.ConversationFilePath)
+		}
 		var toolSummaryJSON string
-		if evt.ToolSummary != nil && evt.ToolSummary.Count > 0 {
+		if evt.ToolSummary != nil && (evt.ToolSummary.Count > 0 || evt.ToolSummary.HasThinking) {
 			if b, err := json.Marshal(evt.ToolSummary); err == nil {
 				toolSummaryJSON = string(b)
 			}
@@ -410,15 +521,23 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 		if err != nil {
 			return
 		}
+		if updatedConv, err := s.store.GetConversation(ctx, conv.ID); err == nil {
+			conv = updatedConv
+			s.syncTranscript(ctx, conv)
+		}
 		s.hub.Publish(events.Event{
 			Type:           events.TypeMessageCompleted,
 			ConversationID: conv.ID,
 			Participants:   conv.Participants,
 			Data:           msg,
 		})
+		s.maybeStartAutoTitle(ctx, conv, evt.FinalText)
 
 	case agent.EventTurnAborted:
 		s.clearStreamStatus(conv.ID)
+		if evt.ConversationFilePath != "" {
+			_ = s.store.SetConversationAgentFilePath(ctx, conv.ID, evt.ConversationFilePath)
+		}
 		var persisted *store.Message
 		if strings.TrimSpace(evt.FinalText) != "" {
 			if msg, err := s.store.CreateMessage(ctx, store.CreateMessageParams{
@@ -429,6 +548,9 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 				SentToAgent:       true,
 			}); err == nil {
 				persisted = &msg
+				if updatedConv, err := s.store.GetConversation(ctx, conv.ID); err == nil {
+					s.syncTranscript(ctx, updatedConv)
+				}
 			}
 		}
 		s.hub.Publish(events.Event{
@@ -457,6 +579,9 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 		payload := map[string]any{"message": notice}
 		if err == nil {
 			payload["system_message"] = msg
+			if updatedConv, err := s.store.GetConversation(ctx, conv.ID); err == nil {
+				s.syncTranscript(ctx, updatedConv)
+			}
 		}
 		s.hub.Publish(events.Event{
 			Type:           events.TypeTurnError,
@@ -507,6 +632,144 @@ func (s *Service) conversationSpec(conv store.Conversation) agent.ConversationSp
 		AgentDir:             s.cfg.AgentDirForOwner(conv.Owner),
 		ConversationFilePath: filePath,
 	}
+}
+
+func (s *Service) syncTranscript(ctx context.Context, conv store.Conversation) {
+	if s.transcript == nil || !s.transcript.Enabled(conv) {
+		return
+	}
+	msgs, err := s.store.ListAllMessages(ctx, conv.ID)
+	if err != nil {
+		return
+	}
+	if len(msgs) == 0 {
+		// Avoid creating empty transcript files before the first message unless one already exists.
+		if _, err := os.Stat(s.transcript.Path(conv)); err != nil {
+			return
+		}
+	}
+	_ = s.transcript.Write(conv, msgs)
+}
+
+func (s *Service) maybeStartAutoTitle(ctx context.Context, conv store.Conversation, assistantReply string) {
+	endpoint := s.cfg.TitleEndpointURL()
+	if endpoint == "" || conv.TitleSource != "auto" {
+		return
+	}
+	assistantCount, err := s.store.CountAssistantMessages(ctx, conv.ID)
+	if err != nil || assistantCount != 1 {
+		return
+	}
+	msgs, err := s.store.ListMessages(ctx, conv.ID, store.MessageListOptions{Limit: 10})
+	if err != nil {
+		return
+	}
+	var firstUser string
+	for _, m := range msgs {
+		if m.SenderKind == "member" || m.SenderKind == "outside" {
+			firstUser = m.BodyMarkdown
+			break
+		}
+	}
+	if firstUser == "" {
+		return
+	}
+
+	modelName := strings.TrimSpace(s.cfg.Models.TitleModel)
+	convID := conv.ID
+
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		generated, err := s.requestAutoTitle(s.bgCtx, endpoint, modelName, firstUser, assistantReply)
+		if err != nil || generated == "" {
+			return
+		}
+		updated, err := s.store.UpdateConversationAutoTitle(s.bgCtx, convID, generated)
+		if err != nil || !updated {
+			return
+		}
+		updatedConv, err := s.store.GetConversation(s.bgCtx, convID)
+		if err != nil {
+			return
+		}
+		s.syncTranscript(s.bgCtx, updatedConv)
+		s.hub.Publish(events.Event{
+			Type:           events.TypeConversationUpdated,
+			ConversationID: updatedConv.ID,
+			Participants:   updatedConv.Participants,
+			Data:           updatedConv,
+		})
+	}()
+}
+
+func (s *Service) requestAutoTitle(ctx context.Context, endpoint, model, userMsg, assistantMsg string) (string, error) {
+	reqPayload := map[string]any{
+		"model":       model,
+		"temperature": 0.2,
+		"max_tokens":  32,
+		"messages": []map[string]string{
+			{
+				"role":    "system",
+				"content": "Write a concise 3 to 6 word title summarizing this conversation. Return only the plain title text with no quotes, markdown, or trailing punctuation.",
+			},
+			{
+				"role":    "user",
+				"content": fmt.Sprintf("User: %s\nAssistant: %s", snippetTitle(userMsg, 400), snippetTitle(assistantMsg, 400)),
+			},
+		},
+	}
+	bodyBytes, err := json.Marshal(reqPayload)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if strings.TrimSpace(s.cfg.Pi.APIKey) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(s.cfg.Pi.APIKey))
+	}
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return "", fmt.Errorf("title model HTTP %d", resp.StatusCode)
+	}
+
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&parsed); err != nil {
+		return "", err
+	}
+	if len(parsed.Choices) == 0 {
+		return "", nil
+	}
+	return cleanGeneratedTitle(parsed.Choices[0].Message.Content), nil
+}
+
+func cleanGeneratedTitle(raw string) string {
+	line := strings.TrimSpace(raw)
+	if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	line = strings.Trim(line, `"'`+"`*")
+	line = strings.TrimRight(line, ".:;!?")
+	line = strings.Join(strings.Fields(line), " ")
+	if line == "" {
+		return ""
+	}
+	return snippetTitle(line, 80)
 }
 
 func snippetTitle(text string, maxRunes int) string {

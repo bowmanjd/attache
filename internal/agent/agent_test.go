@@ -333,6 +333,132 @@ func TestGracefulShutdownClearsQueueAbortsAndClosesStdin(t *testing.T) {
 	}
 }
 
+func TestReadTurnStepsActiveBranchAndMultiTurn(t *testing.T) {
+	jsonlPath := filepath.Join(t.TempDir(), "session.jsonl")
+	lines := []string{
+		`{"type":"session","version":3,"id":"sess-1","timestamp":"2026-12-26T16:00:00Z","cwd":"/tmp"}`,
+		`{"type":"message","id":"e1","parentId":null,"timestamp":"2026-12-26T16:00:01Z","message":{"role":"user","content":[{"type":"text","text":"Check the forecast"}]}}`,
+		`{"type":"model_change","id":"e2","parentId":"e1","timestamp":"2026-12-26T16:00:01Z","provider":"local","modelId":"medium"}`,
+		// Abandoned branch off e2 that must NOT appear in active-branch results.
+		`{"type":"message","id":"e_dead_1","parentId":"e2","timestamp":"2026-12-26T16:00:02Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Abandoned thought"},{"type":"toolCall","id":"call_dead","name":"old_tool","arguments":{"q":"dead"}}]}}`,
+		`{"type":"message","id":"e_dead_2","parentId":"e_dead_1","timestamp":"2026-12-26T16:00:03Z","message":{"role":"toolResult","toolCallId":"call_dead","toolName":"old_tool","content":[{"type":"text","text":"abandoned output"}],"isError":false}}`,
+		// Active branch off e2.
+		`{"type":"message","id":"e3","parentId":"e2","timestamp":"2026-12-26T16:00:04Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Need to search weather."},{"type":"toolCall","id":"call_1","name":"web_search","arguments":{"query":"weather tomorrow"}}]}}`,
+		`{"type":"message","id":"e4","parentId":"e3","timestamp":"2026-12-26T16:00:05Z","message":{"role":"toolResult","toolCallId":"call_1","toolName":"web_search","content":[{"type":"text","text":"Sunny and 72F"}],"isError":false}}`,
+		`{"type":"message","id":"e5","parentId":"e4","timestamp":"2026-12-26T16:00:06Z","message":{"role":"assistant","content":[{"type":"text","text":"Tomorrow will be sunny and 72F."}]}}`,
+		// Turn 2 on active branch with a failing tool call.
+		`{"type":"message","id":"e6","parentId":"e5","timestamp":"2026-12-26T16:01:00Z","message":{"role":"user","content":[{"type":"text","text":"Turn on porch light"}]}}`,
+		`{"type":"message","id":"e7","parentId":"e6","timestamp":"2026-12-26T16:01:01Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_2","name":"ha_call_service","arguments":{"entity":"light.porch"}}]}}`,
+		`{"type":"message","id":"e8","parentId":"e7","timestamp":"2026-12-26T16:01:02Z","message":{"role":"toolResult","toolCallId":"call_2","toolName":"ha_call_service","content":[{"type":"text","text":"entity unavailable"}],"isError":true}}`,
+		`{"type":"message","id":"e9","parentId":"e8","timestamp":"2026-12-26T16:01:03Z","message":{"role":"assistant","content":[{"type":"text","text":"The porch light is unavailable."}]}}`,
+	}
+	if err := os.WriteFile(jsonlPath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatalf("write jsonl: %v", err)
+	}
+
+	// Turn 1: thinking + web_search tool call (must exclude abandoned branch e_dead_*).
+	steps1, err := agent.ReadTurnSteps(jsonlPath, "", 1)
+	if err != nil {
+		t.Fatalf("ReadTurnSteps(turn 1): %v", err)
+	}
+	if len(steps1) != 2 {
+		t.Fatalf("turn 1 steps = %+v, want 2", steps1)
+	}
+	if steps1[0].Kind != agent.StepThinking || steps1[0].Text != "Need to search weather." {
+		t.Errorf("turn 1 step 0 = %+v", steps1[0])
+	}
+	if steps1[1].Kind != agent.StepToolCall || steps1[1].ToolName != "web_search" || steps1[1].Output != "Sunny and 72F" || steps1[1].IsError {
+		t.Errorf("turn 1 step 1 = %+v", steps1[1])
+	}
+
+	// Turn 2: ha_call_service with isError = true.
+	steps2, err := agent.ReadTurnSteps(jsonlPath, "", 2)
+	if err != nil {
+		t.Fatalf("ReadTurnSteps(turn 2): %v", err)
+	}
+	if len(steps2) != 1 {
+		t.Fatalf("turn 2 steps = %+v, want 1", steps2)
+	}
+	if steps2[0].ToolName != "ha_call_service" || steps2[0].Output != "entity unavailable" || !steps2[0].IsError {
+		t.Errorf("turn 2 step 0 = %+v", steps2[0])
+	}
+}
+
+func TestToolExecutionTraceTokenAndCloseConversation(t *testing.T) {
+	ctx := context.Background()
+	logPath := filepath.Join(t.TempDir(), "pi.log")
+
+	var mu sync.Mutex
+	var statuses []string
+	var filePath string
+	doneCh := make(chan agent.Event, 4)
+
+	mgr := newTestManager(t, logPath, 5*time.Minute, 2*time.Second, func(e agent.Event) {
+		mu.Lock()
+		if e.Kind == agent.EventAnswerStatus {
+			statuses = append(statuses, e.StatusText)
+		}
+		if e.Kind == agent.EventConversationFile && e.ConversationFilePath != "" {
+			filePath = e.ConversationFilePath
+		}
+		mu.Unlock()
+		if e.Kind == agent.EventTurnCompleted || e.Kind == agent.EventTurnError {
+			doneCh <- e
+		}
+	})
+	defer mgr.Shutdown(ctx)
+
+	spec := agent.ConversationSpec{ConversationID: "conv_trace", Owner: "alice", Origin: "web"}
+	if err := mgr.SendPrompt(ctx, spec, "TOOL find soup recipe", agent.DeliveryDefault); err != nil {
+		t.Fatalf("SendPrompt: %v", err)
+	}
+	ev := waitEvent(t, doneCh)
+	if ev.Kind != agent.EventTurnCompleted {
+		t.Fatalf("event kind = %q, want turn_completed", ev.Kind)
+	}
+	if ev.ToolSummary == nil || ev.ToolSummary.Count != 1 || ev.ToolSummary.TraceToken == "" {
+		t.Fatalf("ToolSummary = %+v, want count=1 and non-empty TraceToken", ev.ToolSummary)
+	}
+
+	// Close the process cleanly and confirm we can read steps from disk with no running process.
+	closedPath, err := mgr.CloseConversation(ctx, spec.ConversationID)
+	if err != nil {
+		t.Fatalf("CloseConversation: %v", err)
+	}
+	if mgr.IsRunning(spec.ConversationID) {
+		t.Fatal("actor still running after CloseConversation")
+	}
+	mu.Lock()
+	if filePath == "" {
+		filePath = closedPath
+	}
+	gotStatuses := append([]string(nil), statuses...)
+	mu.Unlock()
+	if filePath == "" {
+		t.Fatal("expected JSONL session file path")
+	}
+	if len(gotStatuses) == 0 {
+		t.Fatal("expected at least one EventAnswerStatus during tool execution")
+	}
+
+	steps, err := agent.ReadTurnSteps(filePath, ev.ToolSummary.TraceToken, 1)
+	if err != nil {
+		t.Fatalf("ReadTurnSteps: %v", err)
+	}
+	var sawThinking, sawTool bool
+	for _, st := range steps {
+		if st.Kind == agent.StepThinking && st.Text != "" {
+			sawThinking = true
+		}
+		if st.Kind == agent.StepToolCall && st.ToolName == "web_search" && st.Output != "" {
+			sawTool = true
+		}
+	}
+	if !sawThinking || !sawTool {
+		t.Fatalf("expected thinking and web_search tool call steps, got %+v", steps)
+	}
+}
+
 func waitEvent(t *testing.T, ch <-chan agent.Event) agent.Event {
 	t.Helper()
 	select {

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -246,6 +247,208 @@ func TestWebShellStreamingPartialsAndResync(t *testing.T) {
 	resyncData := readNextSSEData(t, resyncReader)
 	if !strings.Contains(resyncData, `hx-target="#message-list"`) || !strings.Contains(resyncData, "Trailing paragraph.") {
 		t.Fatalf("expected resync partial with persisted messages, got: %s", resyncData)
+	}
+}
+
+func TestWebSearchPaginationArchiveDeleteAndOnDemandToolSteps(t *testing.T) {
+	dir := t.TempDir()
+	transcriptDir := filepath.Join(dir, "transcripts")
+	cfg := config.Default()
+	cfg.StateDir = dir
+	cfg.Transcripts = config.TranscriptsConfig{
+		MemberDirTemplate: filepath.Join(transcriptDir, "{member}", "conversations"),
+		HouseholdDir:      filepath.Join(transcriptDir, "shared", "conversations"),
+	}
+
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	hub := events.NewHub(64)
+	chatSvc := chat.NewService(cfg, st, nil, hub)
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	mgr := agent.NewManager(agent.ManagerConfig{
+		Binary:        exe,
+		SessionsDir:   cfg.SessionsDir(),
+		IdleTimeout:   5 * time.Minute,
+		ShutdownGrace: 2 * time.Second,
+		ExtraEnv: []string{
+			fakepi.EnvHelperMode + "=1",
+		},
+		OnEvent: chatSvc.HandleAgentEvent,
+	})
+	chatSvc.SetAgentManager(mgr)
+
+	api := httpapi.New(httpapi.Options{DevMember: "alice", Chat: chatSvc, Hub: hub})
+	ui, err := web.New(web.Options{Chat: chatSvc, Hub: hub, PageSize: 2})
+	if err != nil {
+		t.Fatalf("web.New: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	api.Register(mux)
+	ui.Register(mux)
+	srv := httptest.NewServer(api.Wrap(mux))
+	defer func() {
+		srv.Close()
+		chatSvc.Close()
+		_ = mgr.Shutdown(context.Background())
+		_ = st.Close()
+	}()
+
+	// Create a Conversation and send 2 turns (1 normal + 1 TOOL = 4 messages).
+	conv, err := chatSvc.CreateConversation(context.Background(), "alice", "", "web")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, srv.URL+"/ui/events?conversation_id="+conv.ID, nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /ui/events: %v", err)
+	}
+	defer sseResp.Body.Close()
+	reader := bufio.NewReader(sseResp.Body)
+	_ = readNextSSEData(t, reader) // connected
+
+	// Turn 1
+	r1, err := http.PostForm(srv.URL+"/ui/conversations/"+conv.ID+"/messages", url.Values{"body": {"Parsnip soup ideas"}})
+	if err != nil {
+		t.Fatalf("POST turn 1: %v", err)
+	}
+	r1.Body.Close()
+	for {
+		data := readNextSSEData(t, reader)
+		if strings.Contains(data, `hx-target="#message-list"`) && strings.Contains(data, "Echo: Parsnip soup ideas") {
+			break
+		}
+	}
+
+	// Turn 2 with TOOL execution: verify live status line and collapsed <details> with lazy hx-get.
+	r2, err := http.PostForm(srv.URL+"/ui/conversations/"+conv.ID+"/messages", url.Values{"body": {"TOOL check rosemary"}})
+	if err != nil {
+		t.Fatalf("POST turn 2: %v", err)
+	}
+	r2.Body.Close()
+	var sawStatusLine, sawCollapsedDetails bool
+	for !sawCollapsedDetails {
+		data := readNextSSEData(t, reader)
+		if strings.Contains(data, `hx-target="#stream-status"`) && (strings.Contains(data, "Thinking...") || strings.Contains(data, "Using web_search...")) {
+			sawStatusLine = true
+		}
+		if strings.Contains(data, `hx-target="#message-list"`) && strings.Contains(data, "Used 1 tool") {
+			sawCollapsedDetails = true
+			if !strings.Contains(data, "/steps") {
+				t.Fatalf("expected lazy /steps hx-get in collapsed details: %s", data)
+			}
+		}
+	}
+	if !sawStatusLine {
+		t.Error("expected live #stream-status partial during tool execution")
+	}
+
+	// Page load /c/{id} must paginate (PageSize=2 -> shows #history-loader and native delete <dialog>).
+	pageResp, err := http.Get(srv.URL + "/c/" + conv.ID)
+	if err != nil {
+		t.Fatalf("GET /c/%s: %v", conv.ID, err)
+	}
+	pageBytes, _ := io.ReadAll(pageResp.Body)
+	pageResp.Body.Close()
+	pageHTML := string(pageBytes)
+	if !strings.Contains(pageHTML, `id="history-loader"`) {
+		t.Fatalf("expected #history-loader for paginated older messages:\n%s", pageHTML)
+	}
+	if !strings.Contains(pageHTML, `<dialog id="delete-dialog"`) {
+		t.Fatalf("expected native <dialog id=\"delete-dialog\"> in page HTML")
+	}
+	if strings.Contains(pageHTML, "Echo: Parsnip soup ideas") {
+		t.Fatalf("older turn 1 message should not appear on latest page of size 2")
+	}
+
+	// Extract ?before=<id> URL and load older page.
+	msgs, err := chatSvc.ListMessages(context.Background(), "alice", conv.ID, store.MessageListOptions{Limit: 10})
+	if err != nil || len(msgs) != 4 {
+		t.Fatalf("expected 4 messages, got %d err=%v", len(msgs), err)
+	}
+	beforeURL := srv.URL + "/ui/conversations/" + conv.ID + "/messages?before=" + strconv.FormatInt(msgs[2].ID, 10)
+	olderResp, err := http.Get(beforeURL)
+	if err != nil {
+		t.Fatalf("GET older messages: %v", err)
+	}
+	olderBytes, _ := io.ReadAll(olderResp.Body)
+	olderResp.Body.Close()
+	olderHTML := string(olderBytes)
+	if !strings.Contains(olderHTML, "Echo: Parsnip soup ideas") {
+		t.Fatalf("older page missing turn 1 reply:\n%s", olderHTML)
+	}
+	if strings.Contains(olderHTML, `id="history-loader"`) {
+		t.Fatalf("oldest page should not render another #history-loader:\n%s", olderHTML)
+	}
+
+	// On-demand /ui/.../steps HTML fragment works after pi process exits.
+	_, _ = mgr.CloseConversation(context.Background(), conv.ID)
+	stepsURL := srv.URL + "/ui/conversations/" + conv.ID + "/messages/" + strconv.FormatInt(msgs[3].ID, 10) + "/steps"
+	stepsResp, err := http.Get(stepsURL)
+	if err != nil {
+		t.Fatalf("GET %s: %v", stepsURL, err)
+	}
+	stepsBytes, _ := io.ReadAll(stepsResp.Body)
+	stepsResp.Body.Close()
+	stepsHTML := string(stepsBytes)
+	if !strings.Contains(stepsHTML, "Planning a web search.") || !strings.Contains(stepsHTML, "web_search") {
+		t.Fatalf("steps HTML missing thinking or web_search details:\n%s", stepsHTML)
+	}
+
+	// Rename and Archive via UI endpoints, then verify sidebar live search finds archived Conversation.
+	renResp, err := http.PostForm(srv.URL+"/ui/conversations/"+conv.ID+"/rename", url.Values{"title": {"Rosemary Soup Plan"}})
+	if err != nil {
+		t.Fatalf("POST rename: %v", err)
+	}
+	renResp.Body.Close()
+
+	archResp, err := http.PostForm(srv.URL+"/ui/conversations/"+conv.ID+"/archive", url.Values{"archived": {"true"}})
+	if err != nil {
+		t.Fatalf("POST archive: %v", err)
+	}
+	archResp.Body.Close()
+
+	// Default sidebar hides archived Conversation.
+	defSidebarResp, _ := http.Get(srv.URL + "/ui/conversations")
+	defSidebarBytes, _ := io.ReadAll(defSidebarResp.Body)
+	defSidebarResp.Body.Close()
+	if strings.Contains(string(defSidebarBytes), "Rosemary Soup Plan") {
+		t.Fatalf("archived conversation leaked into default sidebar:\n%s", string(defSidebarBytes))
+	}
+
+	// Live search finds archived Conversation by title/body.
+	searchResp, _ := http.Get(srv.URL + "/ui/conversations?q=Rosemary")
+	searchBytes, _ := io.ReadAll(searchResp.Body)
+	searchResp.Body.Close()
+	if !strings.Contains(string(searchBytes), "Rosemary Soup Plan") {
+		t.Fatalf("sidebar search did not find archived conversation:\n%s", string(searchBytes))
+	}
+
+	// Hard Delete via UI removes Conversation and redirects to /.
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	delResp, err := noRedirect.PostForm(srv.URL+"/ui/conversations/"+conv.ID+"/delete", url.Values{})
+	if err != nil {
+		t.Fatalf("POST delete: %v", err)
+	}
+	delResp.Body.Close()
+	if delResp.Header.Get("Location") != "/" && delResp.Header.Get("HX-Redirect") != "/" {
+		t.Fatalf("expected redirect to / after delete, got Location=%q HX-Redirect=%q status=%d",
+			delResp.Header.Get("Location"), delResp.Header.Get("HX-Redirect"), delResp.StatusCode)
+	}
+
+	transcriptPath := filepath.Join(transcriptDir, "alice", "conversations", conv.CreatedAt[:10]+"_"+conv.ID+".md")
+	if _, err := os.Stat(transcriptPath); !os.IsNotExist(err) {
+		t.Fatalf("expected transcript deleted after UI delete, stat err=%v", err)
 	}
 }
 

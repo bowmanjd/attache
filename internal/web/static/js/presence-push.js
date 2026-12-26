@@ -12,7 +12,34 @@ document.addEventListener("htmx:sse:after:connection", () => {
   if (banner) banner.hidden = true;
 });
 
+document.addEventListener("htmx:after:request", (e) => {
+  const form = e.target?.closest?.("form[data-dialog-close-on-submit]");
+  if (form) {
+    form.closest("dialog")?.close();
+  }
+});
+
 document.addEventListener("click", async (e) => {
+  const openBtn = e.target.closest("[data-dialog-open]");
+  if (openBtn) {
+    const dlg = document.getElementById(openBtn.dataset.dialogOpen);
+    if (dlg && typeof dlg.showModal === "function") {
+      if (dlg.id === "rename-dialog") {
+        const titleEl = document.getElementById("conversation-title");
+        const input = dlg.querySelector('input[name="title"]');
+        if (titleEl && input) input.value = titleEl.textContent.trim();
+      }
+      dlg.showModal();
+    }
+    return;
+  }
+
+  const closeBtn = e.target.closest("[data-dialog-close]");
+  if (closeBtn) {
+    closeBtn.closest("dialog")?.close();
+    return;
+  }
+
   const toggle = e.target.closest("[data-drawer-toggle]");
   if (toggle) {
     const sidebar = document.querySelector(".sidebar");

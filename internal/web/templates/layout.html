@@ -22,6 +22,14 @@
           <button type="submit" data-variant="primary">New</button>
         </form>
       </header>
+      <form class="sidebar-search" method="get" action="/ui/conversations" hx-get="/ui/conversations" hx-target="#sidebar-list" hx-swap="innerHTML" hx-trigger="input changed delay:200ms from:input[type=search], change from:input[type=checkbox], submit">
+        <input type="hidden" name="active_id" value="{{activeID .Active}}">
+        <input type="search" name="q" placeholder="Search Conversations…" aria-label="Search Conversations">
+        <label>
+          <input type="checkbox" name="archived" value="all">
+          <span>Include archived</span>
+        </label>
+      </form>
       <nav aria-label="Conversation list">
         <ul id="sidebar-list" class="conversation-list">
           {{template "sidebar_items" (dict "Conversations" .Conversations "ActiveID" (activeID .Active))}}
@@ -33,15 +41,26 @@
       <header class="topbar">
         <button type="button" class="drawer-toggle" data-drawer-toggle aria-label="Toggle Conversations">Menu</button>
         <h2 id="conversation-title">{{if .Active}}{{.Active.Title}}{{else}}Welcome{{end}}</h2>
+        {{if .Active}}
+        <div class="actions">
+          <button type="button" data-dialog-open="rename-dialog">Rename</button>
+          {{template "archive_control" .Active}}
+          <button type="button" data-variant="danger" data-dialog-open="delete-dialog">Delete</button>
+        </div>
+        {{end}}
         <span>{{.Member}}</span>
       </header>
 
       <p id="reconnect-banner" class="banner" data-variant="warning" role="status" hidden>Reconnecting to Attaché…</p>
+      {{if .Active}}
+        {{template "archived_banner" .Active}}
+      {{end}}
 
       {{if .Active}}
       <attache-scroller>
         <div class="timeline">
           <div id="message-list">
+            {{template "history_loader" .HistoryLoader}}
             {{range .Messages}}
               {{template "message" .}}
             {{end}}
@@ -77,6 +96,31 @@
           </form>
         </attache-composer>
       </footer>
+
+      <dialog id="rename-dialog" class="modal" aria-labelledby="rename-dialog-title">
+        <form method="post" action="/ui/conversations/{{.Active.ID}}/rename" hx-post="/ui/conversations/{{.Active.ID}}/rename" hx-swap="none" data-dialog-close-on-submit>
+          <h3 id="rename-dialog-title">Rename Conversation</h3>
+          <label>
+            <span>Title</span>
+            <input type="text" name="title" value="{{.Active.Title}}" required>
+          </label>
+          <div class="toolbar">
+            <button type="button" data-dialog-close>Cancel</button>
+            <button type="submit" data-variant="primary">Save</button>
+          </div>
+        </form>
+      </dialog>
+
+      <dialog id="delete-dialog" class="modal" aria-labelledby="delete-dialog-title">
+        <form method="post" action="/ui/conversations/{{.Active.ID}}/delete" hx-post="/ui/conversations/{{.Active.ID}}/delete" hx-swap="none">
+          <h3 id="delete-dialog-title">Delete Conversation?</h3>
+          <p>This permanently deletes this Conversation, its agent session file, attachments, and Markdown transcript for all Participants.</p>
+          <div class="toolbar">
+            <button type="button" data-dialog-close>Cancel</button>
+            <button type="submit" data-variant="danger">Delete permanently</button>
+          </div>
+        </form>
+      </dialog>
       {{else}}
       <section class="empty-state">
         <h2>Start a Conversation with Atty</h2>
