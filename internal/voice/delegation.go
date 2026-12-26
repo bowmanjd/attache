@@ -16,12 +16,13 @@ import (
 )
 
 type ServiceOptions struct {
-	Config         *config.Config
-	Store          *store.Store
-	Chat           *chat.Service
-	Hub            *events.Hub
-	Announcer      *Announcer
-	ModelSwapDelay time.Duration
+	Config           *config.Config
+	Store            *store.Store
+	Chat             *chat.Service
+	Hub              *events.Hub
+	Announcer        *Announcer
+	ModelSwapDelay   time.Duration
+	LiveSpillTimeout time.Duration
 }
 
 type AskRequest struct {
@@ -74,16 +75,24 @@ type StatusResponse struct {
 	ActiveTaskCount        int               `json:"active_task_count"`
 }
 
-// Service coordinates Home Assistant background voice delegation, delayed Shared Model
-// swaps, voice_tasks tracking, and serialized per-satellite announcements.
+// Service coordinates Home Assistant background voice delegation, live spoken
+// conversations, delayed Shared Model swaps, voice_tasks, voice_bindings, and
+// serialized per-satellite announcements.
 type Service struct {
-	cfg            *config.Config
-	store          *store.Store
-	chat           *chat.Service
-	hub            *events.Hub
-	announcer      *Announcer
-	ownsAnnouncer  bool
-	modelSwapDelay time.Duration
+	cfg              *config.Config
+	store            *store.Store
+	chat             *chat.Service
+	hub              *events.Hub
+	announcer        *Announcer
+	ownsAnnouncer    bool
+	modelSwapDelay   time.Duration
+	liveSpillTimeout time.Duration
+
+	liveMu            sync.Mutex
+	activeTurns       map[string]*liveTurn
+	activeTurnsByConv map[string]*liveTurn
+	recentTurns       map[string]*liveTurn
+	liveContexts      map[string]liveConversationContext
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
@@ -102,6 +111,14 @@ func NewService(opts ServiceOptions) *Service {
 	}
 	if delay <= 0 {
 		delay = config.DefaultVoiceSwapDelay
+	}
+
+	spillTimeout := opts.LiveSpillTimeout
+	if spillTimeout <= 0 {
+		spillTimeout = cfg.Voice.LiveSpillTimeout.Duration
+	}
+	if spillTimeout <= 0 {
+		spillTimeout = config.DefaultVoiceSpillTimeout
 	}
 
 	ann := opts.Announcer
@@ -126,15 +143,20 @@ func NewService(opts ServiceOptions) *Service {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Service{
-		cfg:            cfg,
-		store:          opts.Store,
-		chat:           opts.Chat,
-		hub:            opts.Hub,
-		announcer:      ann,
-		ownsAnnouncer:  ownsAnn,
-		modelSwapDelay: delay,
-		bgCtx:          bgCtx,
-		bgCancel:       bgCancel,
+		cfg:               cfg,
+		store:             opts.Store,
+		chat:              opts.Chat,
+		hub:               opts.Hub,
+		announcer:         ann,
+		ownsAnnouncer:     ownsAnn,
+		modelSwapDelay:    delay,
+		liveSpillTimeout:  spillTimeout,
+		activeTurns:       make(map[string]*liveTurn),
+		activeTurnsByConv: make(map[string]*liveTurn),
+		recentTurns:       make(map[string]*liveTurn),
+		liveContexts:      make(map[string]liveConversationContext),
+		bgCtx:             bgCtx,
+		bgCancel:          bgCancel,
 	}
 }
 
