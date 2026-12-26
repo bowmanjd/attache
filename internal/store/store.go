@@ -1,0 +1,639 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+var ErrNotFound = errors.New("not found")
+
+// Store manages Attaché operational state in SQLite WAL mode.
+// All timestamps are stored as RFC3339 UTC TEXT.
+type Store struct {
+	db *sql.DB
+}
+
+type Conversation struct {
+	ID                 string   `json:"id"`
+	Owner              string   `json:"owner"`
+	Title              string   `json:"title"`
+	TitleSource        string   `json:"title_source"`
+	Origin             string   `json:"origin"`
+	VoiceSatelliteID   *string  `json:"voice_satellite_id,omitempty"`
+	AgentFilePath      *string  `json:"-"`
+	ModelOverride      *string  `json:"model_override,omitempty"`
+	ThinkingLevel      string   `json:"thinking_level"`
+	GroupReplyMode     string   `json:"group_reply_mode"`
+	ArchivedAt         *string  `json:"archived_at,omitempty"`
+	CreatedAt          string   `json:"created_at"`
+	UpdatedAt          string   `json:"updated_at"`
+	Participants       []string `json:"participants,omitempty"`
+	LastMessagePreview string   `json:"last_message_preview,omitempty"`
+}
+
+type Message struct {
+	ID                   int64   `json:"id"`
+	ConversationID       string  `json:"conversation_id"`
+	SenderKind           string  `json:"sender_kind"`
+	SenderID             *string `json:"sender_id,omitempty"`
+	SenderDisplayName    string  `json:"sender_display_name"`
+	BodyMarkdown         string  `json:"body_markdown"`
+	ToolSummaryJSON      *string `json:"tool_summary_json,omitempty"`
+	EventKind            *string `json:"event_kind,omitempty"`
+	SentToAgent          bool    `json:"sent_to_agent"`
+	SourcePlatform       *string `json:"source_platform,omitempty"`
+	SourceExternalUserID *string `json:"source_external_user_id,omitempty"`
+	SourceMessageID      *string `json:"source_message_id,omitempty"`
+	CreatedAt            string  `json:"created_at"`
+}
+
+type CreateConversationParams struct {
+	ID               string
+	Owner            string
+	Title            string
+	TitleSource      string
+	Origin           string
+	VoiceSatelliteID string
+	GroupReplyMode   string
+	Participants     []string
+	AddedBy          string
+}
+
+type ConversationListOptions struct {
+	Query    string
+	Archived string // "false" (default), "true", "all"
+	Limit    int
+}
+
+type CreateMessageParams struct {
+	ConversationID       string
+	SenderKind           string
+	SenderID             string
+	SenderDisplayName    string
+	BodyMarkdown         string
+	ToolSummaryJSON      string
+	EventKind            string
+	SentToAgent          bool
+	SourcePlatform       string
+	SourceExternalUserID string
+	SourceMessageID      string
+}
+
+type MessageListOptions struct {
+	BeforeID int64
+	AfterID  int64
+	Limit    int
+}
+
+func Open(dbPath string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o750); err != nil {
+		return nil, fmt.Errorf("create db directory: %w", err)
+	}
+
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)", url.PathEscape(dbPath))
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
+	}
+	// SQLite WAL allows concurrent readers, but serializing writers in one connection avoids SQLITE_BUSY under -race tests.
+	db.SetMaxOpenConns(1)
+
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite %s: %w", dbPath, err)
+	}
+
+	if _, err := db.Exec(initialSchemaSQL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("apply initial schema: %w", err)
+	}
+
+	now := NowRFC3339()
+	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?)`, now); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("record schema migration 1: %w", err)
+	}
+
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *Store) DB() *sql.DB {
+	return s.db
+}
+
+func NowRFC3339() string {
+	return time.Now().UTC().Format(time.RFC3339)
+}
+
+func NewID(prefix string) string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("crypto/rand failed: %v", err))
+	}
+	if prefix == "" {
+		return hex.EncodeToString(b[:])
+	}
+	return prefix + "_" + hex.EncodeToString(b[:])
+}
+
+func (s *Store) CreateConversation(ctx context.Context, p CreateConversationParams) (Conversation, error) {
+	id := p.ID
+	if id == "" {
+		id = NewID("conv")
+	}
+	title := strings.TrimSpace(p.Title)
+	if title == "" {
+		title = "New Conversation"
+	}
+	titleSource := p.TitleSource
+	if titleSource == "" {
+		titleSource = "auto"
+	}
+	origin := p.Origin
+	if origin == "" {
+		origin = "web"
+	}
+	groupMode := p.GroupReplyMode
+	if groupMode == "" {
+		groupMode = "auto"
+	}
+	now := NowRFC3339()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Conversation{}, err
+	}
+	defer tx.Rollback()
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO conversations (
+			id, owner, title, title_source, origin, voice_satellite_id,
+			thinking_level, group_reply_mode, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, 'normal', ?, ?, ?)`,
+		id, p.Owner, title, titleSource, origin, nullString(p.VoiceSatelliteID),
+		groupMode, now, now,
+	)
+	if err != nil {
+		return Conversation{}, fmt.Errorf("insert conversation: %w", err)
+	}
+
+	seen := make(map[string]struct{})
+	participants := make([]string, 0, len(p.Participants)+1)
+	if p.Owner != "" && p.Owner != "household" {
+		seen[p.Owner] = struct{}{}
+		participants = append(participants, p.Owner)
+	}
+	for _, m := range p.Participants {
+		m = strings.TrimSpace(m)
+		if m == "" {
+			continue
+		}
+		if _, ok := seen[m]; ok {
+			continue
+		}
+		seen[m] = struct{}{}
+		participants = append(participants, m)
+	}
+
+	for _, memberID := range participants {
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO participants (conversation_id, member_id, added_by, added_at)
+			VALUES (?, ?, ?, ?)`,
+			id, memberID, nullString(p.AddedBy), now,
+		)
+		if err != nil {
+			return Conversation{}, fmt.Errorf("insert participant %q: %w", memberID, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Conversation{}, err
+	}
+
+	return s.GetConversation(ctx, id)
+}
+
+func (s *Store) GetConversation(ctx context.Context, id string) (Conversation, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, owner, title, title_source, origin, voice_satellite_id,
+		       agent_file_path, model_override, thinking_level, group_reply_mode,
+		       archived_at, created_at, updated_at
+		FROM conversations
+		WHERE id = ?`, id)
+
+	conv, err := scanConversation(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Conversation{}, ErrNotFound
+		}
+		return Conversation{}, err
+	}
+
+	parts, err := s.ListParticipants(ctx, id)
+	if err != nil {
+		return Conversation{}, err
+	}
+	conv.Participants = parts
+	return conv, nil
+}
+
+func (s *Store) ListParticipants(ctx context.Context, conversationID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT member_id FROM participants
+		WHERE conversation_id = ?
+		ORDER BY added_at ASC, member_id ASC`, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var members []string
+	for rows.Next() {
+		var m string
+		if err := rows.Scan(&m); err != nil {
+			return nil, err
+		}
+		members = append(members, m)
+	}
+	return members, rows.Err()
+}
+
+func (s *Store) IsParticipant(ctx context.Context, conversationID, memberID string) (bool, error) {
+	var exists int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT 1 FROM participants WHERE conversation_id = ? AND member_id = ?`,
+		conversationID, memberID,
+	).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Store) ListConversations(ctx context.Context, memberID string, opts ConversationListOptions) ([]Conversation, error) {
+	limit := opts.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	archived := opts.Archived
+	if archived == "" {
+		archived = "false"
+	}
+
+	var where []string
+	var args []any
+
+	where = append(where, "p.member_id = ?")
+	args = append(args, memberID)
+
+	switch archived {
+	case "false":
+		where = append(where, "c.archived_at IS NULL")
+	case "true":
+		where = append(where, "c.archived_at IS NOT NULL")
+	case "all":
+	default:
+		where = append(where, "c.archived_at IS NULL")
+	}
+
+	if q := strings.TrimSpace(opts.Query); q != "" {
+		ftsQuery := sanitizeFTSQuery(q)
+		where = append(where, `(
+			c.rowid IN (SELECT rowid FROM conversations_fts WHERE conversations_fts MATCH ?)
+			OR c.id IN (
+				SELECT m.conversation_id
+				FROM messages m
+				JOIN messages_fts f ON f.rowid = m.id
+				WHERE messages_fts MATCH ?
+			)
+		)`)
+		args = append(args, ftsQuery, ftsQuery)
+	}
+
+	query := `
+		SELECT c.id, c.owner, c.title, c.title_source, c.origin, c.voice_satellite_id,
+		       c.agent_file_path, c.model_override, c.thinking_level, c.group_reply_mode,
+		       c.archived_at, c.created_at, c.updated_at
+		FROM conversations c
+		JOIN participants p ON p.conversation_id = c.id
+		WHERE ` + strings.Join(where, " AND ") + `
+		ORDER BY c.updated_at DESC, c.id DESC
+		LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list conversations: %w", err)
+	}
+	defer rows.Close()
+
+	var convs []Conversation
+	for rows.Next() {
+		conv, err := scanConversation(rows)
+		if err != nil {
+			return nil, err
+		}
+		convs = append(convs, conv)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for i := range convs {
+		parts, err := s.ListParticipants(ctx, convs[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		convs[i].Participants = parts
+	}
+	return convs, nil
+}
+
+func (s *Store) UpdateConversationTitle(ctx context.Context, conversationID, title, titleSource string) error {
+	now := NowRFC3339()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE conversations SET title = ?, title_source = ?, updated_at = ?
+		WHERE id = ?`, title, titleSource, now, conversationID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) SetConversationAgentFilePath(ctx context.Context, conversationID, filePath string) error {
+	now := NowRFC3339()
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE conversations SET agent_file_path = ?, updated_at = ?
+		WHERE id = ?`, nullString(filePath), now, conversationID)
+	return err
+}
+
+func (s *Store) SetConversationArchived(ctx context.Context, conversationID string, archived bool) error {
+	now := NowRFC3339()
+	var archivedAt any
+	if archived {
+		archivedAt = now
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE conversations SET archived_at = ?, updated_at = ?
+		WHERE id = ?`, archivedAt, now, conversationID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteConversation(ctx context.Context, conversationID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM conversations WHERE id = ?`, conversationID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) CreateMessage(ctx context.Context, p CreateMessageParams) (Message, error) {
+	now := NowRFC3339()
+	sentInt := 0
+	if p.SentToAgent {
+		sentInt = 1
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Message{}, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO messages (
+			conversation_id, sender_kind, sender_id, sender_display_name,
+			body_markdown, tool_summary_json, event_kind, sent_to_agent,
+			source_platform, source_external_user_id, source_message_id, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.ConversationID, p.SenderKind, nullString(p.SenderID), p.SenderDisplayName,
+		p.BodyMarkdown, nullString(p.ToolSummaryJSON), nullString(p.EventKind), sentInt,
+		nullString(p.SourcePlatform), nullString(p.SourceExternalUserID), nullString(p.SourceMessageID), now,
+	)
+	if err != nil {
+		return Message{}, fmt.Errorf("insert message: %w", err)
+	}
+	msgID, err := res.LastInsertId()
+	if err != nil {
+		return Message{}, err
+	}
+
+	// Any new message updates updated_at and automatically unarchives the Conversation.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE conversations SET updated_at = ?, archived_at = NULL WHERE id = ?`,
+		now, p.ConversationID,
+	); err != nil {
+		return Message{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Message{}, err
+	}
+
+	return s.GetMessage(ctx, msgID)
+}
+
+func (s *Store) GetMessage(ctx context.Context, id int64) (Message, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, conversation_id, sender_kind, sender_id, sender_display_name,
+		       body_markdown, tool_summary_json, event_kind, sent_to_agent,
+		       source_platform, source_external_user_id, source_message_id, created_at
+		FROM messages WHERE id = ?`, id)
+	msg, err := scanMessage(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Message{}, ErrNotFound
+	}
+	return msg, err
+}
+
+func (s *Store) ListMessages(ctx context.Context, conversationID string, opts MessageListOptions) ([]Message, error) {
+	limit := opts.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+
+	var rows *sql.Rows
+	var err error
+
+	switch {
+	case opts.AfterID > 0:
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, conversation_id, sender_kind, sender_id, sender_display_name,
+			       body_markdown, tool_summary_json, event_kind, sent_to_agent,
+			       source_platform, source_external_user_id, source_message_id, created_at
+			FROM messages
+			WHERE conversation_id = ? AND id > ?
+			ORDER BY id ASC
+			LIMIT ?`, conversationID, opts.AfterID, limit)
+	case opts.BeforeID > 0:
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, conversation_id, sender_kind, sender_id, sender_display_name,
+			       body_markdown, tool_summary_json, event_kind, sent_to_agent,
+			       source_platform, source_external_user_id, source_message_id, created_at
+			FROM (
+				SELECT id, conversation_id, sender_kind, sender_id, sender_display_name,
+				       body_markdown, tool_summary_json, event_kind, sent_to_agent,
+				       source_platform, source_external_user_id, source_message_id, created_at
+				FROM messages
+				WHERE conversation_id = ? AND id < ?
+				ORDER BY id DESC
+				LIMIT ?
+			) ORDER BY id ASC`, conversationID, opts.BeforeID, limit)
+	default:
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, conversation_id, sender_kind, sender_id, sender_display_name,
+			       body_markdown, tool_summary_json, event_kind, sent_to_agent,
+			       source_platform, source_external_user_id, source_message_id, created_at
+			FROM (
+				SELECT id, conversation_id, sender_kind, sender_id, sender_display_name,
+				       body_markdown, tool_summary_json, event_kind, sent_to_agent,
+				       source_platform, source_external_user_id, source_message_id, created_at
+				FROM messages
+				WHERE conversation_id = ?
+				ORDER BY id DESC
+				LIMIT ?
+			) ORDER BY id ASC`, conversationID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var msgs []Message
+	for rows.Next() {
+		msg, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		msgs = append(msgs, msg)
+	}
+	return msgs, rows.Err()
+}
+
+func (s *Store) CountMessages(ctx context.Context, conversationID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE conversation_id = ?`, conversationID).Scan(&n)
+	return n, err
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanConversation(r rowScanner) (Conversation, error) {
+	var c Conversation
+	var voiceSat, agentFile, modelOverride, archivedAt sql.NullString
+	err := r.Scan(
+		&c.ID, &c.Owner, &c.Title, &c.TitleSource, &c.Origin,
+		&voiceSat, &agentFile, &modelOverride, &c.ThinkingLevel,
+		&c.GroupReplyMode, &archivedAt, &c.CreatedAt, &c.UpdatedAt,
+	)
+	if err != nil {
+		return Conversation{}, err
+	}
+	if voiceSat.Valid {
+		c.VoiceSatelliteID = &voiceSat.String
+	}
+	if agentFile.Valid {
+		c.AgentFilePath = &agentFile.String
+	}
+	if modelOverride.Valid {
+		c.ModelOverride = &modelOverride.String
+	}
+	if archivedAt.Valid {
+		c.ArchivedAt = &archivedAt.String
+	}
+	return c, nil
+}
+
+func scanMessage(r rowScanner) (Message, error) {
+	var m Message
+	var senderID, toolSummary, eventKind, srcPlat, srcExtUser, srcMsg sql.NullString
+	var sentInt int
+	err := r.Scan(
+		&m.ID, &m.ConversationID, &m.SenderKind, &senderID, &m.SenderDisplayName,
+		&m.BodyMarkdown, &toolSummary, &eventKind, &sentInt,
+		&srcPlat, &srcExtUser, &srcMsg, &m.CreatedAt,
+	)
+	if err != nil {
+		return Message{}, err
+	}
+	m.SentToAgent = sentInt != 0
+	if senderID.Valid {
+		m.SenderID = &senderID.String
+	}
+	if toolSummary.Valid {
+		m.ToolSummaryJSON = &toolSummary.String
+	}
+	if eventKind.Valid {
+		m.EventKind = &eventKind.String
+	}
+	if srcPlat.Valid {
+		m.SourcePlatform = &srcPlat.String
+	}
+	if srcExtUser.Valid {
+		m.SourceExternalUserID = &srcExtUser.String
+	}
+	if srcMsg.Valid {
+		m.SourceMessageID = &srcMsg.String
+	}
+	return m, nil
+}
+
+func nullString(s string) sql.NullString {
+	if s == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: s, Valid: true}
+}
+
+// sanitizeFTSQuery quotes user terms so punctuation cannot trigger FTS5 syntax errors.
+func sanitizeFTSQuery(raw string) string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return ""
+	}
+	quoted := make([]string, 0, len(fields))
+	for _, f := range fields {
+		clean := strings.ReplaceAll(f, `"`, `""`)
+		quoted = append(quoted, `"`+clean+`"`)
+	}
+	return strings.Join(quoted, " ")
+}

@@ -1,0 +1,28 @@
+:root {
+  color-scheme: light dark;
+
+  --font-sans: system-ui, sans-serif;
+  --font-mono: ui-monospace, monospace;
+
+  /* Catppuccin: Latte for light mode, Mocha for dark mode. */
+  --color-bg: light-dark(#eff1f5, #1e1e2e);
+  --color-surface: light-dark(#e6e9ef, #313244);
+  --color-border: light-dark(#bcc0cc, #585b70);
+  --color-text: light-dark(#4c4f69, #cdd6f4);
+  --color-text-muted: light-dark(#6c6f85, #a6adc8);
+  --color-accent: light-dark(#1e66f5, #89b4fa);
+  --color-accent-text: light-dark(#eff1f5, #1e1e2e);
+  --color-danger: light-dark(#d20f39, #f38ba8);
+  --color-warning: light-dark(#df8e1d, #f9e2af);
+  --color-success: light-dark(#40a02b, #a6e3a1);
+
+  --space-xs: 0.25rem;
+  --space-sm: 0.5rem;
+  --space-md: 1rem;
+  --space-lg: 2rem;
+  --space-xl: 4rem;
+
+  --radius: 0.5rem;
+  --measure: 65ch;
+  --size-page: 72rem;
+}

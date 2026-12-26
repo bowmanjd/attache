@@ -1,0 +1,528 @@
+package fakepi
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+const EnvHelperMode = "ATTACHE_FAKE_PI_HELPER"
+
+// MaybeRun executes the deterministic fake-pi RPC subprocess when EnvHelperMode=1.
+// Call this at the top of TestMain in test packages that exercise the subprocess seam.
+func MaybeRun() {
+	if os.Getenv(EnvHelperMode) != "1" {
+		return
+	}
+	os.Exit(run(os.Args[1:]))
+}
+
+type fakeState struct {
+	mu           sync.Mutex
+	outMu        sync.Mutex
+	stdout       io.Writer
+	sessionID    string
+	sessionFile  string
+	sessionDir   string
+	logPath      string
+	isStreaming  bool
+	messageCount int
+	steering     []string
+	followUp     []string
+	steerCh      chan string
+	abortCh      chan struct{}
+	hangOnEOF    bool
+	turnWG       sync.WaitGroup
+}
+
+func run(args []string) int {
+	st := &fakeState{
+		stdout:  os.Stdout,
+		logPath: os.Getenv("FAKE_PI_LOG"),
+		steerCh: make(chan string, 16),
+		abortCh: make(chan struct{}, 16),
+	}
+
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--session-dir":
+			if i+1 < len(args) {
+				i++
+				st.sessionDir = args[i]
+			}
+		case "--session":
+			if i+1 < len(args) {
+				i++
+				st.sessionFile = args[i]
+			}
+		}
+	}
+
+	if st.sessionFile != "" {
+		st.sessionID = strings.TrimSuffix(filepath.Base(st.sessionFile), ".jsonl")
+	} else {
+		st.sessionID = randomID()
+		if st.sessionDir != "" {
+			st.sessionFile = filepath.Join(st.sessionDir, st.sessionID+".jsonl")
+		}
+	}
+
+	st.logEvent("start", strings.Join(args, " "))
+
+	reader := bufio.NewReaderSize(os.Stdin, 256*1024)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := strings.TrimRight(string(line), "\r\n")
+			if trimmed != "" {
+				st.handleLine(trimmed)
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return 1
+		}
+	}
+
+	st.logEvent("eof", "")
+	st.mu.Lock()
+	hang := st.hangOnEOF
+	st.mu.Unlock()
+	if hang {
+		select {}
+	}
+	st.turnWG.Wait()
+	return 0
+}
+
+func (s *fakeState) writeJSON(v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	b = append(b, '\n')
+	s.outMu.Lock()
+	_, _ = s.stdout.Write(b)
+	s.outMu.Unlock()
+}
+
+func (s *fakeState) logEvent(kind, detail string) {
+	if s.logPath == "" {
+		return
+	}
+	f, err := os.OpenFile(s.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = fmt.Fprintf(f, "%s %s\n", kind, detail)
+}
+
+func (s *fakeState) ensureSessionFile() {
+	if s.sessionFile == "" {
+		return
+	}
+	if _, err := os.Stat(s.sessionFile); err == nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(s.sessionFile), 0o750)
+	cwd, _ := os.Getwd()
+	header := map[string]any{
+		"type":      "session",
+		"version":   3,
+		"id":        s.sessionID,
+		"timestamp": time.Now().UTC().Format(time.RFC3339),
+		"cwd":       cwd,
+	}
+	b, _ := json.Marshal(header)
+	_ = os.WriteFile(s.sessionFile, append(b, '\n'), 0o600)
+}
+
+func (s *fakeState) appendMessageEntry(role, text string) {
+	if s.sessionFile == "" {
+		return
+	}
+	s.ensureSessionFile()
+	entry := map[string]any{
+		"type":      "message",
+		"id":        randomID(),
+		"parentId":  nil,
+		"timestamp": time.Now().UTC().Format(time.RFC3339),
+		"message": map[string]any{
+			"role":    role,
+			"content": []map[string]any{{"type": "text", "text": text}},
+		},
+	}
+	b, _ := json.Marshal(entry)
+	f, err := os.OpenFile(s.sessionFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(b, '\n'))
+}
+
+func (s *fakeState) handleLine(raw string) {
+	var cmd map[string]any
+	if err := json.Unmarshal([]byte(raw), &cmd); err != nil {
+		s.writeJSON(map[string]any{
+			"type":    "response",
+			"command": "parse",
+			"success": false,
+			"error":   "Failed to parse command: " + err.Error(),
+		})
+		return
+	}
+
+	cmdType, _ := cmd["type"].(string)
+	id, _ := cmd["id"].(string)
+	s.logEvent("cmd", cmdType)
+
+	switch cmdType {
+	case "get_state":
+		s.mu.Lock()
+		data := map[string]any{
+			"sessionId":    s.sessionID,
+			"isStreaming":  s.isStreaming,
+			"messageCount": s.messageCount,
+		}
+		if s.sessionFile != "" {
+			data["sessionFile"] = s.sessionFile
+		}
+		s.mu.Unlock()
+		s.writeJSON(map[string]any{
+			"id":      id,
+			"type":    "response",
+			"command": "get_state",
+			"success": true,
+			"data":    data,
+		})
+
+	case "get_commands":
+		s.writeJSON(map[string]any{
+			"id":      id,
+			"type":    "response",
+			"command": "get_commands",
+			"success": true,
+			"data": map[string]any{
+				"commands": []map[string]any{
+					{"name": "skill:weather", "description": "Check weather", "source": "skill"},
+				},
+			},
+		})
+
+	case "prompt":
+		msg, _ := cmd["message"].(string)
+		s.mu.Lock()
+		if s.isStreaming {
+			behavior, _ := cmd["streamingBehavior"].(string)
+			if behavior == "" {
+				s.mu.Unlock()
+				s.writeJSON(map[string]any{
+					"id":      id,
+					"type":    "response",
+					"command": "prompt",
+					"success": false,
+					"error":   "already streaming without streamingBehavior",
+				})
+				return
+			}
+			if behavior == "steer" {
+				s.steering = append(s.steering, msg)
+				s.mu.Unlock()
+				select {
+				case s.steerCh <- msg:
+				default:
+				}
+			} else {
+				s.followUp = append(s.followUp, msg)
+				s.mu.Unlock()
+			}
+			s.writeJSON(map[string]any{
+				"id":      id,
+				"type":    "response",
+				"command": "prompt",
+				"success": true,
+				"data":    map[string]any{"disposition": "queued"},
+			})
+			return
+		}
+		s.isStreaming = true
+		s.messageCount++
+		s.mu.Unlock()
+
+		s.writeJSON(map[string]any{
+			"id":      id,
+			"type":    "response",
+			"command": "prompt",
+			"success": true,
+			"data":    map[string]any{"disposition": "started"},
+		})
+
+		s.turnWG.Add(1)
+		go func() {
+			defer s.turnWG.Done()
+			s.runTurn(msg)
+		}()
+
+	case "steer":
+		msg, _ := cmd["message"].(string)
+		s.mu.Lock()
+		s.steering = append(s.steering, msg)
+		steeringCopy := append([]string(nil), s.steering...)
+		followCopy := append([]string(nil), s.followUp...)
+		s.mu.Unlock()
+		s.writeJSON(map[string]any{
+			"id":      id,
+			"type":    "response",
+			"command": "steer",
+			"success": true,
+			"data":    map[string]any{"disposition": "queued"},
+		})
+		s.writeJSON(map[string]any{
+			"type":     "queue_update",
+			"steering": steeringCopy,
+			"followUp": followCopy,
+		})
+		select {
+		case s.steerCh <- msg:
+		default:
+		}
+
+	case "follow_up":
+		msg, _ := cmd["message"].(string)
+		s.mu.Lock()
+		s.followUp = append(s.followUp, msg)
+		steeringCopy := append([]string(nil), s.steering...)
+		followCopy := append([]string(nil), s.followUp...)
+		s.mu.Unlock()
+		s.writeJSON(map[string]any{
+			"id":      id,
+			"type":    "response",
+			"command": "follow_up",
+			"success": true,
+			"data":    map[string]any{"disposition": "queued"},
+		})
+		s.writeJSON(map[string]any{
+			"type":     "queue_update",
+			"steering": steeringCopy,
+			"followUp": followCopy,
+		})
+
+	case "clear_queue":
+		s.mu.Lock()
+		steering := append([]string(nil), s.steering...)
+		followUp := append([]string(nil), s.followUp...)
+		s.steering = nil
+		s.followUp = nil
+		s.mu.Unlock()
+		s.writeJSON(map[string]any{
+			"id":      id,
+			"type":    "response",
+			"command": "clear_queue",
+			"success": true,
+			"data": map[string]any{
+				"steering": steering,
+				"followUp": followUp,
+			},
+		})
+		s.writeJSON(map[string]any{
+			"type":     "queue_update",
+			"steering": []string{},
+			"followUp": []string{},
+		})
+
+	case "abort":
+		select {
+		case s.abortCh <- struct{}{}:
+		default:
+		}
+		s.turnWG.Wait()
+		s.writeJSON(map[string]any{
+			"id":      id,
+			"type":    "response",
+			"command": "abort",
+			"success": true,
+		})
+
+	case "compact":
+		s.writeJSON(map[string]any{"type": "compaction_start", "reason": "manual"})
+		s.writeJSON(map[string]any{
+			"type":      "compaction_end",
+			"reason":    "manual",
+			"aborted":   false,
+			"willRetry": false,
+			"result":    map[string]any{"summary": "Compacted conversation context."},
+		})
+		s.writeJSON(map[string]any{
+			"id":      id,
+			"type":    "response",
+			"command": "compact",
+			"success": true,
+			"data":    map[string]any{"summary": "Compacted conversation context."},
+		})
+
+	case "extension_ui_response":
+		// No response record per pi RPC contract.
+
+	default:
+		s.writeJSON(map[string]any{
+			"id":      id,
+			"type":    "response",
+			"command": cmdType,
+			"success": false,
+			"error":   "unsupported command: " + cmdType,
+		})
+	}
+}
+
+func (s *fakeState) runTurn(prompt string) {
+	defer func() {
+		s.mu.Lock()
+		s.isStreaming = false
+		s.mu.Unlock()
+	}()
+
+	s.appendMessageEntry("user", prompt)
+	s.writeJSON(map[string]any{"type": "agent_start"})
+	s.writeJSON(map[string]any{"type": "turn_start"})
+
+	if strings.Contains(prompt, "HANG_ON_EOF") {
+		s.mu.Lock()
+		s.hangOnEOF = true
+		s.mu.Unlock()
+	}
+
+	if strings.Contains(prompt, "SPAWN_HELPER") {
+		// Spawn a detached background helper that outlives the turn.
+		cmd := exec.Command("sleep", "30")
+		_ = cmd.Start()
+	}
+
+	if strings.Contains(prompt, "CRASH") {
+		s.emitTextDelta("Starting before crash...")
+		time.Sleep(15 * time.Millisecond)
+		os.Exit(1)
+	}
+
+	if strings.Contains(prompt, "TOOL") {
+		s.writeJSON(map[string]any{
+			"type":       "tool_execution_start",
+			"toolCallId": "call_1",
+			"toolName":   "web_search",
+			"args":       map[string]any{"query": "test"},
+		})
+		time.Sleep(10 * time.Millisecond)
+		s.writeJSON(map[string]any{
+			"type":       "tool_execution_end",
+			"toolCallId": "call_1",
+			"toolName":   "web_search",
+			"result":     map[string]any{"content": []map[string]any{{"type": "text", "text": "ok"}}},
+			"isError":    false,
+		})
+	}
+
+	if strings.Contains(prompt, "SLOW") {
+		s.writeJSON(map[string]any{
+			"type": "message_start",
+			"message": map[string]any{
+				"role":       "assistant",
+				"stopReason": "pending",
+			},
+		})
+		s.emitTextDelta("Working... ")
+
+		select {
+		case steered := <-s.steerCh:
+			reply := "Working... Steered to: " + steered
+			s.emitTextDelta("Steered to: " + steered)
+			s.finishAssistant(reply, "stop", false)
+			return
+		case <-s.abortCh:
+			s.finishAssistant("Working... ", "aborted", true)
+			return
+		case <-time.After(3 * time.Second):
+			s.emitTextDelta("done slowly.")
+			s.finishAssistant("Working... done slowly.", "stop", false)
+			return
+		}
+	}
+
+	var reply string
+	switch {
+	case strings.Contains(prompt, "HUGE"):
+		reply = "HUGE:" + strings.Repeat("A", 128*1024)
+	case strings.Contains(prompt, "MARKDOWN"):
+		reply = "First paragraph.\n\n```go\nfunc main() {\n\tprintln(\"hi\")\n}\n```\n\n<script>alert(1)</script>\n\nTrailing paragraph."
+	default:
+		reply = "Echo: " + prompt
+	}
+
+	s.writeJSON(map[string]any{
+		"type": "message_start",
+		"message": map[string]any{
+			"role":       "assistant",
+			"stopReason": "pending",
+		},
+	})
+
+	// Emit text in chunks so streaming behavior is exercised.
+	chunkSize := 12
+	if len(reply) > 1024 {
+		chunkSize = len(reply) // Single >128KiB line for HUGE test.
+	}
+	for i := 0; i < len(reply); i += chunkSize {
+		end := min(i+chunkSize, len(reply))
+		s.emitTextDelta(reply[i:end])
+		if len(reply) <= 1024 {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	s.finishAssistant(reply, "stop", false)
+}
+
+func (s *fakeState) emitTextDelta(delta string) {
+	s.writeJSON(map[string]any{
+		"type": "message_update",
+		"assistantMessageEvent": map[string]any{
+			"type":         "text_delta",
+			"contentIndex": 0,
+			"delta":        delta,
+		},
+	})
+}
+
+func (s *fakeState) finishAssistant(fullText, stopReason string, aborted bool) {
+	s.appendMessageEntry("assistant", fullText)
+	s.writeJSON(map[string]any{
+		"type": "message_end",
+		"message": map[string]any{
+			"role":       "assistant",
+			"stopReason": stopReason,
+			"content":    []map[string]any{{"type": "text", "text": fullText}},
+		},
+	})
+	s.writeJSON(map[string]any{"type": "turn_end"})
+	s.writeJSON(map[string]any{"type": "agent_end", "willRetry": false})
+	// Authoritative completion signal.
+	s.writeJSON(map[string]any{"type": "agent_settled", "aborted": aborted})
+}
+
+func randomID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}

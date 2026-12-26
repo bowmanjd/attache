@@ -1,0 +1,356 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	DefaultListen             = "127.0.0.1:8085"
+	DefaultIdleTimeout        = 15 * time.Minute
+	DefaultAttachmentMaxBytes = 20 * 1024 * 1024
+	DefaultAttachmentPurgeAge = 24 * time.Hour
+	DefaultDriveExpiry        = 5 * time.Minute
+	DefaultVoiceSwapDelay     = 3 * time.Second
+	DefaultVoiceSpillTimeout  = 60 * time.Second
+	DefaultVoiceBusyCooldown  = 30 * time.Second
+	DefaultGroupDebounce      = 2 * time.Second
+	DefaultGroupTimeout       = 2 * time.Second
+	DefaultPostAttyThreshold  = 0.6
+	DefaultGeneralThreshold   = 0.9
+)
+
+// Duration marshals and unmarshals Go duration strings such as "15m" in JSON.
+type Duration struct {
+	time.Duration
+}
+
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		if strings.TrimSpace(s) == "" {
+			d.Duration = 0
+			return nil
+		}
+		parsed, err := time.ParseDuration(s)
+		if err != nil {
+			return fmt.Errorf("invalid duration %q: %w", s, err)
+		}
+		d.Duration = parsed
+		return nil
+	}
+	var ns int64
+	if err := json.Unmarshal(b, &ns); err != nil {
+		return fmt.Errorf("duration must be a string or integer nanoseconds: %w", err)
+	}
+	d.Duration = time.Duration(ns)
+	return nil
+}
+
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(d.Duration.String())
+}
+
+type Config struct {
+	Listen        string              `json:"listen"`
+	ExternalURL   string              `json:"external_url,omitempty"`
+	StateDir      string              `json:"state_dir"`
+	OIDC          OIDCConfig          `json:"oidc,omitempty"`
+	Members       MembersConfig       `json:"members,omitempty"`
+	Pi            PiConfig            `json:"pi,omitempty"`
+	Sandbox       SandboxConfig       `json:"sandbox,omitempty"`
+	Attachments   AttachmentsConfig   `json:"attachments,omitempty"`
+	Transcripts   TranscriptsConfig   `json:"transcripts,omitempty"`
+	Models        ModelsConfig        `json:"models,omitempty"`
+	GroupDecision GroupDecisionConfig `json:"group_decision,omitempty"`
+	Voice         VoiceConfig         `json:"voice,omitempty"`
+	Browser       BrowserConfig       `json:"browser,omitempty"`
+	HomeAssistant HomeAssistantConfig `json:"home_assistant,omitempty"`
+	WebSearch     WebSearchConfig     `json:"web_search,omitempty"`
+}
+
+type OIDCConfig struct {
+	IssuerURL       string   `json:"issuer_url,omitempty"`
+	ClientID        string   `json:"client_id,omitempty"`
+	ClientSecretEnv string   `json:"client_secret_env,omitempty"`
+	RedirectURI     string   `json:"redirect_uri,omitempty"`
+	Scopes          []string `json:"scopes,omitempty"`
+}
+
+func (o OIDCConfig) IsConfigured() bool {
+	return strings.TrimSpace(o.IssuerURL) != "" || strings.TrimSpace(o.ClientID) != ""
+}
+
+type MembersConfig struct {
+	File              string   `json:"file,omitempty"`
+	AgentDirTemplate  string   `json:"agent_dir_template,omitempty"`
+	HouseholdAgentDir string   `json:"household_agent_dir,omitempty"`
+	Names             []string `json:"names,omitempty"`
+}
+
+type PiConfig struct {
+	Binary               string   `json:"binary,omitempty"`
+	ExtensionsDir        string   `json:"extensions_dir,omitempty"`
+	SkillsDir            string   `json:"skills_dir,omitempty"`
+	IdleTimeout          Duration `json:"idle_timeout,omitempty"`
+	ExtraAllowedCommands []string `json:"extra_allowed_commands,omitempty"`
+	Tools                string   `json:"tools,omitempty"`
+	Provider             string   `json:"provider,omitempty"`
+	Model                string   `json:"model,omitempty"`
+	APIKey               string   `json:"api_key,omitempty"`
+	BaseURL              string   `json:"base_url,omitempty"`
+	ProxyURL             string   `json:"proxy_url,omitempty"`
+	ProxyTokenFile       string   `json:"proxy_token_file,omitempty"`
+	CAFile               string   `json:"ca_file,omitempty"`
+	CABundleFile         string   `json:"ca_bundle_file,omitempty"`
+	NoProxy              string   `json:"no_proxy,omitempty"`
+}
+
+type SandboxConfig struct {
+	Enabled       bool     `json:"enabled"`
+	WritablePaths []string `json:"writable_paths,omitempty"`
+	HiddenPaths   []string `json:"hidden_paths,omitempty"`
+}
+
+type AttachmentsConfig struct {
+	MaxBytes int64    `json:"max_bytes,omitempty"`
+	PurgeAge Duration `json:"purge_age,omitempty"`
+}
+
+type TranscriptsConfig struct {
+	MemberDirTemplate string `json:"member_dir_template,omitempty"`
+	HouseholdDir      string `json:"household_dir,omitempty"`
+}
+
+type ModelsConfig struct {
+	SmartProxyURL string              `json:"smart_proxy_url,omitempty"`
+	DefaultShared string              `json:"default_shared,omitempty"`
+	TitleModel    string              `json:"title_model,omitempty"`
+	Catalog       []ModelCatalogEntry `json:"catalog,omitempty"`
+}
+
+type ModelCatalogEntry struct {
+	Alias          string            `json:"alias"`
+	DisplayName    string            `json:"display_name"`
+	Synonyms       []string          `json:"synonyms,omitempty"`
+	Provider       string            `json:"provider"`
+	ModelID        string            `json:"model_id"`
+	Kind           string            `json:"kind"` // "shared" or "conversation"
+	ThinkingMap    map[string]string `json:"thinking_map,omitempty"`
+	SupportsImages *bool             `json:"supports_images,omitempty"`
+}
+
+type GroupDecisionConfig struct {
+	URL               string   `json:"url,omitempty"`
+	Model             string   `json:"model,omitempty"`
+	PostAttyThreshold float64  `json:"post_atty_threshold,omitempty"`
+	GeneralThreshold  float64  `json:"general_threshold,omitempty"`
+	Debounce          Duration `json:"debounce,omitempty"`
+	Timeout           Duration `json:"timeout,omitempty"`
+}
+
+type VoiceConfig struct {
+	TokenEnv         string   `json:"token_env,omitempty"`
+	ProxyURL         string   `json:"proxy_url,omitempty"`
+	ProxyTokenFile   string   `json:"proxy_token_file,omitempty"`
+	ModelSwapDelay   Duration `json:"model_swap_delay,omitempty"`
+	LiveSpillTimeout Duration `json:"live_spill_timeout,omitempty"`
+	BusyCooldown     Duration `json:"busy_cooldown,omitempty"`
+}
+
+type BrowserConfig struct {
+	AccessKeyEnv          string                          `json:"access_key_env,omitempty"`
+	DriveDisconnectExpiry Duration                        `json:"drive_disconnect_expiry,omitempty"`
+	Profiles              map[string]BrowserProfileConfig `json:"profiles,omitempty"`
+}
+
+type BrowserProfileConfig struct {
+	RestURL   string `json:"rest_url"`
+	VNCSocket string `json:"vnc_socket"`
+	UserID    string `json:"user_id"`
+}
+
+type HomeAssistantConfig struct {
+	URL string `json:"url,omitempty"`
+}
+
+type WebSearchConfig struct {
+	URL  string `json:"url,omitempty"`
+	Mode string `json:"mode,omitempty"`
+}
+
+func Default() *Config {
+	return &Config{
+		Listen:   DefaultListen,
+		StateDir: "./attache-state",
+		OIDC: OIDCConfig{
+			ClientSecretEnv: "ATTACHE_OIDC_CLIENT_SECRET",
+			Scopes:          []string{"openid", "profile", "email"},
+		},
+		Pi: PiConfig{
+			Binary:      "pi",
+			IdleTimeout: Duration{Duration: DefaultIdleTimeout},
+			Tools:       "read,bash,edit,write,grep,find,ls",
+		},
+		Sandbox: SandboxConfig{
+			Enabled: true,
+		},
+		Attachments: AttachmentsConfig{
+			MaxBytes: DefaultAttachmentMaxBytes,
+			PurgeAge: Duration{Duration: DefaultAttachmentPurgeAge},
+		},
+		GroupDecision: GroupDecisionConfig{
+			PostAttyThreshold: DefaultPostAttyThreshold,
+			GeneralThreshold:  DefaultGeneralThreshold,
+			Debounce:          Duration{Duration: DefaultGroupDebounce},
+			Timeout:           Duration{Duration: DefaultGroupTimeout},
+		},
+		Voice: VoiceConfig{
+			TokenEnv:         "ATTACHE_HA_VOICE_TOKEN",
+			ModelSwapDelay:   Duration{Duration: DefaultVoiceSwapDelay},
+			LiveSpillTimeout: Duration{Duration: DefaultVoiceSpillTimeout},
+			BusyCooldown:     Duration{Duration: DefaultVoiceBusyCooldown},
+		},
+		Browser: BrowserConfig{
+			AccessKeyEnv:          "CAMOFOX_ACCESS_KEY",
+			DriveDisconnectExpiry: Duration{Duration: DefaultDriveExpiry},
+		},
+		WebSearch: WebSearchConfig{
+			Mode: "tavily",
+		},
+	}
+}
+
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+	cfg := Default()
+	if err := json.Unmarshal(raw, cfg); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	cfg.applyDefaults()
+	return cfg, nil
+}
+
+func (c *Config) applyDefaults() {
+	if strings.TrimSpace(c.Listen) == "" {
+		c.Listen = DefaultListen
+	}
+	if strings.TrimSpace(c.StateDir) == "" {
+		c.StateDir = "./attache-state"
+	}
+	if strings.TrimSpace(c.Pi.Binary) == "" {
+		c.Pi.Binary = "pi"
+	}
+	if c.Pi.IdleTimeout.Duration <= 0 {
+		c.Pi.IdleTimeout.Duration = DefaultIdleTimeout
+	}
+	if strings.TrimSpace(c.Pi.Tools) == "" {
+		c.Pi.Tools = "read,bash,edit,write,grep,find,ls"
+	}
+	if c.Attachments.MaxBytes <= 0 {
+		c.Attachments.MaxBytes = DefaultAttachmentMaxBytes
+	}
+	if c.Attachments.PurgeAge.Duration <= 0 {
+		c.Attachments.PurgeAge.Duration = DefaultAttachmentPurgeAge
+	}
+	if c.GroupDecision.PostAttyThreshold <= 0 {
+		c.GroupDecision.PostAttyThreshold = DefaultPostAttyThreshold
+	}
+	if c.GroupDecision.GeneralThreshold <= 0 {
+		c.GroupDecision.GeneralThreshold = DefaultGeneralThreshold
+	}
+	if c.GroupDecision.Debounce.Duration <= 0 {
+		c.GroupDecision.Debounce.Duration = DefaultGroupDebounce
+	}
+	if c.GroupDecision.Timeout.Duration <= 0 {
+		c.GroupDecision.Timeout.Duration = DefaultGroupTimeout
+	}
+	if c.Voice.ModelSwapDelay.Duration <= 0 {
+		c.Voice.ModelSwapDelay.Duration = DefaultVoiceSwapDelay
+	}
+	if c.Voice.LiveSpillTimeout.Duration <= 0 {
+		c.Voice.LiveSpillTimeout.Duration = DefaultVoiceSpillTimeout
+	}
+	if c.Voice.BusyCooldown.Duration <= 0 {
+		c.Voice.BusyCooldown.Duration = DefaultVoiceBusyCooldown
+	}
+	if c.Browser.DriveDisconnectExpiry.Duration <= 0 {
+		c.Browser.DriveDisconnectExpiry.Duration = DefaultDriveExpiry
+	}
+	if strings.TrimSpace(c.WebSearch.Mode) == "" {
+		c.WebSearch.Mode = "tavily"
+	}
+}
+
+// ExpandMemberPath replaces "{member}" placeholders in a configured path template.
+func ExpandMemberPath(tmpl, member string) string {
+	return strings.ReplaceAll(tmpl, "{member}", member)
+}
+
+func (c *Config) DBPath() string {
+	return filepath.Join(c.StateDir, "attache.db")
+}
+
+func (c *Config) SessionsDir() string {
+	return filepath.Join(c.StateDir, "pi-sessions")
+}
+
+func (c *Config) AttachmentsDir() string {
+	return filepath.Join(c.StateDir, "attachments")
+}
+
+func (c *Config) AgentDirForOwner(owner string) string {
+	if owner == "household" {
+		if strings.TrimSpace(c.Members.HouseholdAgentDir) != "" {
+			return c.Members.HouseholdAgentDir
+		}
+		return filepath.Join(c.StateDir, "household-agent")
+	}
+	if strings.TrimSpace(c.Members.AgentDirTemplate) != "" {
+		return ExpandMemberPath(c.Members.AgentDirTemplate, owner)
+	}
+	return filepath.Join(c.StateDir, "members", owner, "pi-agent")
+}
+
+// ValidateDevMember ensures --dev-member can only start on loopback without OIDC.
+func (c *Config) ValidateDevMember(devMember string) error {
+	name := strings.TrimSpace(devMember)
+	if name == "" {
+		return errors.New("--dev-member must not be empty")
+	}
+	if strings.EqualFold(name, "household") {
+		return errors.New("--dev-member cannot be \"household\"")
+	}
+	if c.OIDC.IsConfigured() {
+		return errors.New("--dev-member cannot be used when OIDC is configured")
+	}
+	if !IsLoopbackListen(c.Listen) {
+		return fmt.Errorf("--dev-member requires a loopback listen address, got %q", c.Listen)
+	}
+	return nil
+}
+
+// IsLoopbackListen reports whether listenAddr binds strictly to loopback.
+func IsLoopbackListen(listenAddr string) bool {
+	host, _, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return false
+	}
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}

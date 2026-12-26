@@ -1,0 +1,1001 @@
+package agent
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+const (
+	defaultIdleTimeout   = 15 * time.Minute
+	defaultShutdownGrace = 5 * time.Second
+	childOOMScoreAdj     = 700
+)
+
+type DeliveryMode string
+
+const (
+	DeliveryDefault  DeliveryMode = ""
+	DeliverySteer    DeliveryMode = "steer"
+	DeliveryFollowUp DeliveryMode = "follow_up"
+)
+
+type EventKind string
+
+const (
+	EventAnswerDelta      EventKind = "answer_delta"
+	EventAnswerStatus     EventKind = "answer_status"
+	EventTurnCompleted    EventKind = "turn_completed"
+	EventTurnAborted      EventKind = "turn_aborted"
+	EventTurnError        EventKind = "turn_error"
+	EventQueueChanged     EventKind = "queue_changed"
+	EventConversationFile EventKind = "conversation_file"
+	EventCompacted        EventKind = "compacted"
+)
+
+type ToolSummary struct {
+	Count int      `json:"count"`
+	Names []string `json:"names"`
+}
+
+type Event struct {
+	ConversationID       string
+	Kind                 EventKind
+	Delta                string
+	StatusText           string
+	FinalText            string
+	ErrorMessage         string
+	ToolSummary          *ToolSummary
+	ConversationFilePath string
+	SteeringCount        int
+	FollowUpCount        int
+}
+
+type SlashCommand struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Source      string `json:"source,omitempty"`
+}
+
+type ConversationSpec struct {
+	ConversationID       string
+	Owner                string
+	Origin               string
+	VoiceSatelliteID     string
+	AgentDir             string
+	ConversationFilePath string
+}
+
+type CallbackScope struct {
+	ConversationID   string
+	Owner            string
+	Origin           string
+	VoiceSatelliteID string
+}
+
+type ManagerConfig struct {
+	Binary        string
+	SessionsDir   string
+	Extensions    []string
+	Skills        []string
+	Tools         string
+	Provider      string
+	Model         string
+	APIKey        string
+	InternalURL   string
+	ProxyURL      string
+	ProxyToken    string
+	CAFile        string
+	CABundleFile  string
+	NoProxy       string
+	IdleTimeout   time.Duration
+	ShutdownGrace time.Duration
+	ExtraEnv      []string
+	OnEvent       func(Event)
+}
+
+// Manager coordinates per-Conversation agent child processes.
+// This package is the sole boundary knowing the pi --mode rpc wire protocol.
+type Manager struct {
+	cfg ManagerConfig
+
+	mu           sync.Mutex
+	shuttingDown bool
+	actors       map[string]*actor
+	tokens       map[string]*actor
+	cmdSeq       atomic.Uint64
+}
+
+func NewManager(cfg ManagerConfig) *Manager {
+	if strings.TrimSpace(cfg.Binary) == "" {
+		cfg.Binary = "pi"
+	}
+	if strings.TrimSpace(cfg.Tools) == "" {
+		cfg.Tools = "read,bash,edit,write,grep,find,ls"
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = defaultIdleTimeout
+	}
+	if cfg.ShutdownGrace <= 0 {
+		cfg.ShutdownGrace = defaultShutdownGrace
+	}
+	return &Manager{
+		cfg:    cfg,
+		actors: make(map[string]*actor),
+		tokens: make(map[string]*actor),
+	}
+}
+
+func (m *Manager) IsRunning(conversationID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, ok := m.actors[conversationID]
+	return ok && !a.isExited()
+}
+
+func (m *Manager) IsStreaming(conversationID string) bool {
+	m.mu.Lock()
+	a, ok := m.actors[conversationID]
+	m.mu.Unlock()
+	if !ok {
+		return false
+	}
+	return a.isStreaming()
+}
+
+// ActiveTokenForTest exposes the per-process ephemeral callback token for automated tests.
+func (m *Manager) ActiveTokenForTest(conversationID string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, ok := m.actors[conversationID]
+	if !ok {
+		return "", false
+	}
+	return a.token, true
+}
+
+// BeginCallback validates an ephemeral agent callback token and increments the
+// actor's in-flight callback counter so idle shutdown waits until callbacks finish.
+func (m *Manager) BeginCallback(token string) (CallbackScope, error) {
+	m.mu.Lock()
+	a, ok := m.tokens[token]
+	m.mu.Unlock()
+	if !ok || a.isExited() {
+		return CallbackScope{}, errors.New("invalid agent token")
+	}
+	a.stateMu.Lock()
+	a.inFlightCallbacks++
+	a.lastActive = time.Now()
+	a.stateMu.Unlock()
+	return a.scope, nil
+}
+
+func (m *Manager) EndCallback(token string) {
+	m.mu.Lock()
+	a, ok := m.tokens[token]
+	m.mu.Unlock()
+	if !ok {
+		return
+	}
+	a.stateMu.Lock()
+	if a.inFlightCallbacks > 0 {
+		a.inFlightCallbacks--
+	}
+	a.lastActive = time.Now()
+	a.stateMu.Unlock()
+}
+
+func (m *Manager) SendPrompt(ctx context.Context, spec ConversationSpec, message string, delivery DeliveryMode) error {
+	a, err := m.getOrSpawn(spec)
+	if err != nil {
+		return err
+	}
+
+	if a.isStreaming() {
+		cmdType := "steer"
+		if delivery == DeliveryFollowUp {
+			cmdType = "follow_up"
+		}
+		resp, err := a.call(ctx, map[string]any{
+			"type":    cmdType,
+			"message": message,
+		})
+		if err != nil {
+			return err
+		}
+		if !resp.Success {
+			return errors.New(resp.Error)
+		}
+		return nil
+	}
+
+	a.stateMu.Lock()
+	a.turnActive = true
+	a.settled = false
+	a.textBuf.Reset()
+	a.tools = nil
+	a.lastActive = time.Now()
+	a.stateMu.Unlock()
+
+	resp, err := a.call(ctx, map[string]any{
+		"type":    "prompt",
+		"message": message,
+	})
+	if err != nil {
+		a.stateMu.Lock()
+		a.turnActive = false
+		a.settled = true
+		a.stateMu.Unlock()
+		return err
+	}
+	if !resp.Success {
+		a.stateMu.Lock()
+		a.turnActive = false
+		a.settled = true
+		a.stateMu.Unlock()
+		return errors.New(resp.Error)
+	}
+
+	var data struct {
+		Disposition string `json:"disposition"`
+	}
+	_ = json.Unmarshal(resp.Data, &data)
+	if data.Disposition == "handled" {
+		a.stateMu.Lock()
+		a.turnActive = false
+		a.settled = true
+		a.lastActive = time.Now()
+		a.stateMu.Unlock()
+	}
+
+	return nil
+}
+
+// Stop sends clear_queue followed by abort to an active Conversation process.
+func (m *Manager) Stop(ctx context.Context, conversationID string) error {
+	m.mu.Lock()
+	a, ok := m.actors[conversationID]
+	m.mu.Unlock()
+	if !ok || a.isExited() {
+		return nil
+	}
+	_, _ = a.call(ctx, map[string]any{"type": "clear_queue"})
+	resp, err := a.call(ctx, map[string]any{"type": "abort"})
+	if err != nil {
+		return err
+	}
+	if !resp.Success {
+		return errors.New(resp.Error)
+	}
+	return nil
+}
+
+func (m *Manager) Compact(ctx context.Context, spec ConversationSpec) error {
+	a, err := m.getOrSpawn(spec)
+	if err != nil {
+		return err
+	}
+	resp, err := a.call(ctx, map[string]any{"type": "compact"})
+	if err != nil {
+		return err
+	}
+	if !resp.Success {
+		return errors.New(resp.Error)
+	}
+	m.emit(Event{
+		ConversationID: spec.ConversationID,
+		Kind:           EventCompacted,
+	})
+	return nil
+}
+
+func (m *Manager) ListSlashCommands(ctx context.Context, spec ConversationSpec) ([]SlashCommand, error) {
+	a, err := m.getOrSpawn(spec)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := a.call(ctx, map[string]any{"type": "get_commands"})
+	if err != nil {
+		return nil, err
+	}
+	if !resp.Success {
+		return nil, errors.New(resp.Error)
+	}
+	var payload struct {
+		Commands []SlashCommand `json:"commands"`
+	}
+	if err := json.Unmarshal(resp.Data, &payload); err != nil {
+		return nil, err
+	}
+	return payload.Commands, nil
+}
+
+// Shutdown stops accepting new prompts, sends clear_queue and abort, closes stdin
+// on every active child process, and waits for clean exit with SIGTERM fallback.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	m.mu.Lock()
+	m.shuttingDown = true
+	active := make([]*actor, 0, len(m.actors))
+	for _, a := range m.actors {
+		active = append(active, a)
+	}
+	m.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, a := range active {
+		wg.Add(1)
+		go func(act *actor) {
+			defer wg.Done()
+			act.gracefulShutdown(ctx, m.cfg.ShutdownGrace)
+		}(a)
+	}
+	wg.Wait()
+	return nil
+}
+
+func (m *Manager) getOrSpawn(spec ConversationSpec) (*actor, error) {
+	for {
+		m.mu.Lock()
+		if m.shuttingDown {
+			m.mu.Unlock()
+			return nil, errors.New("agent manager is shutting down")
+		}
+		existing, ok := m.actors[spec.ConversationID]
+		if ok {
+			if !existing.isClosingOrExited() {
+				m.mu.Unlock()
+				return existing, nil
+			}
+			doneCh := existing.doneCh
+			m.mu.Unlock()
+			<-doneCh
+			continue
+		}
+
+		act, err := m.spawnLocked(spec)
+		if err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		m.actors[spec.ConversationID] = act
+		m.tokens[act.token] = act
+		m.mu.Unlock()
+
+		// Capture sessionFile path early if pi reports one before the first prompt.
+		go act.syncSessionFile()
+		return act, nil
+	}
+}
+
+func (m *Manager) spawnLocked(spec ConversationSpec) (*actor, error) {
+	if m.cfg.SessionsDir != "" {
+		if err := os.MkdirAll(m.cfg.SessionsDir, 0o750); err != nil {
+			return nil, fmt.Errorf("create sessions dir: %w", err)
+		}
+	}
+	if spec.AgentDir != "" {
+		if err := os.MkdirAll(spec.AgentDir, 0o750); err != nil {
+			return nil, fmt.Errorf("create agent dir: %w", err)
+		}
+	}
+
+	args := []string{"--mode", "rpc"}
+	if m.cfg.SessionsDir != "" {
+		args = append(args, "--session-dir", m.cfg.SessionsDir)
+	}
+	if spec.ConversationFilePath != "" {
+		args = append(args, "--session", spec.ConversationFilePath)
+	}
+	if spec.AgentDir != "" {
+		args = append(args, "--agent-dir", spec.AgentDir)
+	}
+	if m.cfg.Tools != "" {
+		args = append(args, "--tools", m.cfg.Tools)
+	}
+	if m.cfg.Provider != "" {
+		args = append(args, "--provider", m.cfg.Provider)
+	}
+	if m.cfg.Model != "" {
+		args = append(args, "--model", m.cfg.Model)
+	}
+	if m.cfg.APIKey != "" {
+		args = append(args, "--api-key", m.cfg.APIKey)
+	}
+	for _, ext := range m.cfg.Extensions {
+		args = append(args, "--extension", ext)
+	}
+	for _, skill := range m.cfg.Skills {
+		args = append(args, "--skill", skill)
+	}
+
+	token := randomHex(24)
+	cmd := exec.Command(m.cfg.Binary, args...)
+	cmd.Env = m.buildChildEnv(spec, token)
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdout pipe: %w", err)
+	}
+	cmd.Stderr = io.Discard
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start agent process: %w", err)
+	}
+	setChildOOMScoreAdj(cmd.Process.Pid, childOOMScoreAdj)
+
+	act := &actor{
+		mgr:            m,
+		conversationID: spec.ConversationID,
+		token:          token,
+		scope: CallbackScope{
+			ConversationID:   spec.ConversationID,
+			Owner:            spec.Owner,
+			Origin:           spec.Origin,
+			VoiceSatelliteID: spec.VoiceSatelliteID,
+		},
+		cmd:         cmd,
+		stdin:       stdin,
+		stdout:      stdout,
+		pending:     make(map[string]chan rpcResponse),
+		settled:     true,
+		lastActive:  time.Now(),
+		sessionFile: spec.ConversationFilePath,
+		doneCh:      make(chan struct{}),
+		stopIdleCh:  make(chan struct{}),
+	}
+
+	go act.readLoop()
+	go act.idleLoop()
+
+	return act, nil
+}
+
+func (m *Manager) buildChildEnv(spec ConversationSpec, token string) []string {
+	// Keep child environment minimal so gateway secrets are never passed to agent processes.
+	allowKeys := []string{"PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "USER", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"}
+	env := make([]string, 0, len(allowKeys)+len(m.cfg.ExtraEnv)+10)
+	for _, k := range allowKeys {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+
+	env = append(env,
+		"ATTACHE_AGENT_TOKEN="+token,
+		"ATTACHE_MEMBER="+spec.Owner,
+		"ATTACHE_ORIGIN="+spec.Origin,
+	)
+	if m.cfg.InternalURL != "" {
+		env = append(env, "ATTACHE_INTERNAL_URL="+m.cfg.InternalURL)
+	}
+	if m.cfg.ProxyURL != "" && m.cfg.ProxyToken != "" {
+		proxyVal := strings.Replace(m.cfg.ProxyURL, "://", "://attache:"+m.cfg.ProxyToken+"@", 1)
+		env = append(env,
+			"HTTPS_PROXY="+proxyVal,
+			"https_proxy="+proxyVal,
+			"NODE_USE_ENV_PROXY=1",
+		)
+	}
+	if m.cfg.CAFile != "" {
+		env = append(env, "NODE_EXTRA_CA_CERTS="+m.cfg.CAFile)
+	}
+	if m.cfg.CABundleFile != "" {
+		env = append(env, "SSL_CERT_FILE="+m.cfg.CABundleFile)
+	}
+	if m.cfg.NoProxy != "" {
+		env = append(env, "NO_PROXY="+m.cfg.NoProxy, "no_proxy="+m.cfg.NoProxy)
+	}
+	env = append(env, m.cfg.ExtraEnv...)
+	return env
+}
+
+func (m *Manager) emit(evt Event) {
+	if m.cfg.OnEvent != nil {
+		m.cfg.OnEvent(evt)
+	}
+}
+
+func (m *Manager) removeActor(a *actor) {
+	m.mu.Lock()
+	if cur, ok := m.actors[a.conversationID]; ok && cur == a {
+		delete(m.actors, a.conversationID)
+	}
+	delete(m.tokens, a.token)
+	m.mu.Unlock()
+}
+
+type rpcResponse struct {
+	ID      string          `json:"id"`
+	Type    string          `json:"type"`
+	Command string          `json:"command"`
+	Success bool            `json:"success"`
+	Error   string          `json:"error"`
+	Data    json.RawMessage `json:"data"`
+}
+
+type actor struct {
+	mgr            *Manager
+	conversationID string
+	token          string
+	scope          CallbackScope
+
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout io.ReadCloser
+
+	writeMu sync.Mutex
+
+	pendingMu sync.Mutex
+	pending   map[string]chan rpcResponse
+
+	stateMu           sync.Mutex
+	settled           bool
+	turnActive        bool
+	queuedCount       int
+	inFlightCmds      int
+	inFlightCallbacks int
+	lastActive        time.Time
+	sessionFile       string
+	textBuf           strings.Builder
+	tools             []string
+	closing           bool
+	exited            bool
+
+	closeOnce  sync.Once
+	doneCh     chan struct{}
+	stopIdleCh chan struct{}
+}
+
+func (a *actor) isStreaming() bool {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	return a.turnActive || !a.settled
+}
+
+func (a *actor) isExited() bool {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	return a.exited
+}
+
+func (a *actor) isClosingOrExited() bool {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	return a.closing || a.exited
+}
+
+func (a *actor) call(ctx context.Context, payload map[string]any) (rpcResponse, error) {
+	id := fmt.Sprintf("req-%d", a.mgr.cmdSeq.Add(1))
+	payload["id"] = id
+
+	respCh := make(chan rpcResponse, 1)
+	a.pendingMu.Lock()
+	a.pending[id] = respCh
+	a.pendingMu.Unlock()
+
+	a.stateMu.Lock()
+	a.inFlightCmds++
+	a.lastActive = time.Now()
+	a.stateMu.Unlock()
+
+	defer func() {
+		a.pendingMu.Lock()
+		delete(a.pending, id)
+		a.pendingMu.Unlock()
+
+		a.stateMu.Lock()
+		if a.inFlightCmds > 0 {
+			a.inFlightCmds--
+		}
+		a.lastActive = time.Now()
+		a.stateMu.Unlock()
+	}()
+
+	if err := a.writeLine(payload); err != nil {
+		return rpcResponse{}, err
+	}
+
+	select {
+	case resp, ok := <-respCh:
+		if !ok {
+			return rpcResponse{}, errors.New("agent process exited before replying")
+		}
+		return resp, nil
+	case <-a.doneCh:
+		return rpcResponse{}, errors.New("agent process exited before replying")
+	case <-ctx.Done():
+		return rpcResponse{}, ctx.Err()
+	}
+}
+
+func (a *actor) writeLine(payload map[string]any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	_, err = a.stdin.Write(raw)
+	return err
+}
+
+func (a *actor) syncSessionFile() {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	resp, err := a.call(ctx, map[string]any{"type": "get_state"})
+	if err != nil || !resp.Success {
+		return
+	}
+	var st struct {
+		SessionFile string `json:"sessionFile"`
+	}
+	if err := json.Unmarshal(resp.Data, &st); err != nil || st.SessionFile == "" {
+		return
+	}
+	a.stateMu.Lock()
+	changed := st.SessionFile != a.sessionFile
+	a.sessionFile = st.SessionFile
+	a.stateMu.Unlock()
+	if changed {
+		a.mgr.emit(Event{
+			ConversationID:       a.conversationID,
+			Kind:                 EventConversationFile,
+			ConversationFilePath: st.SessionFile,
+		})
+	}
+}
+
+func (a *actor) readLoop() {
+	defer func() {
+		waitErr := a.cmd.Wait()
+
+		a.stateMu.Lock()
+		wasClosing := a.closing
+		wasActive := a.turnActive || !a.settled
+		a.exited = true
+		a.turnActive = false
+		a.settled = true
+		a.stateMu.Unlock()
+
+		// Unblock any pending RPC callers.
+		a.pendingMu.Lock()
+		for id, ch := range a.pending {
+			close(ch)
+			delete(a.pending, id)
+		}
+		a.pendingMu.Unlock()
+
+		a.mgr.removeActor(a)
+		close(a.stopIdleCh)
+		close(a.doneCh)
+
+		if !wasClosing && (wasActive || waitErr != nil) {
+			msg := "Atty stopped unexpectedly before finishing the answer."
+			if waitErr != nil {
+				msg = fmt.Sprintf("Atty stopped unexpectedly (%v).", waitErr)
+			}
+			a.mgr.emit(Event{
+				ConversationID: a.conversationID,
+				Kind:           EventTurnError,
+				ErrorMessage:   msg,
+			})
+		}
+	}()
+
+	// Use bufio.Reader.ReadBytes('\n') rather than bufio.Scanner so lines >64 KiB never stall or fail.
+	reader := bufio.NewReaderSize(a.stdout, 256*1024)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := strings.TrimRight(string(line), "\r\n")
+			if trimmed != "" {
+				a.handleRecord([]byte(trimmed))
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (a *actor) handleRecord(raw []byte) {
+	var envelope struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return
+	}
+
+	switch envelope.Type {
+	case "response":
+		var resp rpcResponse
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			return
+		}
+		if resp.ID != "" {
+			a.pendingMu.Lock()
+			ch, ok := a.pending[resp.ID]
+			a.pendingMu.Unlock()
+			if ok {
+				ch <- resp
+			}
+		}
+
+	case "extension_ui_request":
+		var req struct {
+			ID     string `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return
+		}
+		// Cancel blocking dialogs so RPC workers never deadlock waiting on terminal UI.
+		switch req.Method {
+		case "select", "confirm", "input", "editor":
+			_ = a.writeLine(map[string]any{
+				"type":      "extension_ui_response",
+				"id":        req.ID,
+				"cancelled": true,
+			})
+		}
+
+	case "message_update":
+		var mu struct {
+			AssistantMessageEvent struct {
+				Type  string `json:"type"`
+				Delta string `json:"delta"`
+			} `json:"assistantMessageEvent"`
+		}
+		if err := json.Unmarshal(raw, &mu); err != nil {
+			return
+		}
+		switch mu.AssistantMessageEvent.Type {
+		case "text_delta":
+			delta := mu.AssistantMessageEvent.Delta
+			if delta == "" {
+				return
+			}
+			a.stateMu.Lock()
+			a.textBuf.WriteString(delta)
+			a.lastActive = time.Now()
+			a.stateMu.Unlock()
+			a.mgr.emit(Event{
+				ConversationID: a.conversationID,
+				Kind:           EventAnswerDelta,
+				Delta:          delta,
+			})
+		case "thinking_start":
+			a.mgr.emit(Event{
+				ConversationID: a.conversationID,
+				Kind:           EventAnswerStatus,
+				StatusText:     "Thinking...",
+			})
+		}
+
+	case "tool_execution_start":
+		var te struct {
+			ToolName string `json:"toolName"`
+		}
+		if err := json.Unmarshal(raw, &te); err != nil {
+			return
+		}
+		a.stateMu.Lock()
+		if te.ToolName != "" {
+			a.tools = append(a.tools, te.ToolName)
+		}
+		a.lastActive = time.Now()
+		a.stateMu.Unlock()
+		status := "Running tool..."
+		if te.ToolName != "" {
+			status = fmt.Sprintf("Using %s...", te.ToolName)
+		}
+		a.mgr.emit(Event{
+			ConversationID: a.conversationID,
+			Kind:           EventAnswerStatus,
+			StatusText:     status,
+		})
+
+	case "tool_execution_end":
+		a.stateMu.Lock()
+		a.lastActive = time.Now()
+		a.stateMu.Unlock()
+
+	case "message_end":
+		var me struct {
+			Message struct {
+				Role       string `json:"role"`
+				StopReason string `json:"stopReason"`
+				Content    []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if err := json.Unmarshal(raw, &me); err != nil {
+			return
+		}
+		if me.Message.Role == "assistant" {
+			var full strings.Builder
+			for _, part := range me.Message.Content {
+				if part.Type == "text" {
+					full.WriteString(part.Text)
+				}
+			}
+			if full.Len() > 0 {
+				a.stateMu.Lock()
+				a.textBuf.Reset()
+				a.textBuf.WriteString(full.String())
+				a.stateMu.Unlock()
+			}
+		}
+
+	case "queue_update":
+		var qu struct {
+			Steering []string `json:"steering"`
+			FollowUp []string `json:"followUp"`
+		}
+		if err := json.Unmarshal(raw, &qu); err != nil {
+			return
+		}
+		a.stateMu.Lock()
+		a.queuedCount = len(qu.Steering) + len(qu.FollowUp)
+		a.lastActive = time.Now()
+		a.stateMu.Unlock()
+		a.mgr.emit(Event{
+			ConversationID: a.conversationID,
+			Kind:           EventQueueChanged,
+			SteeringCount:  len(qu.Steering),
+			FollowUpCount:  len(qu.FollowUp),
+		})
+
+	case "agent_settled":
+		var settled struct {
+			Aborted bool `json:"aborted"`
+		}
+		_ = json.Unmarshal(raw, &settled)
+
+		a.stateMu.Lock()
+		finalText := a.textBuf.String()
+		toolsCopy := append([]string(nil), a.tools...)
+		a.textBuf.Reset()
+		a.tools = nil
+		a.turnActive = false
+		a.settled = true
+		a.lastActive = time.Now()
+		a.stateMu.Unlock()
+
+		var summary *ToolSummary
+		if len(toolsCopy) > 0 {
+			summary = &ToolSummary{
+				Count: len(toolsCopy),
+				Names: toolsCopy,
+			}
+		}
+
+		// Ensure sessionFile is persisted after the first turn writes the JSONL file.
+		go a.syncSessionFile()
+
+		if settled.Aborted {
+			a.mgr.emit(Event{
+				ConversationID: a.conversationID,
+				Kind:           EventTurnAborted,
+				FinalText:      finalText,
+				ToolSummary:    summary,
+			})
+		} else {
+			a.mgr.emit(Event{
+				ConversationID: a.conversationID,
+				Kind:           EventTurnCompleted,
+				FinalText:      finalText,
+				ToolSummary:    summary,
+			})
+		}
+	}
+}
+
+func (a *actor) idleLoop() {
+	checkEvery := min(a.mgr.cfg.IdleTimeout/2, 5*time.Second)
+	if checkEvery < 10*time.Millisecond {
+		checkEvery = 10 * time.Millisecond
+	}
+	ticker := time.NewTicker(checkEvery)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-a.stopIdleCh:
+			return
+		case <-ticker.C:
+			if a.shouldIdleShutdown() {
+				a.closeStdinWithFallback(a.mgr.cfg.ShutdownGrace)
+				return
+			}
+		}
+	}
+}
+
+// shouldIdleShutdown enforces actor-state-only idle shutdown (never scanning /proc).
+func (a *actor) shouldIdleShutdown() bool {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	if a.closing || a.exited {
+		return false
+	}
+	if !a.settled || a.turnActive || a.queuedCount > 0 || a.inFlightCmds > 0 || a.inFlightCallbacks > 0 {
+		return false
+	}
+	if time.Since(a.lastActive) < a.mgr.cfg.IdleTimeout {
+		return false
+	}
+	a.closing = true
+	return true
+}
+
+func (a *actor) gracefulShutdown(ctx context.Context, grace time.Duration) {
+	a.stateMu.Lock()
+	if a.exited {
+		a.stateMu.Unlock()
+		return
+	}
+	a.closing = true
+	a.stateMu.Unlock()
+
+	callCtx, cancel := context.WithTimeout(ctx, min(grace, 2*time.Second))
+	_, _ = a.call(callCtx, map[string]any{"type": "clear_queue"})
+	_, _ = a.call(callCtx, map[string]any{"type": "abort"})
+	cancel()
+
+	a.closeStdinWithFallback(grace)
+}
+
+func (a *actor) closeStdinWithFallback(grace time.Duration) {
+	a.closeOnce.Do(func() {
+		a.writeMu.Lock()
+		_ = a.stdin.Close()
+		a.writeMu.Unlock()
+	})
+
+	select {
+	case <-a.doneCh:
+		return
+	case <-time.After(grace):
+		if a.cmd.Process != nil {
+			_ = a.cmd.Process.Signal(syscall.SIGTERM)
+		}
+	}
+
+	select {
+	case <-a.doneCh:
+	case <-time.After(grace):
+		if a.cmd.Process != nil {
+			_ = a.cmd.Process.Kill()
+		}
+		<-a.doneCh
+	}
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(fmt.Sprintf("crypto/rand failed: %v", err))
+	}
+	return hex.EncodeToString(b)
+}
