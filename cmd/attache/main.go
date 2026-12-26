@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/bowmanjd/attache/extensions"
 	"github.com/bowmanjd/attache/internal/agent"
+	"github.com/bowmanjd/attache/internal/auth"
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
@@ -53,16 +55,30 @@ func main() {
 }
 
 func run(args []string) error {
+	return runWithIO(args, os.Stdin, os.Stdout, os.Stderr)
+}
+
+func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: attache <serve|jail-shell|check-path> [flags]")
+		return errors.New("usage: attache <serve|jail-shell|check-path|token|ask|conversations|status|model> [flags]")
 	}
 	switch args[0] {
 	case "serve":
-		return runServe(args[1:])
+		return runServe(args[1:], stderr)
 	case "jail-shell":
 		return runJailShell(args[1:])
 	case "check-path":
 		return runCheckPath(args[1:])
+	case "token":
+		return runToken(args[1:], stdout, stderr)
+	case "ask":
+		return runAsk(args[1:], stdin, stdout, stderr)
+	case "conversations":
+		return runConversations(args[1:], stdout, stderr)
+	case "status":
+		return runStatus(args[1:], stdout, stderr)
+	case "model":
+		return runModel(args[1:], stdout, stderr)
 	default:
 		return fmt.Errorf("unknown subcommand %q", args[0])
 	}
@@ -178,8 +194,9 @@ func runJailShell(args []string) error {
 	return nil
 }
 
-func runServe(args []string) error {
+func runServe(args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to JSON configuration file")
 	devMember := fs.String("dev-member", "", "local development Member name (loopback only, OIDC must be unconfigured)")
 	if err := fs.Parse(args); err != nil {
@@ -210,6 +227,11 @@ func runServe(args []string) error {
 		}
 	} else if !cfg.OIDC.IsConfigured() {
 		return errors.New("no authentication configured: pass --dev-member <name> for local loopback development or configure OIDC")
+	}
+
+	roster, err := cfg.LoadMemberRoster()
+	if err != nil {
+		return err
 	}
 
 	if err := os.MkdirAll(cfg.StateDir, 0o750); err != nil {
@@ -253,6 +275,18 @@ func runServe(args []string) error {
 	}
 	defer st.Close()
 
+	initCtx, initCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer initCancel()
+	authSvc, err := auth.New(initCtx, auth.Options{
+		Config:    cfg,
+		Store:     st,
+		Roster:    roster,
+		DevMember: dev,
+	})
+	if err != nil {
+		return err
+	}
+
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.Listen, err)
@@ -262,6 +296,7 @@ func runServe(args []string) error {
 
 	hub := events.NewHub(2048)
 	chatSvc := chat.NewService(cfg, st, nil, hub)
+	chatSvc.SetRoster(roster)
 
 	mgr := agent.NewManager(agent.ManagerConfig{
 		Binary:           cfg.Pi.Binary,
@@ -289,12 +324,13 @@ func runServe(args []string) error {
 	chatSvc.SetAgentManager(mgr)
 
 	api := httpapi.New(httpapi.Options{
-		DevMember:      dev,
+		Auth:           authSvc,
 		Chat:           chatSvc,
 		Hub:            hub,
 		AgentCallbacks: mgr,
 	})
 	ui, err := web.New(web.Options{
+		Auth: authSvc,
 		Chat: chatSvc,
 		Hub:  hub,
 	})
@@ -304,6 +340,7 @@ func runServe(args []string) error {
 	}
 
 	mux := http.NewServeMux()
+	authSvc.Register(mux)
 	api.Register(mux)
 	ui.Register(mux)
 
@@ -317,7 +354,7 @@ func runServe(args []string) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		slog.Info("Attaché listening", "addr", ln.Addr().String(), "dev_member", dev)
+		slog.Info("Attaché listening", "addr", ln.Addr().String(), "dev_member", dev, "oidc", authSvc.OIDCEnabled())
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

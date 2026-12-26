@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bowmanjd/attache/internal/auth"
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/store"
@@ -17,71 +18,59 @@ import (
 
 type contextKey string
 
-const memberContextKey contextKey = "attache_member"
-
 func WithMember(ctx context.Context, memberID string) context.Context {
-	return context.WithValue(ctx, memberContextKey, memberID)
+	return auth.WithMember(ctx, memberID)
 }
 
 func MemberFromContext(ctx context.Context) (string, bool) {
-	v, ok := ctx.Value(memberContextKey).(string)
-	return v, ok && v != ""
+	return auth.MemberFromContext(ctx)
 }
 
 type Options struct {
 	DevMember      string
+	Auth           *auth.Service
 	Chat           *chat.Service
 	Hub            *events.Hub
 	AgentCallbacks AgentCallbackTracker
 }
 
 type Server struct {
-	devMember      string
+	auth           *auth.Service
 	chat           *chat.Service
 	hub            *events.Hub
 	agentCallbacks AgentCallbackTracker
 }
 
 func New(opts Options) *Server {
+	authSvc := opts.Auth
+	if authSvc == nil {
+		// Fallback for callers that construct httpapi with DevMember directly in tests.
+		authSvc, _ = auth.New(context.Background(), auth.Options{
+			DevMember: opts.DevMember,
+		})
+	}
 	return &Server{
-		devMember:      strings.TrimSpace(opts.DevMember),
+		auth:           authSvc,
 		chat:           opts.Chat,
 		hub:            opts.Hub,
 		agentCallbacks: opts.AgentCallbacks,
 	}
 }
 
-// Wrap applies dev-member authentication and proxy-header rejection around the root handler.
+// Wrap applies Attaché authentication (OIDC cookies, API/bridge tokens, voice token isolation,
+// and dev-member loopback/proxy-header guards) around the root handler.
 func (s *Server) Wrap(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.devMember != "" {
-			if hdr, bad := hasForbiddenProxyHeader(r.Header); bad {
-				WriteError(w, http.StatusForbidden, "proxy_headers_forbidden",
-					fmt.Sprintf("proxy forwarding header %q is rejected in --dev-member mode", hdr), nil)
-				return
-			}
-			r = r.WithContext(WithMember(r.Context(), s.devMember))
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func hasForbiddenProxyHeader(h http.Header) (string, bool) {
-	for k := range h {
-		lower := strings.ToLower(k)
-		switch lower {
-		case "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip":
-			return k, true
-		}
-		if strings.HasPrefix(lower, "x-authentik-") {
-			return k, true
-		}
-	}
-	return "", false
+	return s.auth.Wrap(next)
 }
 
 func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/me", s.handleMe)
+	mux.HandleFunc("GET /api/v1/tokens", s.handleListTokens)
+	mux.HandleFunc("POST /api/v1/tokens", s.handleCreateToken)
+	mux.HandleFunc("DELETE /api/v1/tokens/{id}", s.handleDeleteToken)
+	mux.HandleFunc("GET /api/v1/models", s.handleListModels)
+	mux.HandleFunc("PUT /api/v1/shared-model", s.handleSetSharedModel)
+	mux.HandleFunc("PUT /api/v1/conversations/{id}/model", s.handleSetConversationModel)
 	mux.HandleFunc("GET /api/v1/conversations", s.handleListConversations)
 	mux.HandleFunc("POST /api/v1/conversations", s.handleCreateConversation)
 	mux.HandleFunc("GET /api/v1/conversations/{id}", s.handleGetConversation)
@@ -96,37 +85,205 @@ func (s *Server) Register(mux *http.ServeMux) {
 	s.registerInternalAgentRoutes(mux)
 }
 
+func (s *Server) requirePrincipal(w http.ResponseWriter, r *http.Request) (auth.Principal, bool) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		WriteError(w, http.StatusUnauthorized, "unauthorized", "authentication required", nil)
+		return auth.Principal{}, false
+	}
+	if p.Kind != auth.PrincipalMember && p.Kind != auth.PrincipalBridge {
+		WriteError(w, http.StatusForbidden, "forbidden", "credential is not permitted on this endpoint", nil)
+		return auth.Principal{}, false
+	}
+	return p, true
+}
+
 func (s *Server) requireMember(w http.ResponseWriter, r *http.Request) (string, bool) {
-	member, ok := MemberFromContext(r.Context())
+	p, ok := auth.PrincipalFromContext(r.Context())
 	if !ok {
 		WriteError(w, http.StatusUnauthorized, "unauthorized", "authentication required", nil)
 		return "", false
 	}
-	return member, true
+	if p.Kind != auth.PrincipalMember || p.MemberID == "" {
+		WriteError(w, http.StatusForbidden, "forbidden", "Member authentication required", nil)
+		return "", false
+	}
+	return p.MemberID, true
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	if p.Kind == auth.PrincipalBridge {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"kind":        "bridge",
+			"platform":    p.Platform,
+			"token_id":    p.TokenID,
+			"auth_method": p.AuthMethod,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"kind":        "member",
+		"member":      p.MemberID,
+		"auth_method": p.AuthMethod,
+	})
+}
+
+func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
 	member, ok := s.requireMember(w, r)
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"member": member,
+	tokens, err := s.auth.ListMemberTokens(r.Context(), member)
+	if err != nil {
+		WriteError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
+		return
+	}
+	if tokens == nil {
+		tokens = []store.APIToken{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tokens": tokens})
+}
+
+func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
+		return
+	}
+	if strings.TrimSpace(req.Name) == "" {
+		WriteError(w, http.StatusBadRequest, "invalid_input", "token name is required", nil)
+		return
+	}
+	tok, secret, err := s.auth.CreateMemberToken(r.Context(), member, req.Name)
+	if err != nil {
+		WriteError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"token":  tok,
+		"secret": secret,
 	})
 }
 
-func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	if err := s.auth.RevokeMemberToken(r.Context(), r.PathValue("id"), member); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			WriteError(w, http.StatusNotFound, "not_found", "token not found", nil)
+			return
+		}
+		WriteError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requirePrincipal(w, r)
+	if !ok {
+		return
+	}
+	convID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
+	if p.Kind == auth.PrincipalBridge {
+		if convID != "" {
+			if _, err := s.chat.GetBridgeConversation(r.Context(), p.Platform, convID); err != nil {
+				writeServiceError(w, err)
+				return
+			}
+		}
+		state, err := s.chat.ModelsState(r.Context(), "", "")
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, state)
+		return
+	}
+	state, err := s.chat.ModelsState(r.Context(), p.MemberID, convID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}
+
+func (s *Server) handleSetSharedModel(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireMember(w, r); !ok {
+		return
+	}
+	var req struct {
+		Model string `json:"model"`
+		Force bool   `json:"force"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
+		return
+	}
+	state, err := s.chat.SetSharedModel(r.Context(), req.Model)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}
+
+func (s *Server) handleSetConversationModel(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Model    string `json:"model"`
+		Thinking string `json:"thinking"`
+		Force    bool   `json:"force"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
+		return
+	}
+	conv, err := s.chat.SetConversationModel(r.Context(), member, r.PathValue("id"), req.Model, req.Thinking)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, conv)
+}
+
+func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	convs, err := s.chat.ListConversations(r.Context(), member, store.ConversationListOptions{
+	opts := store.ConversationListOptions{
 		Query:    q.Get("q"),
 		Archived: q.Get("archived"),
 		Limit:    limit,
-	})
+	}
+
+	var (
+		convs []store.Conversation
+		err   error
+	)
+	if p.Kind == auth.PrincipalBridge {
+		convs, err = s.chat.ListBridgeConversations(r.Context(), p.Platform, q.Get("external_channel_id"), opts)
+	} else {
+		convs, err = s.chat.ListConversations(r.Context(), p.MemberID, opts)
+	}
 	if err != nil {
 		WriteError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
 		return
@@ -138,13 +295,17 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request) {
-	member, ok := s.requireMember(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
 	var req struct {
-		Title  string `json:"title"`
-		Origin string `json:"origin"`
+		Owner             string   `json:"owner"`
+		Participants      []string `json:"participants"`
+		Title             string   `json:"title"`
+		Origin            string   `json:"origin"`
+		GroupReplyMode    string   `json:"group_reply_mode"`
+		ExternalChannelID string   `json:"external_channel_id"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -152,24 +313,55 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+
+	if p.Kind == auth.PrincipalBridge {
+		conv, err := s.chat.CreateBridgeConversation(r.Context(), p.Platform, chat.CreateConversationOptions{
+			Owner:             req.Owner,
+			Participants:      req.Participants,
+			Title:             req.Title,
+			GroupReplyMode:    req.GroupReplyMode,
+			ExternalChannelID: req.ExternalChannelID,
+		})
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, conv)
+		return
+	}
+
 	origin := req.Origin
 	if origin == "" {
 		origin = "api"
 	}
-	conv, err := s.chat.CreateConversation(r.Context(), member, req.Title, origin)
+	conv, err := s.chat.CreateConversationWithOptions(r.Context(), p.MemberID, chat.CreateConversationOptions{
+		Owner:          req.Owner,
+		Participants:   req.Participants,
+		Title:          req.Title,
+		Origin:         origin,
+		GroupReplyMode: req.GroupReplyMode,
+	})
 	if err != nil {
-		WriteError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
+		writeServiceError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, conv)
 }
 
 func (s *Server) handleGetConversation(w http.ResponseWriter, r *http.Request) {
-	member, ok := s.requireMember(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
-	conv, err := s.chat.GetConversation(r.Context(), member, r.PathValue("id"))
+	var (
+		conv store.Conversation
+		err  error
+	)
+	if p.Kind == auth.PrincipalBridge {
+		conv, err = s.chat.GetBridgeConversation(r.Context(), p.Platform, r.PathValue("id"))
+	} else {
+		conv, err = s.chat.GetConversation(r.Context(), p.MemberID, r.PathValue("id"))
+	}
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -211,7 +403,7 @@ func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
-	member, ok := s.requireMember(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
@@ -241,11 +433,18 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	page, err := s.chat.ListMessagesPage(r.Context(), member, r.PathValue("id"), store.MessageListOptions{
+	opts := store.MessageListOptions{
 		BeforeID: before,
 		AfterID:  after,
 		Limit:    limit,
-	})
+	}
+
+	var page store.MessagePage
+	if p.Kind == auth.PrincipalBridge {
+		page, err = s.chat.ListBridgeMessagesPage(r.Context(), p.Platform, r.PathValue("id"), opts)
+	} else {
+		page, err = s.chat.ListMessagesPage(r.Context(), p.MemberID, r.PathValue("id"), opts)
+	}
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -286,23 +485,49 @@ func (s *Server) handleMessageSteps(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateMessage(w http.ResponseWriter, r *http.Request) {
-	member, ok := s.requireMember(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
 	var req struct {
-		Body     string `json:"body"`
-		Delivery string `json:"delivery"`
+		Body            string `json:"body"`
+		Delivery        string `json:"delivery"`
+		Trigger         string `json:"trigger"`
+		ExternalUserID  string `json:"external_user_id"`
+		DisplayName     string `json:"display_name"`
+		SourceMessageID string `json:"source_message_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
 		return
 	}
 
-	res, err := s.chat.SendMessage(r.Context(), member, r.PathValue("id"), chat.SendMessageRequest{
+	if p.Kind == auth.PrincipalBridge {
+		res, err := s.chat.SendBridgeMessage(r.Context(), p.Platform, r.PathValue("id"), chat.BridgeMessageRequest{
+			Body:            req.Body,
+			ExternalUserID:  req.ExternalUserID,
+			DisplayName:     req.DisplayName,
+			SourceMessageID: req.SourceMessageID,
+			Trigger:         req.Trigger,
+			Delivery:        req.Delivery,
+		})
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		status := http.StatusCreated
+		if res.Deduplicated {
+			status = http.StatusOK
+		}
+		writeJSON(w, status, res)
+		return
+	}
+
+	res, err := s.chat.SendMessage(r.Context(), p.MemberID, r.PathValue("id"), chat.SendMessageRequest{
 		Body:     req.Body,
 		Origin:   "api",
 		Delivery: req.Delivery,
+		Trigger:  req.Trigger,
 	})
 	if err != nil {
 		writeServiceError(w, err)
@@ -316,11 +541,17 @@ func (s *Server) handleCreateMessage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
-	member, ok := s.requireMember(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
-	if err := s.chat.Abort(r.Context(), member, r.PathValue("id")); err != nil {
+	var err error
+	if p.Kind == auth.PrincipalBridge {
+		err = s.chat.AbortBridgeConversation(r.Context(), p.Platform, r.PathValue("id"))
+	} else {
+		err = s.chat.Abort(r.Context(), p.MemberID, r.PathValue("id"))
+	}
+	if err != nil {
 		writeServiceError(w, err)
 		return
 	}
@@ -340,24 +571,41 @@ func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	member, ok := s.requireMember(w, r)
+	p, ok := s.requirePrincipal(w, r)
 	if !ok {
 		return
 	}
 	q := r.URL.Query()
 	convID := strings.TrimSpace(q.Get("conversation_id"))
-	if convID != "" {
-		if _, err := s.chat.GetConversation(r.Context(), member, convID); err != nil {
-			writeServiceError(w, err)
-			return
-		}
-	}
+	mode := q.Get("mode")
 
-	sub := s.hub.Subscribe(r.Context(), member, events.SubscribeOptions{
-		ConversationID: convID,
-		Mode:           q.Get("mode"),
-		LastEventID:    r.Header.Get("Last-Event-ID"),
-	})
+	var sub *events.Subscription
+	if p.Kind == auth.PrincipalBridge {
+		if convID != "" {
+			if _, err := s.chat.GetBridgeConversation(r.Context(), p.Platform, convID); err != nil {
+				writeServiceError(w, err)
+				return
+			}
+		}
+		sub = s.hub.Subscribe(r.Context(), "", events.SubscribeOptions{
+			ConversationID: convID,
+			Platform:       p.Platform,
+			Mode:           "final",
+			LastEventID:    r.Header.Get("Last-Event-ID"),
+		})
+	} else {
+		if convID != "" {
+			if _, err := s.chat.GetConversation(r.Context(), p.MemberID, convID); err != nil {
+				writeServiceError(w, err)
+				return
+			}
+		}
+		sub = s.hub.Subscribe(r.Context(), p.MemberID, events.SubscribeOptions{
+			ConversationID: convID,
+			Mode:           mode,
+			LastEventID:    r.Header.Get("Last-Event-ID"),
+		})
+	}
 	defer sub.Close()
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -417,11 +665,18 @@ func WriteError(w http.ResponseWriter, status int, code, message string, details
 }
 
 func writeServiceError(w http.ResponseWriter, err error) {
+	var linkConflict chat.ChannelAlreadyLinkedError
 	switch {
+	case errors.As(err, &linkConflict):
+		WriteError(w, http.StatusConflict, "channel_already_linked", linkConflict.Error(), map[string]any{
+			"conversation_id": linkConflict.ConversationID,
+		})
 	case errors.Is(err, chat.ErrNotFound):
 		WriteError(w, http.StatusNotFound, "not_found", err.Error(), nil)
 	case errors.Is(err, chat.ErrForbidden):
 		WriteError(w, http.StatusForbidden, "forbidden", err.Error(), nil)
+	case errors.Is(err, chat.ErrConflict):
+		WriteError(w, http.StatusConflict, "conflict", err.Error(), nil)
 	case errors.Is(err, chat.ErrUnknownCommand):
 		WriteError(w, http.StatusBadRequest, "unknown_command", err.Error(), nil)
 	case errors.Is(err, chat.ErrInvalidInput):

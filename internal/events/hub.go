@@ -39,12 +39,14 @@ type Event struct {
 	Type           string   `json:"type"`
 	ConversationID string   `json:"conversation_id,omitempty"`
 	Participants   []string `json:"-"`
+	Platforms      []string `json:"-"`
 	Global         bool     `json:"-"`
 	Data           any      `json:"data,omitempty"`
 }
 
 type SubscribeOptions struct {
 	ConversationID string
+	Platform       string // non-empty for bridge subscribers; restricts stream strictly to linked Conversations
 	Mode           string // "" or "final" (suppresses answer_delta)
 	LastEventID    string
 }
@@ -247,6 +249,12 @@ func (h *Hub) replayLocked(sub *subscriber, lastEventID string) (events []Event,
 func matchesSubscriber(sub *subscriber, evt Event) bool {
 	if sub.opts.Mode == "final" && evt.Type == TypeAnswerDelta {
 		return false
+	}
+	if sub.opts.Platform != "" {
+		if sub.opts.ConversationID != "" && evt.ConversationID != sub.opts.ConversationID {
+			return false
+		}
+		return len(evt.Platforms) > 0 && slices.Contains(evt.Platforms, sub.opts.Platform)
 	}
 	if evt.Global {
 		return true
