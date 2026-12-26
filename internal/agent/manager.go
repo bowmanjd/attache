@@ -44,6 +44,7 @@ const (
 	EventQueueChanged     EventKind = "queue_changed"
 	EventConversationFile EventKind = "conversation_file"
 	EventCompacted        EventKind = "compacted"
+	EventModelChanged     EventKind = "model_changed"
 )
 
 type ToolSummary struct {
@@ -64,6 +65,18 @@ type Event struct {
 	ConversationFilePath string
 	SteeringCount        int
 	FollowUpCount        int
+	ModelProvider        string
+	ModelID              string
+	ThinkingLevel        string
+}
+
+type AvailableModel struct {
+	Provider       string
+	ModelID        string
+	DisplayName    string
+	SupportsImages bool
+	Reasoning      bool
+	ThinkingLevels []string
 }
 
 type SlashCommand struct {
@@ -86,6 +99,9 @@ type ConversationSpec struct {
 	VoiceSatelliteID     string
 	AgentDir             string
 	ConversationFilePath string
+	Provider             string
+	ModelID              string
+	ThinkingLevel        string
 }
 
 type CallbackScope struct {
@@ -170,6 +186,23 @@ func (m *Manager) IsStreaming(conversationID string) bool {
 		return false
 	}
 	return a.isStreaming()
+}
+
+// HasActiveTurns reports whether any managed Conversation process is currently
+// running an active turn (including tool execution when GPU slots may be idle).
+func (m *Manager) HasActiveTurns() bool {
+	m.mu.Lock()
+	actors := make([]*actor, 0, len(m.actors))
+	for _, a := range m.actors {
+		actors = append(actors, a)
+	}
+	m.mu.Unlock()
+	for _, a := range actors {
+		if !a.isExited() && a.isStreaming() {
+			return true
+		}
+	}
+	return false
 }
 
 // ActiveTokenForTest exposes the per-process ephemeral callback token for automated tests.
@@ -395,6 +428,114 @@ func (m *Manager) ListSlashCommands(ctx context.Context, spec ConversationSpec) 
 	return payload.Commands, nil
 }
 
+// ListAvailableModels queries the Conversation's agent process for all models
+// registered in its runtime (including owner extension models).
+func (m *Manager) ListAvailableModels(ctx context.Context, spec ConversationSpec) ([]AvailableModel, error) {
+	a, err := m.getOrSpawn(spec)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := a.call(ctx, map[string]any{"type": "get_available_models"})
+	if err != nil {
+		return nil, err
+	}
+	if !resp.Success {
+		return nil, errors.New(resp.Error)
+	}
+	var payload struct {
+		Models []struct {
+			ID               string         `json:"id"`
+			Name             string         `json:"name"`
+			Provider         string         `json:"provider"`
+			Reasoning        bool           `json:"reasoning"`
+			Input            []string       `json:"input"`
+			ThinkingLevelMap map[string]any `json:"thinkingLevelMap"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(resp.Data, &payload); err != nil {
+		return nil, err
+	}
+	out := make([]AvailableModel, 0, len(payload.Models))
+	for _, item := range payload.Models {
+		if strings.TrimSpace(item.ID) == "" || strings.TrimSpace(item.Provider) == "" {
+			continue
+		}
+		supportsImages := false
+		for _, mod := range item.Input {
+			if strings.EqualFold(strings.TrimSpace(mod), "image") {
+				supportsImages = true
+				break
+			}
+		}
+		display := strings.TrimSpace(item.Name)
+		if display == "" {
+			display = item.ID
+		}
+		var levels []string
+		if !item.Reasoning {
+			levels = []string{"off"}
+		} else {
+			levels = []string{"quick", "normal", "deep", "off"}
+		}
+		out = append(out, AvailableModel{
+			Provider:       strings.TrimSpace(item.Provider),
+			ModelID:        strings.TrimSpace(item.ID),
+			DisplayName:    display,
+			SupportsImages: supportsImages,
+			Reasoning:      item.Reasoning,
+			ThinkingLevels: levels,
+		})
+	}
+	return out, nil
+}
+
+// SetModel updates the active model on a running Conversation process.
+// If no process is currently running for conversationID, it returns nil so the
+// next spawn picks up the updated ConversationSpec.
+func (m *Manager) SetModel(ctx context.Context, conversationID, provider, modelID string) error {
+	m.mu.Lock()
+	a, ok := m.actors[conversationID]
+	m.mu.Unlock()
+	if !ok || a.isExited() {
+		return nil
+	}
+	resp, err := a.call(ctx, map[string]any{
+		"type":     "set_model",
+		"provider": provider,
+		"modelId":  modelID,
+	})
+	if err != nil {
+		return err
+	}
+	if !resp.Success {
+		return errors.New(resp.Error)
+	}
+	return nil
+}
+
+// SetThinkingLevel updates the thinking level on a running Conversation process.
+// If no process is currently running for conversationID, it returns nil so the
+// next spawn picks up the updated ConversationSpec.
+func (m *Manager) SetThinkingLevel(ctx context.Context, conversationID, level string) error {
+	m.mu.Lock()
+	a, ok := m.actors[conversationID]
+	m.mu.Unlock()
+	if !ok || a.isExited() {
+		return nil
+	}
+	resp, err := a.call(ctx, map[string]any{
+		"type":  "set_thinking_level",
+		"level": level,
+	})
+	if err != nil {
+		return err
+	}
+	if !resp.Success {
+		return errors.New(resp.Error)
+	}
+	return nil
+}
+
 // Shutdown stops accepting new prompts, sends clear_queue and abort, closes stdin
 // on every active child process, and waits for clean exit with SIGTERM fallback.
 func (m *Manager) Shutdown(ctx context.Context) error {
@@ -477,11 +618,22 @@ func (m *Manager) spawnLocked(spec ConversationSpec) (*actor, error) {
 	if m.cfg.Tools != "" {
 		args = append(args, "--tools", m.cfg.Tools)
 	}
-	if m.cfg.Provider != "" {
-		args = append(args, "--provider", m.cfg.Provider)
+	provider := strings.TrimSpace(spec.Provider)
+	if provider == "" {
+		provider = m.cfg.Provider
 	}
-	if m.cfg.Model != "" {
-		args = append(args, "--model", m.cfg.Model)
+	modelID := strings.TrimSpace(spec.ModelID)
+	if modelID == "" {
+		modelID = m.cfg.Model
+	}
+	if provider != "" {
+		args = append(args, "--provider", provider)
+	}
+	if modelID != "" {
+		args = append(args, "--model", modelID)
+	}
+	if strings.TrimSpace(spec.ThinkingLevel) != "" {
+		args = append(args, "--thinking", strings.TrimSpace(spec.ThinkingLevel))
 	}
 	if m.cfg.APIKey != "" {
 		args = append(args, "--api-key", m.cfg.APIKey)
@@ -854,19 +1006,50 @@ func (a *actor) handleRecord(raw []byte) {
 
 	case "extension_ui_request":
 		var req struct {
-			ID     string `json:"id"`
-			Method string `json:"method"`
+			ID         string `json:"id"`
+			Method     string `json:"method"`
+			StatusKey  string `json:"statusKey"`
+			StatusText string `json:"statusText"`
 		}
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return
 		}
-		// Cancel blocking dialogs so RPC workers never deadlock waiting on terminal UI.
 		switch req.Method {
+		case "setStatus":
+			if req.StatusKey == "attache-model" && strings.TrimSpace(req.StatusText) != "" {
+				var info struct {
+					Provider      string `json:"provider"`
+					ModelID       string `json:"modelId"`
+					ThinkingLevel string `json:"thinkingLevel"`
+				}
+				if err := json.Unmarshal([]byte(req.StatusText), &info); err == nil {
+					a.mgr.emit(Event{
+						ConversationID: a.conversationID,
+						Kind:           EventModelChanged,
+						ModelProvider:  strings.TrimSpace(info.Provider),
+						ModelID:        strings.TrimSpace(info.ModelID),
+						ThinkingLevel:  strings.TrimSpace(info.ThinkingLevel),
+					})
+				}
+			}
 		case "select", "confirm", "input", "editor":
+			// Cancel blocking dialogs so RPC workers never deadlock waiting on terminal UI.
 			_ = a.writeLine(map[string]any{
 				"type":      "extension_ui_response",
 				"id":        req.ID,
 				"cancelled": true,
+			})
+		}
+
+	case "thinking_level_changed":
+		var tlc struct {
+			Level string `json:"level"`
+		}
+		if err := json.Unmarshal(raw, &tlc); err == nil && strings.TrimSpace(tlc.Level) != "" {
+			a.mgr.emit(Event{
+				ConversationID: a.conversationID,
+				Kind:           EventModelChanged,
+				ThinkingLevel:  strings.TrimSpace(tlc.Level),
 			})
 		}
 

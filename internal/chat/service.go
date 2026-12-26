@@ -19,6 +19,7 @@ import (
 	"github.com/bowmanjd/attache/internal/agent"
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
+	"github.com/bowmanjd/attache/internal/models"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/transcript"
@@ -84,22 +85,12 @@ type SendMessageResult struct {
 	Conversation *store.Conversation `json:"conversation,omitempty"`
 }
 
-type ModelsState struct {
-	SharedModel       string                     `json:"shared_model"`
-	Switching         bool                       `json:"switching"`
-	Busy              bool                       `json:"busy"`
-	SupportsImages    bool                       `json:"supports_images"`
-	ThinkingLevels    []string                   `json:"thinking_levels"`
-	Catalog           []config.ModelCatalogEntry `json:"catalog"`
-	ConversationModel string                     `json:"conversation_model,omitempty"`
-	ThinkingLevel     string                     `json:"thinking_level,omitempty"`
-}
-
 type Service struct {
 	cfg        *config.Config
 	store      *store.Store
 	agent      *agent.Manager
 	hub        *events.Hub
+	models     *models.Manager
 	push       *push.Service
 	roster     *config.MemberRoster
 	transcript *transcript.Writer
@@ -111,38 +102,35 @@ type Service struct {
 	cleanupOnce sync.Once
 	group       *groupCoordinator
 
-	streamMu     sync.Mutex
-	streamStatus map[string]string
-	sharedModel  string
+	streamMu      sync.Mutex
+	streamStatus  map[string]string
+	ownerExtCache map[string][]agent.AvailableModel
 }
 
 func NewService(cfg *config.Config, st *store.Store, mgr *agent.Manager, hub *events.Hub) *Service {
-	shared := strings.TrimSpace(cfg.Models.DefaultShared)
-	if shared == "" {
-		for _, entry := range cfg.Models.Catalog {
-			if entry.Kind == "shared" || entry.Kind == "" {
-				shared = entry.Alias
-				break
-			}
-		}
-	}
-	if shared == "" {
-		shared = strings.TrimSpace(cfg.Pi.Model)
-	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	svc := &Service{
-		cfg:          cfg,
-		store:        st,
-		agent:        mgr,
-		hub:          hub,
-		transcript:   transcript.New(cfg.Transcripts),
-		httpClient:   &http.Client{Timeout: 15 * time.Second},
-		bgCtx:        bgCtx,
-		bgCancel:     bgCancel,
-		group:        newGroupCoordinator(),
-		streamStatus: make(map[string]string),
-		sharedModel:  shared,
+		cfg:           cfg,
+		store:         st,
+		agent:         mgr,
+		hub:           hub,
+		transcript:    transcript.New(cfg.Transcripts),
+		httpClient:    &http.Client{Timeout: 15 * time.Second},
+		bgCtx:         bgCtx,
+		bgCancel:      bgCancel,
+		group:         newGroupCoordinator(),
+		streamStatus:  make(map[string]string),
+		ownerExtCache: make(map[string][]agent.AvailableModel),
 	}
+	svc.models = models.NewManager(cfg.Models, models.Options{
+		Hub:                 hub,
+		PiBaseURL:           cfg.Pi.BaseURL,
+		PiAPIKey:            cfg.Pi.APIKey,
+		PiModel:             cfg.Pi.Model,
+		PiProvider:          cfg.Pi.Provider,
+		VoiceBusyCooldown:   cfg.Voice.BusyCooldown.Duration,
+		ActiveConversations: svc.hasActiveConversations,
+	})
 	if hub != nil && st != nil {
 		hub.SetParticipantsLookup(func(conversationID string) []string {
 			parts, err := st.ListParticipants(bgCtx, conversationID)
@@ -159,6 +147,9 @@ func NewService(cfg *config.Config, st *store.Store, mgr *agent.Manager, hub *ev
 func (s *Service) Close() {
 	if s == nil {
 		return
+	}
+	if s.models != nil {
+		s.models.Close()
 	}
 	if s.group != nil {
 		s.group.close()
@@ -496,127 +487,6 @@ func (s *Service) AbortBridgeConversation(ctx context.Context, platform, convers
 		return err
 	}
 	return s.agent.Stop(ctx, conversationID)
-}
-
-func (s *Service) ModelsState(ctx context.Context, memberID, conversationID string) (ModelsState, error) {
-	s.streamMu.Lock()
-	shared := s.sharedModel
-	s.streamMu.Unlock()
-
-	catalog := append([]config.ModelCatalogEntry(nil), s.cfg.Models.Catalog...)
-	if catalog == nil {
-		catalog = []config.ModelCatalogEntry{}
-	}
-	supportsImages := false
-	for _, entry := range catalog {
-		if entry.Alias == shared && entry.SupportsImages != nil {
-			supportsImages = *entry.SupportsImages
-		}
-	}
-
-	state := ModelsState{
-		SharedModel:    shared,
-		Switching:      false,
-		Busy:           false,
-		SupportsImages: supportsImages,
-		ThinkingLevels: []string{"quick", "normal", "deep", "off"},
-		Catalog:        catalog,
-	}
-
-	if conversationID != "" && memberID != "" {
-		conv, err := s.GetConversation(ctx, memberID, conversationID)
-		if err != nil {
-			return ModelsState{}, err
-		}
-		if conv.ModelOverride != nil && *conv.ModelOverride != "" {
-			state.ConversationModel = *conv.ModelOverride
-		} else {
-			state.ConversationModel = shared
-		}
-		state.ThinkingLevel = conv.ThinkingLevel
-	}
-
-	return state, nil
-}
-
-func (s *Service) SetSharedModel(ctx context.Context, modelAlias string) (ModelsState, error) {
-	alias := strings.TrimSpace(modelAlias)
-	if alias == "" {
-		return ModelsState{}, fmt.Errorf("%w: model is required", ErrInvalidInput)
-	}
-	if len(s.cfg.Models.Catalog) > 0 {
-		found := false
-		for _, entry := range s.cfg.Models.Catalog {
-			if entry.Alias == alias {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return ModelsState{}, fmt.Errorf("%w: unknown model %q", ErrInvalidInput, alias)
-		}
-	}
-	s.streamMu.Lock()
-	s.sharedModel = alias
-	s.streamMu.Unlock()
-
-	s.hub.Publish(events.Event{
-		Type:   events.TypeSharedModelStatus,
-		Global: true,
-		Data: map[string]any{
-			"status": "ready",
-			"model":  alias,
-		},
-	})
-	return s.ModelsState(ctx, "", "")
-}
-
-func (s *Service) SetConversationModel(ctx context.Context, memberID, conversationID, modelAlias, thinkingLevel string) (store.Conversation, error) {
-	if _, err := s.GetConversation(ctx, memberID, conversationID); err != nil {
-		return store.Conversation{}, err
-	}
-	thinking := strings.ToLower(strings.TrimSpace(thinkingLevel))
-	if thinking != "" && thinking != "quick" && thinking != "normal" && thinking != "deep" && thinking != "off" {
-		return store.Conversation{}, fmt.Errorf("%w: invalid thinking level %q", ErrInvalidInput, thinkingLevel)
-	}
-
-	alias := strings.TrimSpace(modelAlias)
-	var override *string
-	setModel := false
-	if alias != "" {
-		setModel = true
-		if alias != "shared" {
-			// Check if alias matches a shared model in the catalog; if so, switch Shared Model and clear override.
-			isShared := false
-			for _, entry := range s.cfg.Models.Catalog {
-				if entry.Alias == alias && entry.Kind == "shared" {
-					isShared = true
-					break
-				}
-			}
-			if isShared {
-				if _, err := s.SetSharedModel(ctx, alias); err != nil {
-					return store.Conversation{}, err
-				}
-				override = nil
-			} else {
-				override = &alias
-			}
-		}
-	}
-
-	if err := s.store.UpdateConversationModel(ctx, conversationID, override, setModel, thinking); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return store.Conversation{}, ErrNotFound
-		}
-		return store.Conversation{}, err
-	}
-	updated, err := s.store.GetConversation(ctx, conversationID)
-	if err != nil {
-		return store.Conversation{}, err
-	}
-	s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, updated.Participants, updated)
-	return updated, nil
 }
 
 func (s *Service) publishConvEvent(ctx context.Context, eventType, convID string, participants []string, data any) {
@@ -1126,22 +996,7 @@ func (s *Service) handleSlashCommand(ctx context.Context, memberID string, conv 
 		}, nil
 
 	case "/model":
-		notice := s.describeActiveModel(conv)
-		msg, err := s.store.CreateMessage(ctx, store.CreateMessageParams{
-			ConversationID:    conv.ID,
-			SenderKind:        "system",
-			SenderDisplayName: "System",
-			BodyMarkdown:      notice,
-			SentToAgent:       true,
-		})
-		if err != nil {
-			return SendMessageResult{}, err
-		}
-		s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
-		return SendMessageResult{
-			Action:  "model",
-			Message: &msg,
-		}, nil
+		return s.handleModelSlashCommand(ctx, memberID, conv, fields)
 
 	default:
 		if s.isAllowedAgentSlashCommand(cmd) {
@@ -1151,7 +1006,22 @@ func (s *Service) handleSlashCommand(ctx context.Context, memberID string, conv 
 	}
 }
 
-func (s *Service) describeActiveModel(conv store.Conversation) string {
+func (s *Service) describeActiveModel(ctx context.Context, conv store.Conversation) string {
+	thinking := conv.ThinkingLevel
+	if thinking == "" {
+		thinking = "normal"
+	}
+	if s.models != nil {
+		if st, err := s.models.Status(ctx); err == nil {
+			s.populateConversationModelFields(&st, conv)
+			if conv.ModelOverride != nil && strings.TrimSpace(*conv.ModelOverride) != "" {
+				return fmt.Sprintf("Active model for this Conversation: %s (thinking: %s)", st.ConversationModelDisplayName, thinking)
+			}
+			if st.SharedModelDisplayName != "" {
+				return fmt.Sprintf("Active Shared Model: %s (thinking: %s)", st.SharedModelDisplayName, thinking)
+			}
+		}
+	}
 	if conv.ModelOverride != nil && strings.TrimSpace(*conv.ModelOverride) != "" {
 		return fmt.Sprintf("Active model for this Conversation: %s", strings.TrimSpace(*conv.ModelOverride))
 	}
@@ -1181,6 +1051,11 @@ func (s *Service) isAllowedAgentSlashCommand(cmd string) bool {
 }
 
 func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv store.Conversation, body string, attachmentIDs []string, delivery, trigger string) (SendMessageResult, error) {
+	// Vision check runs before persisting the message so uploaded attachment_ids
+	// stay unlinked and intact on disk for retry when the active model lacks vision.
+	if err := s.checkVisionForAttachments(ctx, conv, attachmentIDs); err != nil {
+		return SendMessageResult{}, err
+	}
 	existingCount, err := s.store.CountMessages(ctx, conv.ID)
 	if err != nil {
 		return SendMessageResult{}, err
@@ -1577,6 +1452,9 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 		if err == nil {
 			s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
 		}
+
+	case agent.EventModelChanged:
+		s.handleAgentModelChanged(ctx, conv, evt)
 	}
 }
 
@@ -1595,6 +1473,39 @@ func (s *Service) conversationSpec(conv store.Conversation) agent.ConversationSp
 	if conv.VoiceSatelliteID != nil {
 		satID = *conv.VoiceSatelliteID
 	}
+
+	var provider, modelID, piThinking string
+	if s.models != nil && s.models.HasConfiguredModels() {
+		var resolved models.CatalogModel
+		var hasResolved bool
+		if conv.ModelOverride != nil && strings.TrimSpace(*conv.ModelOverride) != "" {
+			if m, ok := s.models.ResolveModel(*conv.ModelOverride, nil); ok {
+				resolved = m
+				hasResolved = true
+				provider = m.Provider
+				modelID = m.ModelID
+			} else if p, mid, ok := strings.Cut(strings.TrimSpace(*conv.ModelOverride), "/"); ok {
+				provider = p
+				modelID = mid
+			}
+		} else if s.models.HasSmartProxy() {
+			boot := s.models.Bootstrap(context.Background())
+			provider = boot.SharedProvider
+			modelID = boot.SharedModelID
+			if m, ok := s.models.ResolveModel(boot.SharedModelAlias, nil); ok {
+				resolved = m
+				hasResolved = true
+			}
+		}
+		if conv.ThinkingLevel != "" {
+			if hasResolved {
+				piThinking = models.MapThinkingLevel(resolved, conv.ThinkingLevel)
+			} else {
+				piThinking = models.MapThinkingLevel(models.CatalogModel{}, conv.ThinkingLevel)
+			}
+		}
+	}
+
 	return agent.ConversationSpec{
 		ConversationID:       conv.ID,
 		Owner:                conv.Owner,
@@ -1603,6 +1514,9 @@ func (s *Service) conversationSpec(conv store.Conversation) agent.ConversationSp
 		VoiceSatelliteID:     satID,
 		AgentDir:             s.cfg.AgentDirForOwner(conv.Owner),
 		ConversationFilePath: filePath,
+		Provider:             provider,
+		ModelID:              modelID,
+		ThinkingLevel:        piThinking,
 	}
 }
 

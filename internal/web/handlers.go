@@ -18,6 +18,7 @@ import (
 	"github.com/bowmanjd/attache/internal/auth"
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/events"
+	"github.com/bowmanjd/attache/internal/models"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
 )
@@ -70,6 +71,49 @@ type historyLoaderData struct {
 	NextBefore     int64
 }
 
+type thinkingOption struct {
+	Value string
+	Label string
+}
+
+type modelControlsView struct {
+	ConversationID  string
+	ActiveModel     string
+	ActiveLabel     string
+	UnlistedShared  string
+	SharedModels    []models.CatalogModel
+	ConvModels      []models.CatalogModel
+	ExtModels       []models.CatalogModel
+	ExtGroupLabel   string
+	ShowModelPicker bool
+	ThinkingLevel   string
+	ThinkingOptions []thinkingOption
+	ShowThinking    bool
+}
+
+type modelBannerView struct {
+	Visible bool
+	Variant string
+	Text    string
+}
+
+type busyDialogView struct {
+	ConversationID     string
+	Model              string
+	DisplayName        string
+	Thinking           string
+	RetryBody          string
+	RetryAttachmentIDs []string
+}
+
+type visionDialogView struct {
+	ConversationID string
+	ActiveName     string
+	Body           string
+	AttachmentIDs  []string
+	VisionModels   []models.CatalogModel
+}
+
 type participantView struct {
 	Name        string
 	DisplayName string
@@ -114,6 +158,8 @@ type pageData struct {
 	SentHistory       []string
 	ParticipantsPanel participantsPanelData
 	PresenceBar       presenceBarData
+	ModelControls     modelControlsView
+	ModelBanner       modelBannerView
 }
 
 type settingsPageData struct {
@@ -198,6 +244,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /ui/conversations/{id}/messages", s.handleOlderMessages)
 	mux.HandleFunc("GET /ui/conversations/{id}/messages/{msg_id}/steps", s.handleMessageStepsHTML)
 	mux.HandleFunc("POST /ui/conversations/{id}/messages", s.handlePostMessage)
+	mux.HandleFunc("POST /ui/conversations/{id}/model", s.handleSetConversationModel)
 	mux.HandleFunc("POST /ui/conversations/{id}/abort", s.handleAbort)
 	mux.HandleFunc("GET /ui/events", s.handleUIEvents)
 }
@@ -233,11 +280,13 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/c/"+convs[0].ID, http.StatusSeeOther)
 		return
 	}
+	modelState, _ := s.chat.ModelsStateForUI(r.Context(), member, "")
 	s.renderPage(w, pageData{
 		Member:        member,
 		OIDCEnabled:   s.oidcEnabled(),
 		Conversations: convs,
 		SlashCommands: s.chat.SlashMenuCommands(r.Context(), member, ""),
+		ModelBanner:   buildModelBannerFromState(modelState),
 	})
 }
 
@@ -279,6 +328,7 @@ func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) 
 
 	sentHistory, _ := s.chat.ListMemberSentMessages(r.Context(), member, convID, 50)
 	canAdmin := active.Owner == member || active.Owner == "household"
+	modelState, _ := s.chat.ModelsStateForUI(r.Context(), member, convID)
 
 	s.renderPage(w, pageData{
 		Member:            member,
@@ -295,6 +345,8 @@ func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) 
 		SentHistory:       sentHistory,
 		ParticipantsPanel: s.buildParticipantsPanel(active, member, ""),
 		PresenceBar:       s.buildPresenceBar(convID, member),
+		ModelControls:     buildModelControls(convID, modelState),
+		ModelBanner:       buildModelBannerFromState(modelState),
 	})
 }
 
@@ -982,6 +1034,8 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := r.FormValue("body")
+	switchModel := strings.TrimSpace(r.FormValue("switch_model"))
+	force := strings.EqualFold(strings.TrimSpace(r.FormValue("force")), "true")
 	var attachmentIDs []string
 	for _, raw := range r.Form["attachment_ids"] {
 		for _, part := range strings.Split(raw, ",") {
@@ -991,20 +1045,46 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if switchModel != "" {
+		if _, err := s.chat.SetConversationModel(r.Context(), member, convID, switchModel, "", force); err != nil {
+			if errors.Is(err, models.ErrSharedModelBusy) {
+				s.writeBusyDialog409(w, r.Context(), member, convID, switchModel, "", body, attachmentIDs)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, `<hx-partial hx-target="#composer-error" hx-swap="outerHTML"><p id="composer-error" class="banner" data-variant="danger" role="alert">%s</p></hx-partial>`, template.HTMLEscapeString(err.Error()))
+			return
+		}
+	}
+
 	res, err := s.chat.SendMessage(r.Context(), member, convID, chat.SendMessageRequest{
 		Body:          body,
 		AttachmentIDs: attachmentIDs,
 		Origin:        "web",
 	})
 	if err != nil {
+		var visionErr chat.ModelLacksVisionError
 		switch {
+		case errors.As(err, &visionErr):
+			s.writeVisionDialog409(w, convID, body, attachmentIDs, visionErr)
+			return
+		case errors.Is(err, models.ErrSharedModelBusy):
+			// Triggered from /model <shared-model> slash command while busy.
+			fields := strings.Fields(body)
+			targetModel := ""
+			if len(fields) > 1 {
+				targetModel = fields[1]
+			}
+			s.writeBusyDialog409(w, r.Context(), member, convID, targetModel, "", "", nil)
+			return
 		case errors.Is(err, chat.ErrNotFound):
 			http.NotFound(w, r)
 			return
 		case errors.Is(err, chat.ErrForbidden):
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
-		case errors.Is(err, chat.ErrUnknownCommand), errors.Is(err, chat.ErrInvalidInput):
+		case errors.Is(err, chat.ErrUnknownCommand), errors.Is(err, chat.ErrInvalidInput), errors.Is(err, models.ErrUnknownModel):
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
 			_, _ = fmt.Fprintf(w, `<hx-partial hx-target="#composer-error" hx-swap="outerHTML"><p id="composer-error" class="banner" data-variant="danger" role="alert">%s</p></hx-partial>`, template.HTMLEscapeString(err.Error()))
@@ -1036,10 +1116,131 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	// Clear any previous composer error and reveal the Stop button when a turn starts.
 	var out strings.Builder
 	out.WriteString(`<hx-partial hx-target="#composer-error" hx-swap="outerHTML"><p id="composer-error" class="banner" data-variant="danger" hidden></p></hx-partial>`)
+	if switchModel != "" {
+		if st, err := s.chat.ModelsStateForUI(r.Context(), member, convID); err == nil {
+			out.WriteString(s.renderModelControlsPartial(convID, st))
+			out.WriteString(s.renderModelBannerPartial(buildModelBannerFromState(st)))
+		}
+	}
 	if res.Action == "sent" {
 		out.WriteString(s.renderStopButtonPartial(convID, true))
 	}
 	_, _ = w.Write([]byte(out.String()))
+}
+
+func (s *Server) handleSetConversationModel(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	convID := r.PathValue("id")
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form data", http.StatusBadRequest)
+		return
+	}
+	modelAlias := strings.TrimSpace(r.FormValue("model"))
+	thinking := strings.TrimSpace(r.FormValue("thinking"))
+	force := strings.EqualFold(strings.TrimSpace(r.FormValue("force")), "true")
+	retryBody := r.FormValue("retry_body")
+	var retryAttachments []string
+	for _, raw := range r.Form["retry_attachment_ids"] {
+		for _, part := range strings.Split(raw, ",") {
+			if id := strings.TrimSpace(part); id != "" {
+				retryAttachments = append(retryAttachments, id)
+			}
+		}
+	}
+
+	_, err := s.chat.SetConversationModel(r.Context(), member, convID, modelAlias, thinking, force)
+	if err != nil {
+		switch {
+		case errors.Is(err, models.ErrSharedModelBusy):
+			s.writeBusyDialog409(w, r.Context(), member, convID, modelAlias, thinking, retryBody, retryAttachments)
+			return
+		case errors.Is(err, chat.ErrNotFound):
+			http.NotFound(w, r)
+			return
+		case errors.Is(err, chat.ErrForbidden):
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		case errors.Is(err, chat.ErrInvalidInput), errors.Is(err, models.ErrUnknownModel):
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, `<hx-partial hx-target="#composer-error" hx-swap="outerHTML"><p id="composer-error" class="banner" data-variant="danger" role="alert">%s</p></hx-partial>`, template.HTMLEscapeString(err.Error()))
+			return
+		default:
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+
+	var sentRetry bool
+	if strings.TrimSpace(retryBody) != "" || len(retryAttachments) > 0 {
+		if res, err := s.chat.SendMessage(r.Context(), member, convID, chat.SendMessageRequest{
+			Body:          retryBody,
+			AttachmentIDs: retryAttachments,
+			Origin:        "web",
+		}); err == nil && res.Action == "sent" {
+			sentRetry = true
+		}
+	}
+
+	if r.Header.Get("HX-Request") == "" {
+		http.Redirect(w, r, "/c/"+convID, http.StatusSeeOther)
+		return
+	}
+
+	st, _ := s.chat.ModelsStateForUI(r.Context(), member, convID)
+	var out strings.Builder
+	out.WriteString(s.renderModelControlsPartial(convID, st))
+	out.WriteString(s.renderModelBannerPartial(buildModelBannerFromState(st)))
+	if sentRetry {
+		out.WriteString(s.renderStopButtonPartial(convID, true))
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(out.String()))
+}
+
+func (s *Server) writeBusyDialog409(w http.ResponseWriter, ctx context.Context, member, convID, modelAlias, thinking, retryBody string, retryAttachments []string) {
+	displayName := modelAlias
+	if st, err := s.chat.ModelsStateForUI(ctx, member, convID); err == nil {
+		for _, m := range st.Catalog {
+			if strings.EqualFold(m.Alias, modelAlias) || strings.EqualFold(m.Preset, modelAlias) {
+				displayName = m.DisplayName
+				break
+			}
+		}
+	}
+	var buf bytes.Buffer
+	_ = s.tmpl.ExecuteTemplate(&buf, "dialog_shared_model_busy", busyDialogView{
+		ConversationID:     convID,
+		Model:              modelAlias,
+		DisplayName:        displayName,
+		Thinking:           thinking,
+		RetryBody:          retryBody,
+		RetryAttachmentIDs: retryAttachments,
+	})
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusConflict)
+	_, _ = buf.WriteTo(w)
+}
+
+func (s *Server) writeVisionDialog409(w http.ResponseWriter, convID, body string, attachmentIDs []string, visionErr chat.ModelLacksVisionError) {
+	activeName := visionErr.ActiveDisplayName
+	if activeName == "" {
+		activeName = visionErr.ActiveModel
+	}
+	var buf bytes.Buffer
+	_ = s.tmpl.ExecuteTemplate(&buf, "dialog_model_lacks_vision", visionDialogView{
+		ConversationID: convID,
+		ActiveName:     activeName,
+		Body:           body,
+		AttachmentIDs:  attachmentIDs,
+		VisionModels:   visionErr.VisionModels,
+	})
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusConflict)
+	_, _ = buf.WriteTo(w)
 }
 
 func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
@@ -1330,6 +1531,9 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 						out.WriteString(s.renderArchiveControlPartial(conv))
 						out.WriteString(s.renderArchivedBannerPartial(conv))
 						out.WriteString(s.renderGroupModeControlPartial(conv))
+						if st, err := s.chat.ModelsStateForUI(r.Context(), member, activeConvID); err == nil {
+							out.WriteString(s.renderModelControlsPartial(activeConvID, st))
+						}
 					} else if m, ok := evt.Data.(map[string]any); ok {
 						if _, hasMuted := m["muted"]; hasMuted {
 							if conv, err := s.chat.GetConversation(r.Context(), member, activeConvID); err == nil {
@@ -1339,6 +1543,22 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				writeSSEHTML(w, rc, evt.ID, out.String())
+
+			case events.TypeSharedModelStatus:
+				var out strings.Builder
+				if m, ok := evt.Data.(map[string]any); ok {
+					banner := buildModelBannerFromEvent(m)
+					out.WriteString(s.renderModelBannerPartial(banner))
+					status, _ := m["status"].(string)
+					if activeConvID != "" && (status == "ready" || status == "failed") {
+						if st, err := s.chat.ModelsStateForUI(r.Context(), member, activeConvID); err == nil {
+							out.WriteString(s.renderModelControlsPartial(activeConvID, st))
+						}
+					}
+				}
+				if out.Len() > 0 {
+					writeSSEHTML(w, rc, evt.ID, out.String())
+				}
 
 			case events.TypeParticipantsChanged:
 				var out strings.Builder
@@ -1604,6 +1824,135 @@ func (s *Server) renderStopButtonPartial(convID string, visible bool) string {
 		template.HTMLEscapeString(convID),
 		hiddenAttr,
 	)
+}
+
+func (s *Server) renderModelControlsPartial(convID string, st chat.ModelsState) string {
+	var buf bytes.Buffer
+	_ = s.tmpl.ExecuteTemplate(&buf, "model_controls", buildModelControls(convID, st))
+	return `<hx-partial hx-target="#model-controls" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
+}
+
+func (s *Server) renderModelBannerPartial(banner modelBannerView) string {
+	var buf bytes.Buffer
+	_ = s.tmpl.ExecuteTemplate(&buf, "shared_model_banner", banner)
+	return `<hx-partial hx-target="#shared-model-banner" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
+}
+
+func buildModelControls(convID string, st chat.ModelsState) modelControlsView {
+	v := modelControlsView{
+		ConversationID: convID,
+		ActiveModel:    st.ConversationModel,
+		ActiveLabel:    st.ConversationModelDisplayName,
+		ThinkingLevel:  st.ThinkingLevel,
+	}
+	if v.ActiveModel == "" {
+		v.ActiveModel = st.SharedModel
+	}
+	if v.ActiveLabel == "" {
+		v.ActiveLabel = v.ActiveModel
+	}
+	if v.ThinkingLevel == "" {
+		v.ThinkingLevel = "normal"
+	}
+
+	var matchedShared bool
+	for _, entry := range st.Catalog {
+		switch entry.Kind {
+		case "shared":
+			v.SharedModels = append(v.SharedModels, entry)
+			if strings.EqualFold(entry.Alias, st.SharedModel) || (entry.Preset != "" && strings.EqualFold(entry.Preset, st.LoadedPreset)) {
+				matchedShared = true
+			}
+		case "extension":
+			v.ExtModels = append(v.ExtModels, entry)
+			if v.ExtGroupLabel == "" && entry.Source != "" {
+				v.ExtGroupLabel = entry.Source
+			}
+		default:
+			v.ConvModels = append(v.ConvModels, entry)
+		}
+	}
+	if v.ExtGroupLabel == "" {
+		v.ExtGroupLabel = "Extension models"
+	}
+	if st.SmartProxyConfigured && st.SharedModel != "" && !matchedShared {
+		v.UnlistedShared = st.SharedModel
+	}
+	v.ShowModelPicker = len(st.Catalog) > 0 || v.UnlistedShared != "" || v.ActiveModel != ""
+
+	levels := st.ConversationThinkingLevels
+	if len(levels) == 0 {
+		levels = st.ThinkingLevels
+	}
+	uiOrder := []thinkingOption{
+		{Value: "quick", Label: "Quick"},
+		{Value: "normal", Label: "Normal"},
+		{Value: "deep", Label: "Deep"},
+		{Value: "off", Label: "Off"},
+	}
+	for _, opt := range uiOrder {
+		for _, lvl := range levels {
+			if strings.EqualFold(lvl, opt.Value) {
+				v.ThinkingOptions = append(v.ThinkingOptions, opt)
+				break
+			}
+		}
+	}
+	v.ShowThinking = len(v.ThinkingOptions) > 1
+	return v
+}
+
+func buildModelBannerFromState(st chat.ModelsState) modelBannerView {
+	if !st.Switching {
+		return modelBannerView{Visible: false, Variant: "warning"}
+	}
+	name := st.SwitchingToDisplayName
+	if name == "" {
+		name = st.SwitchingTo
+	}
+	if name == "" {
+		name = st.SharedModelDisplayName
+	}
+	if name == "" {
+		name = "Shared Model"
+	}
+	return modelBannerView{
+		Visible: true,
+		Variant: "warning",
+		Text:    fmt.Sprintf("Loading %s…", name),
+	}
+}
+
+func buildModelBannerFromEvent(data map[string]any) modelBannerView {
+	status, _ := data["status"].(string)
+	displayName, _ := data["display_name"].(string)
+	if displayName == "" {
+		displayName, _ = data["model"].(string)
+	}
+	switch status {
+	case "loading":
+		if displayName == "" {
+			displayName = "Shared Model"
+		}
+		return modelBannerView{
+			Visible: true,
+			Variant: "warning",
+			Text:    fmt.Sprintf("Loading %s…", displayName),
+		}
+	case "failed":
+		errMsg, _ := data["error"].(string)
+		text := fmt.Sprintf("Failed to load %s.", displayName)
+		if errMsg != "" {
+			text = fmt.Sprintf("Failed to load %s: %s", displayName, errMsg)
+		}
+		return modelBannerView{
+			Visible: true,
+			Variant: "danger",
+			Text:    text,
+		}
+	default:
+		return modelBannerView{Visible: false, Variant: "warning"}
+	}
 }
 
 func writeSSEHTML(w http.ResponseWriter, rc *http.ResponseController, id, html string) {

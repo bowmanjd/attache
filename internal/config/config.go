@@ -130,22 +130,51 @@ type TranscriptsConfig struct {
 }
 
 type ModelsConfig struct {
-	SmartProxyURL string              `json:"smart_proxy_url,omitempty"`
-	DefaultShared string              `json:"default_shared,omitempty"`
-	TitleModel    string              `json:"title_model,omitempty"`
-	TitleURL      string              `json:"title_url,omitempty"`
-	Catalog       []ModelCatalogEntry `json:"catalog,omitempty"`
+	SmartProxyURL string                `json:"smart_proxy_url,omitempty"`
+	DefaultShared string                `json:"default_shared,omitempty"`
+	TitleModel    string                `json:"title_model,omitempty"`
+	TitleURL      string                `json:"title_url,omitempty"`
+	Providers     []ModelProviderConfig `json:"providers,omitempty"`
+	Catalog       []ModelCatalogEntry   `json:"catalog,omitempty"`
+}
+
+type ModelProviderConfig struct {
+	ID         string            `json:"id"`
+	Name       string            `json:"name,omitempty"`
+	BaseURL    string            `json:"base_url,omitempty"`
+	APIKey     string            `json:"api_key,omitempty"`
+	API        string            `json:"api,omitempty"`
+	AuthHeader bool              `json:"auth_header,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	Compat     map[string]any    `json:"compat,omitempty"`
 }
 
 type ModelCatalogEntry struct {
-	Alias          string            `json:"alias"`
-	DisplayName    string            `json:"display_name"`
-	Synonyms       []string          `json:"synonyms,omitempty"`
-	Provider       string            `json:"provider"`
-	ModelID        string            `json:"model_id"`
-	Kind           string            `json:"kind"` // "shared" or "conversation"
-	ThinkingMap    map[string]string `json:"thinking_map,omitempty"`
-	SupportsImages *bool             `json:"supports_images,omitempty"`
+	Alias               string            `json:"alias"`
+	DisplayName         string            `json:"display_name"`
+	Synonyms            []string          `json:"synonyms,omitempty"`
+	Provider            string            `json:"provider"`
+	ModelID             string            `json:"model_id"`
+	Preset              string            `json:"preset,omitempty"`
+	Kind                string            `json:"kind"` // "shared" or "conversation"
+	ThinkingMap         map[string]string `json:"thinking_map,omitempty"`
+	ProviderThinkingMap map[string]string `json:"provider_thinking_map,omitempty"`
+	SupportsImages      *bool             `json:"supports_images,omitempty"`
+	Reasoning           *bool             `json:"reasoning,omitempty"`
+	ContextWindow       int               `json:"context_window,omitempty"`
+	MaxTokens           int               `json:"max_tokens,omitempty"`
+	Compat              map[string]any    `json:"compat,omitempty"`
+}
+
+// SmartProxyPreset returns the upstream smart-proxy preset name for a Shared Model entry.
+func (e ModelCatalogEntry) SmartProxyPreset() string {
+	if p := strings.TrimSpace(e.Preset); p != "" {
+		return p
+	}
+	if m := strings.TrimSpace(e.ModelID); m != "" && m != "smart" {
+		return m
+	}
+	return strings.TrimSpace(e.Alias)
 }
 
 type GroupDecisionConfig struct {

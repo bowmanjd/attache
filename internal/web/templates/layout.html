@@ -50,6 +50,7 @@
         <button type="button" class="drawer-toggle" data-drawer-toggle aria-label="Toggle Conversations">Menu</button>
         <h2 id="conversation-title">{{if .Active}}{{.Active.Title}}{{else}}Welcome{{end}}</h2>
         {{if .Active}}
+        {{template "model_controls" .ModelControls}}
         <div class="actions">
           {{template "group_mode_control" .Active}}
           {{template "mute_control" .Active}}
@@ -71,6 +72,7 @@
       </header>
 
       <p id="reconnect-banner" class="banner" data-variant="warning" role="status" hidden>Reconnecting to Attaché…</p>
+      {{template "shared_model_banner" .ModelBanner}}
       {{if .Active}}
         {{template "presence_bar" .PresenceBar}}
         {{template "archived_banner" .Active}}
@@ -104,7 +106,7 @@
           <ol class="sent-history" hidden>
             {{range .SentHistory}}<li>{{.}}</li>{{end}}
           </ol>
-          <form method="post" action="/ui/conversations/{{.Active.ID}}/messages" hx-post="/ui/conversations/{{.Active.ID}}/messages" hx-swap="none">
+          <form method="post" action="/ui/conversations/{{.Active.ID}}/messages" hx-post="/ui/conversations/{{.Active.ID}}/messages" hx-swap="none" hx-status:409="target:#confirm-dialog, swap:innerHTML">
             <ul class="attachment-previews" aria-label="Attached images" hidden></ul>
             <textarea name="body" placeholder="Message Atty, @mention, or type / for commands…" rows="2"></textarea>
             <input type="file" accept="image/*" multiple hidden data-upload="files">
@@ -151,6 +153,7 @@
           </div>
         </form>
       </dialog>
+      <dialog id="confirm-dialog" class="modal" aria-live="polite"></dialog>
       {{else}}
       <section class="empty-state">
         <h2>Start a Conversation with Atty</h2>

@@ -223,11 +223,31 @@ document.addEventListener("visibilitychange", () => {
   sendPresence(visible);
   if (visible) clearReadNotifications();
 });
-document.addEventListener("htmx:sse:error", () => { if (banner) banner.hidden = false; });
-document.addEventListener("htmx:sse:close", () => { if (banner) banner.hidden = false; });
-document.addEventListener("htmx:sse:after:connection", () => { if (banner) banner.hidden = true; });
+document.addEventListener("htmx:sse:error", () => {
+  if (banner) banner.hidden = false;
+});
+
+document.addEventListener("htmx:sse:close", () => {
+  if (banner) banner.hidden = false;
+});
+
+document.addEventListener("htmx:sse:after:connection", () => {
+  if (banner) banner.hidden = true;
+});
+
+document.addEventListener("htmx:after:swap", (e) => {
+  const dlg = e.target?.tagName === "DIALOG" ? e.target : e.detail?.target?.tagName === "DIALOG" ? e.detail.target : null;
+  if (dlg && !dlg.open && dlg.innerHTML.trim() !== "" && typeof dlg.showModal === "function") {
+    dlg.showModal();
+  }
+});
+
 document.addEventListener("htmx:after:request", (e) => {
-  e.target?.closest?.("form[data-dialog-close-on-submit]")?.closest("dialog")?.close();
+  const status = e.detail?.ctx?.response?.status ?? 200;
+  const form = e.target?.closest?.("form[data-dialog-close-on-submit]");
+  if (form && status >= 200 && status < 400) {
+    form.closest("dialog")?.close();
+  }
 });
 
 document.addEventListener("click", async (e) => {

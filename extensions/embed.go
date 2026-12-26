@@ -18,13 +18,14 @@ type Options struct {
 }
 
 // Materialize writes enabled embedded TypeScript extensions into dir and returns
-// their on-disk paths in load order (attache-secret-guard.ts is always first).
+// their on-disk paths in load order (attache-secret-guard.ts is always first,
+// followed by attache-models.ts).
 func Materialize(dir string, opts Options) ([]string, error) {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, fmt.Errorf("create runtime extensions dir: %w", err)
 	}
 
-	names := []string{"attache-secret-guard.ts"}
+	names := []string{"attache-secret-guard.ts", "attache-models.ts"}
 	if opts.WebSearchEnabled {
 		names = append(names, "attache-web-search.ts")
 	}
