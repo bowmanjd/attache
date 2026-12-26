@@ -1,0 +1,375 @@
+package voice
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultAnnounceTimeout = 300 * time.Second
+	defaultBusyRetryDelay  = 2 * time.Second
+	defaultMaxBusyRetries  = 2
+	maxQueuedPerSatellite  = 64
+)
+
+type AnnouncerConfig struct {
+	HomeAssistantURL   string
+	DefaultSatelliteID string
+	ProxyURL           string
+	ProxyTokenFile     string
+	CABundleFile       string
+	RequestTimeout     time.Duration
+	BusyRetryDelay     time.Duration
+	MaxBusyRetries     int
+	HTTPClient         *http.Client
+}
+
+type satelliteQueue struct {
+	mu    sync.Mutex
+	items []string
+	wake  chan struct{}
+}
+
+// Announcer serializes blocking Home Assistant assist_satellite/announce calls
+// through one FIFO worker goroutine per satellite_id and optional oblivigate proxy.
+type Announcer struct {
+	baseURL        string
+	defaultSatID   string
+	proxyURL       *url.URL
+	proxyTokenFile string
+	requestTimeout time.Duration
+	busyRetryDelay time.Duration
+	maxBusyRetries int
+
+	client    *http.Client
+	transport *http.Transport
+
+	tokenMu    sync.RWMutex
+	proxyToken string
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	mu     sync.Mutex
+	closed bool
+	queues map[string]*satelliteQueue
+}
+
+func NewAnnouncer(cfg AnnouncerConfig) *Announcer {
+	reqTimeout := cfg.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = defaultAnnounceTimeout
+	}
+	busyDelay := cfg.BusyRetryDelay
+	if busyDelay <= 0 {
+		busyDelay = defaultBusyRetryDelay
+	}
+	maxRetries := cfg.MaxBusyRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	} else if maxRetries == 0 {
+		maxRetries = defaultMaxBusyRetries
+	}
+
+	var parsedProxy *url.URL
+	if raw := strings.TrimSpace(cfg.ProxyURL); raw != "" {
+		if u, err := url.Parse(raw); err == nil {
+			parsedProxy = u
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	a := &Announcer{
+		baseURL:        strings.TrimRight(strings.TrimSpace(cfg.HomeAssistantURL), "/"),
+		defaultSatID:   strings.TrimSpace(cfg.DefaultSatelliteID),
+		proxyURL:       parsedProxy,
+		proxyTokenFile: strings.TrimSpace(cfg.ProxyTokenFile),
+		requestTimeout: reqTimeout,
+		busyRetryDelay: busyDelay,
+		maxBusyRetries: maxRetries,
+		ctx:            ctx,
+		cancel:         cancel,
+		queues:         make(map[string]*satelliteQueue),
+	}
+
+	if a.proxyTokenFile != "" {
+		a.reloadProxyToken()
+	}
+
+	if cfg.HTTPClient != nil {
+		a.client = cfg.HTTPClient
+	} else {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		if a.proxyURL != nil {
+			tr.Proxy = func(_ *http.Request) (*url.URL, error) {
+				return a.proxyURLWithToken(), nil
+			}
+		}
+		if caPath := strings.TrimSpace(cfg.CABundleFile); caPath != "" {
+			if pemBytes, err := os.ReadFile(caPath); err == nil && len(pemBytes) > 0 {
+				pool, err := x509.SystemCertPool()
+				if err != nil || pool == nil {
+					pool = x509.NewCertPool()
+				}
+				if pool.AppendCertsFromPEM(pemBytes) {
+					tr.TLSClientConfig = &tls.Config{
+						MinVersion: tls.VersionTLS12,
+						RootCAs:    pool,
+					}
+				}
+			}
+		}
+		a.transport = tr
+		a.client = &http.Client{
+			Transport: tr,
+			Timeout:   reqTimeout,
+		}
+	}
+
+	return a
+}
+
+// DefaultSatelliteID returns the configured fallback satellite entity ID.
+func (a *Announcer) DefaultSatelliteID() string {
+	if a == nil {
+		return ""
+	}
+	return a.defaultSatID
+}
+
+// Announce enqueues a spoken announcement for satelliteID on its dedicated FIFO worker.
+func (a *Announcer) Announce(satelliteID, message string) {
+	if a == nil || a.baseURL == "" {
+		return
+	}
+	satID := strings.TrimSpace(satelliteID)
+	if satID == "" {
+		satID = a.defaultSatID
+	}
+	msg := strings.TrimSpace(message)
+	if satID == "" || msg == "" {
+		return
+	}
+
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
+	q, ok := a.queues[satID]
+	if !ok {
+		q = &satelliteQueue{
+			wake: make(chan struct{}, 1),
+		}
+		a.queues[satID] = q
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.runSatelliteWorker(satID, q)
+		}()
+	}
+	a.mu.Unlock()
+
+	q.mu.Lock()
+	if len(q.items) >= maxQueuedPerSatellite {
+		q.items = q.items[1:]
+	}
+	q.items = append(q.items, msg)
+	q.mu.Unlock()
+
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Close cancels pending/in-flight announcements and waits for all satellite workers to stop.
+func (a *Announcer) Close() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.closed = true
+	a.mu.Unlock()
+
+	a.cancel()
+	a.wg.Wait()
+	if a.transport != nil {
+		a.transport.CloseIdleConnections()
+	}
+}
+
+// CallService posts a Home Assistant REST service action without ?return_response,
+// reloading the oblivigate token file once on HTTP 401/407.
+func (a *Announcer) CallService(ctx context.Context, domain, service string, payload map[string]any) error {
+	if a == nil || a.baseURL == "" {
+		return errors.New("home assistant url is not configured")
+	}
+	endpoint := fmt.Sprintf("%s/api/services/%s/%s", a.baseURL, strings.TrimSpace(domain), strings.TrimSpace(service))
+	_, err := a.postJSONWithAuthRetry(ctx, endpoint, payload)
+	return err
+}
+
+func (a *Announcer) runSatelliteWorker(satID string, q *satelliteQueue) {
+	for {
+		var next string
+		q.mu.Lock()
+		if len(q.items) > 0 {
+			next = q.items[0]
+			q.items = q.items[1:]
+		}
+		q.mu.Unlock()
+
+		if next != "" {
+			if err := a.sendAnnouncement(a.ctx, satID, next); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Warn("voice announcement failed", "satellite_id", satID, "error", err)
+			}
+			continue
+		}
+
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-q.wake:
+		}
+	}
+}
+
+func (a *Announcer) sendAnnouncement(ctx context.Context, satID, message string) error {
+	endpoint := a.baseURL + "/api/services/assist_satellite/announce"
+	payload := map[string]any{
+		"entity_id":   satID,
+		"message":     message,
+		"preannounce": true,
+	}
+
+	for attempt := 0; attempt <= a.maxBusyRetries; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		statusCode, err := a.postJSONWithAuthRetry(ctx, endpoint, payload)
+		if err == nil {
+			return nil
+		}
+		if statusCode == http.StatusInternalServerError && attempt < a.maxBusyRetries {
+			timer := time.NewTimer(a.busyRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+				continue
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func (a *Announcer) postJSONWithAuthRetry(ctx context.Context, endpoint string, payload map[string]any) (int, error) {
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return 0, fmt.Errorf("marshal ha service payload: %w", err)
+	}
+
+	if a.proxyTokenFile != "" && a.currentProxyToken() == "" {
+		a.reloadProxyToken()
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		reqCtx, cancel := context.WithTimeout(ctx, a.requestTimeout)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+		if err != nil {
+			cancel()
+			return 0, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := a.client.Do(req)
+		if err != nil {
+			cancel()
+			if attempt == 0 && a.proxyTokenFile != "" && isProxyAuthError(err) {
+				a.reloadProxyToken()
+				continue
+			}
+			return 0, err
+		}
+
+		statusCode := resp.StatusCode
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		cancel()
+
+		if (statusCode == http.StatusUnauthorized || statusCode == http.StatusProxyAuthRequired) && attempt == 0 && a.proxyTokenFile != "" {
+			a.reloadProxyToken()
+			continue
+		}
+		if statusCode >= 200 && statusCode < 300 {
+			return statusCode, nil
+		}
+		return statusCode, fmt.Errorf("home assistant HTTP %d: %s", statusCode, strings.TrimSpace(string(respBody)))
+	}
+	return 0, errors.New("home assistant request exhausted auth retries")
+}
+
+func (a *Announcer) currentProxyToken() string {
+	a.tokenMu.RLock()
+	defer a.tokenMu.RUnlock()
+	return a.proxyToken
+}
+
+func (a *Announcer) reloadProxyToken() {
+	if a.proxyTokenFile == "" {
+		return
+	}
+	raw, err := os.ReadFile(a.proxyTokenFile)
+	if err != nil {
+		return
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return
+	}
+	a.tokenMu.Lock()
+	a.proxyToken = trimmed
+	a.tokenMu.Unlock()
+	if a.transport != nil {
+		a.transport.CloseIdleConnections()
+	}
+}
+
+func (a *Announcer) proxyURLWithToken() *url.URL {
+	if a.proxyURL == nil {
+		return nil
+	}
+	cp := *a.proxyURL
+	if tok := a.currentProxyToken(); tok != "" {
+		cp.User = url.UserPassword("attache", tok)
+	}
+	return &cp
+}
+
+func isProxyAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "proxy authentication required") ||
+		strings.Contains(msg, "407") ||
+		strings.Contains(msg, "unauthorized") ||
+		strings.Contains(msg, "401")
+}

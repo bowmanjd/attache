@@ -19,6 +19,7 @@ import (
 	"github.com/bowmanjd/attache/internal/models"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
+	"github.com/bowmanjd/attache/internal/voice"
 )
 
 type contextKey string
@@ -37,6 +38,7 @@ type Options struct {
 	Chat           *chat.Service
 	Hub            *events.Hub
 	Push           *push.Service
+	Voice          *voice.Service
 	AgentCallbacks AgentCallbackTracker
 }
 
@@ -45,6 +47,7 @@ type Server struct {
 	chat           *chat.Service
 	hub            *events.Hub
 	push           *push.Service
+	voice          *voice.Service
 	agentCallbacks AgentCallbackTracker
 }
 
@@ -65,6 +68,7 @@ func New(opts Options) *Server {
 		chat:           opts.Chat,
 		hub:            opts.Hub,
 		push:           pushSvc,
+		voice:          opts.Voice,
 		agentCallbacks: opts.AgentCallbacks,
 	}
 }
@@ -106,6 +110,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/attachments", s.handleUploadAttachment)
 	mux.HandleFunc("GET /api/v1/conversations/{id}/attachments/{att_id}", s.handleGetAttachment)
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
+	s.registerVoiceRoutes(mux)
 	s.registerInternalAgentRoutes(mux)
 }
 

@@ -58,6 +58,7 @@ type SubscribeOptions struct {
 	Platform               string // non-empty for bridge subscribers; restricts stream strictly to linked Conversations
 	Mode                   string // "" or "final" (suppresses answer_delta)
 	LastEventID            string
+	Internal               bool // internal gateway subscribers bypass member participant filtering
 }
 
 type Subscription struct {
@@ -309,6 +310,12 @@ func (h *Hub) replayLocked(sub *subscriber, lastEventID string) (events []Event,
 func matchesSubscriber(sub *subscriber, evt Event) bool {
 	if sub.opts.Mode == "final" && evt.Type == TypeAnswerDelta {
 		return false
+	}
+	if sub.opts.Internal {
+		if sub.opts.ConversationID != "" {
+			return evt.ConversationID == sub.opts.ConversationID
+		}
+		return true
 	}
 	if sub.opts.Platform != "" {
 		if sub.opts.ConversationID != "" && evt.ConversationID != sub.opts.ConversationID {
