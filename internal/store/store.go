@@ -18,8 +18,11 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("not found")
-	ErrConflict = errors.New("conflict")
+	ErrNotFound                = errors.New("not found")
+	ErrConflict                = errors.New("conflict")
+	ErrAttachmentNotFound      = errors.New("attachment not found")
+	ErrAttachmentForbidden     = errors.New("attachment belongs to another member")
+	ErrAttachmentAlreadyLinked = errors.New("attachment is already linked to a message")
 )
 
 // Store manages Attaché operational state in SQLite WAL mode.
@@ -46,20 +49,40 @@ type Conversation struct {
 	LastMessagePreview string   `json:"last_message_preview,omitempty"`
 }
 
+type Attachment struct {
+	ID             string  `json:"id"`
+	ConversationID *string `json:"conversation_id,omitempty"`
+	MessageID      *int64  `json:"message_id,omitempty"`
+	UploadedBy     string  `json:"uploaded_by,omitempty"`
+	MimeType       string  `json:"mime_type"`
+	SizeBytes      int64   `json:"size_bytes"`
+	StoragePath    string  `json:"-"`
+	CreatedAt      string  `json:"created_at,omitempty"`
+}
+
+type CreateAttachmentParams struct {
+	ID          string
+	UploadedBy  string
+	MimeType    string
+	SizeBytes   int64
+	StoragePath string
+}
+
 type Message struct {
-	ID                   int64   `json:"id"`
-	ConversationID       string  `json:"conversation_id"`
-	SenderKind           string  `json:"sender_kind"`
-	SenderID             *string `json:"sender_id,omitempty"`
-	SenderDisplayName    string  `json:"sender_display_name"`
-	BodyMarkdown         string  `json:"body_markdown"`
-	ToolSummaryJSON      *string `json:"tool_summary_json,omitempty"`
-	EventKind            *string `json:"event_kind,omitempty"`
-	SentToAgent          bool    `json:"sent_to_agent"`
-	SourcePlatform       *string `json:"source_platform,omitempty"`
-	SourceExternalUserID *string `json:"source_external_user_id,omitempty"`
-	SourceMessageID      *string `json:"source_message_id,omitempty"`
-	CreatedAt            string  `json:"created_at"`
+	ID                   int64        `json:"id"`
+	ConversationID       string       `json:"conversation_id"`
+	SenderKind           string       `json:"sender_kind"`
+	SenderID             *string      `json:"sender_id,omitempty"`
+	SenderDisplayName    string       `json:"sender_display_name"`
+	BodyMarkdown         string       `json:"body_markdown"`
+	ToolSummaryJSON      *string      `json:"tool_summary_json,omitempty"`
+	EventKind            *string      `json:"event_kind,omitempty"`
+	SentToAgent          bool         `json:"sent_to_agent"`
+	SourcePlatform       *string      `json:"source_platform,omitempty"`
+	SourceExternalUserID *string      `json:"source_external_user_id,omitempty"`
+	SourceMessageID      *string      `json:"source_message_id,omitempty"`
+	Attachments          []Attachment `json:"attachments,omitempty"`
+	CreatedAt            string       `json:"created_at"`
 }
 
 type CreateConversationParams struct {
@@ -92,6 +115,8 @@ type CreateMessageParams struct {
 	SourcePlatform       string
 	SourceExternalUserID string
 	SourceMessageID      string
+	AttachmentIDs        []string
+	ExpectedUploader     string
 }
 
 type MessageListOptions struct {
@@ -150,6 +175,10 @@ func (s *Store) DB() *sql.DB {
 
 func NowRFC3339() string {
 	return time.Now().UTC().Format(time.RFC3339)
+}
+
+func NowRFC3339Nano() string {
+	return time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z")
 }
 
 func NewID(prefix string) string {
@@ -443,6 +472,111 @@ func (s *Store) SetConversationArchived(ctx context.Context, conversationID stri
 	return nil
 }
 
+func (s *Store) CreateAttachment(ctx context.Context, p CreateAttachmentParams) (Attachment, error) {
+	id := p.ID
+	if id == "" {
+		id = NewID("att")
+	}
+	now := NowRFC3339Nano()
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO attachments (
+			id, uploaded_by, mime_type, size_bytes, storage_path, created_at
+		) VALUES (?, ?, ?, ?, ?, ?)`,
+		id, p.UploadedBy, p.MimeType, p.SizeBytes, p.StoragePath, now,
+	)
+	if err != nil {
+		return Attachment{}, fmt.Errorf("insert attachment: %w", err)
+	}
+	return s.GetAttachment(ctx, id)
+}
+
+func (s *Store) GetAttachment(ctx context.Context, id string) (Attachment, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, conversation_id, message_id, uploaded_by, mime_type, size_bytes, storage_path, created_at
+		FROM attachments
+		WHERE id = ?`, id)
+	att, err := scanAttachment(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Attachment{}, ErrNotFound
+	}
+	return att, err
+}
+
+func scanAttachment(r rowScanner) (Attachment, error) {
+	var a Attachment
+	var convID sql.NullString
+	var msgID sql.NullInt64
+	err := r.Scan(
+		&a.ID, &convID, &msgID, &a.UploadedBy, &a.MimeType, &a.SizeBytes, &a.StoragePath, &a.CreatedAt,
+	)
+	if err != nil {
+		return Attachment{}, err
+	}
+	if convID.Valid {
+		a.ConversationID = &convID.String
+	}
+	if msgID.Valid {
+		a.MessageID = &msgID.Int64
+	}
+	return a, nil
+}
+
+// DeleteOrphanAttachments atomically deletes unattached attachment rows older
+// than olderThan and returns them so the caller can remove their on-disk files.
+func (s *Store) DeleteOrphanAttachments(ctx context.Context, olderThan time.Time) ([]Attachment, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, conversation_id, message_id, uploaded_by, mime_type, size_bytes, storage_path, created_at
+		FROM attachments
+		WHERE message_id IS NULL`)
+	if err != nil {
+		return nil, err
+	}
+
+	var candidates []Attachment
+	for rows.Next() {
+		att, err := scanAttachment(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		createdAt, err := time.Parse(time.RFC3339Nano, att.CreatedAt)
+		if err != nil {
+			continue
+		}
+		if createdAt.Before(olderThan.UTC()) {
+			candidates = append(candidates, att)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	var deleted []Attachment
+	for _, att := range candidates {
+		res, err := tx.ExecContext(ctx, `DELETE FROM attachments WHERE id = ? AND message_id IS NULL`, att.ID)
+		if err != nil {
+			return nil, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			deleted = append(deleted, att)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return deleted, nil
+}
+
 func (s *Store) ListConversationAttachmentPaths(ctx context.Context, conversationID string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT storage_path FROM attachments
@@ -497,11 +631,32 @@ func (s *Store) CreateMessage(ctx context.Context, p CreateMessageParams) (Messa
 		sentInt = 1
 	}
 
+	attIDs := dedupeStrings(p.AttachmentIDs)
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Message{}, err
 	}
 	defer tx.Rollback()
+
+	for _, attID := range attIDs {
+		var uploadedBy string
+		var msgID sql.NullInt64
+		err := tx.QueryRowContext(ctx, `
+			SELECT uploaded_by, message_id FROM attachments WHERE id = ?`, attID).Scan(&uploadedBy, &msgID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return Message{}, fmt.Errorf("%w: %s", ErrAttachmentNotFound, attID)
+		}
+		if err != nil {
+			return Message{}, fmt.Errorf("check attachment %s: %w", attID, err)
+		}
+		if p.ExpectedUploader != "" && uploadedBy != p.ExpectedUploader {
+			return Message{}, fmt.Errorf("%w: %s", ErrAttachmentForbidden, attID)
+		}
+		if msgID.Valid {
+			return Message{}, fmt.Errorf("%w: %s", ErrAttachmentAlreadyLinked, attID)
+		}
+	}
 
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO messages (
@@ -519,6 +674,22 @@ func (s *Store) CreateMessage(ctx context.Context, p CreateMessageParams) (Messa
 	msgID, err := res.LastInsertId()
 	if err != nil {
 		return Message{}, err
+	}
+
+	for _, attID := range attIDs {
+		upd, err := tx.ExecContext(ctx, `
+			UPDATE attachments
+			SET conversation_id = ?, message_id = ?
+			WHERE id = ? AND message_id IS NULL`,
+			p.ConversationID, msgID, attID,
+		)
+		if err != nil {
+			return Message{}, fmt.Errorf("link attachment %s: %w", attID, err)
+		}
+		n, _ := upd.RowsAffected()
+		if n != 1 {
+			return Message{}, fmt.Errorf("%w: %s", ErrAttachmentAlreadyLinked, attID)
+		}
 	}
 
 	// Any new message updates updated_at and automatically unarchives the Conversation.
@@ -546,7 +717,15 @@ func (s *Store) GetMessage(ctx context.Context, id int64) (Message, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return Message{}, ErrNotFound
 	}
-	return msg, err
+	if err != nil {
+		return Message{}, err
+	}
+	atts, err := s.listAttachmentsByMessageIDs(ctx, []int64{msg.ID})
+	if err != nil {
+		return Message{}, err
+	}
+	msg.Attachments = atts[msg.ID]
+	return msg, nil
 }
 
 func (s *Store) ListMessages(ctx context.Context, conversationID string, opts MessageListOptions) ([]Message, error) {
@@ -635,6 +814,9 @@ func (s *Store) ListMessagesPage(ctx context.Context, conversationID string, opt
 			msgs[i], msgs[j] = msgs[j], msgs[i]
 		}
 	}
+	if err := s.populateMessageAttachments(ctx, msgs); err != nil {
+		return MessagePage{}, err
+	}
 	return MessagePage{
 		Messages: msgs,
 		HasMore:  hasMore,
@@ -662,7 +844,87 @@ func (s *Store) ListAllMessages(ctx context.Context, conversationID string) ([]M
 		}
 		msgs = append(msgs, msg)
 	}
-	return msgs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.populateMessageAttachments(ctx, msgs); err != nil {
+		return nil, err
+	}
+	return msgs, nil
+}
+
+func (s *Store) populateMessageAttachments(ctx context.Context, msgs []Message) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	ids := make([]int64, len(msgs))
+	for i, m := range msgs {
+		ids[i] = m.ID
+	}
+	byMsg, err := s.listAttachmentsByMessageIDs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for i := range msgs {
+		if atts := byMsg[msgs[i].ID]; len(atts) > 0 {
+			msgs[i].Attachments = atts
+		}
+	}
+	return nil
+}
+
+func (s *Store) listAttachmentsByMessageIDs(ctx context.Context, msgIDs []int64) (map[int64][]Attachment, error) {
+	result := make(map[int64][]Attachment)
+	if len(msgIDs) == 0 {
+		return result, nil
+	}
+	placeholders := make([]string, len(msgIDs))
+	args := make([]any, len(msgIDs))
+	for i, id := range msgIDs {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	query := `
+		SELECT id, conversation_id, message_id, uploaded_by, mime_type, size_bytes, storage_path, created_at
+		FROM attachments
+		WHERE message_id IN (` + strings.Join(placeholders, ",") + `)
+		ORDER BY created_at ASC, id ASC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		att, err := scanAttachment(rows)
+		if err != nil {
+			return nil, err
+		}
+		if att.MessageID != nil {
+			result[*att.MessageID] = append(result[*att.MessageID], att)
+		}
+	}
+	return result, rows.Err()
+}
+
+func dedupeStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 func (s *Store) CountMessages(ctx context.Context, conversationID string) (int, error) {

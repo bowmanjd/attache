@@ -20,7 +20,8 @@ func TestLoadAppliesDefaultsAndExpandsMemberPaths(t *testing.T) {
 		},
 		"pi": {
 			"binary": "/usr/bin/pi",
-			"idle_timeout": "20m"
+			"idle_timeout": "20m",
+			"extra_slash_commands": ["/export", "summary"]
 		}
 	}`
 	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
@@ -37,6 +38,10 @@ func TestLoadAppliesDefaultsAndExpandsMemberPaths(t *testing.T) {
 	}
 	if cfg.Pi.IdleTimeout.Duration != 20*time.Minute {
 		t.Errorf("IdleTimeout = %v, want 20m", cfg.Pi.IdleTimeout.Duration)
+	}
+	extra := cfg.Pi.AllExtraSlashCommands()
+	if len(extra) != 2 || extra[0] != "/export" || extra[1] != "summary" {
+		t.Errorf("AllExtraSlashCommands() = %v, want [/export summary]", extra)
 	}
 	if got := config.ExpandMemberPath(cfg.Members.AgentDirTemplate, "alice"); got != "/var/lib/attache/members/alice/pi-agent" {
 		t.Errorf("ExpandMemberPath = %q, want /var/lib/attache/members/alice/pi-agent", got)
