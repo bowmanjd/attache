@@ -3,12 +3,110 @@
 <li>
   <a href="/c/{{.ID}}"{{if eq .ID $.ActiveID}} aria-current="page"{{end}}>
     <span>{{.Title}}</span>
+    {{if gt .UnreadCount 0}}<small class="badge" data-variant="unread">{{.UnreadCount}}</small>{{end}}
+    {{if eq .Owner "household"}}<small>Household</small>{{end}}
     {{if .ArchivedAt}}<small>Archived</small>{{end}}
   </a>
 </li>
 {{else}}
 <li class="empty-note">No matching Conversations.</li>
 {{end}}
+{{end}}
+
+{{define "presence_bar"}}
+<p id="presence-bar" class="presence" role="status"{{if not .Others}} hidden{{end}}>Viewing: {{.OthersText}}</p>
+{{end}}
+
+{{define "group_mode_control"}}
+{{if or (ge (len .Participants) 2) (eq .Owner "household")}}
+<form id="group-mode-control" method="post" action="/ui/conversations/{{.ID}}/group-reply-mode" hx-post="/ui/conversations/{{.ID}}/group-reply-mode" hx-swap="none">
+  {{if eq .GroupReplyMode "mentions_only"}}
+  <input type="hidden" name="group_reply_mode" value="auto">
+  <button type="submit" title="Atty replies only when mentioned">Mentions only</button>
+  {{else}}
+  <input type="hidden" name="group_reply_mode" value="mentions_only">
+  <button type="submit" title="Atty joins automatically when addressed">Auto-join</button>
+  {{end}}
+</form>
+{{else}}
+<span id="group-mode-control" hidden></span>
+{{end}}
+{{end}}
+
+{{define "mention_menu"}}
+<ul id="mention-menu" class="mention-menu" role="listbox" aria-label="Mentions" hidden>
+  {{range .}}
+  <li>
+    <button type="button" data-mention="{{.Handle}}">
+      <span>{{.Handle}}</span>
+      <span>{{.DisplayName}}</span>
+    </button>
+  </li>
+  {{end}}
+</ul>
+{{end}}
+
+{{define "participants_panel"}}
+<div id="participants-panel" class="participants-panel">
+  <h3 id="participants-dialog-title">Participants</h3>
+  {{if .Error}}
+  <p class="banner" data-variant="danger" role="alert">{{.Error}}</p>
+  {{end}}
+  {{if .IsHousehold}}
+  <p>This is a household Conversation shared with all Members. Any Member can manage its settings.</p>
+  {{end}}
+  <ul class="participant-list">
+    {{range .Members}}
+    <li>
+      <span>{{.DisplayName}}{{if .IsOwner}} (Owner){{end}}</span>
+      {{if and $.CanManage (not .IsOwner)}}
+      <form method="post" action="/ui/conversations/{{$.ConversationID}}/participants/{{.Name}}/remove" hx-post="/ui/conversations/{{$.ConversationID}}/participants/{{.Name}}/remove" hx-swap="none">
+        <button type="submit" data-variant="danger">Remove</button>
+      </form>
+      {{end}}
+    </li>
+    {{end}}
+  </ul>
+  {{if .CanManage}}
+  <form method="post" action="/ui/conversations/{{.ConversationID}}/participants" hx-post="/ui/conversations/{{.ConversationID}}/participants" hx-swap="none">
+    <p class="notice" data-variant="warning">Newly added Participants will see the entire Conversation history.</p>
+    {{if .AvailableMembers}}
+    <label>
+      <span>Add Member</span>
+      <select name="member" required>
+        {{range .AvailableMembers}}
+        <option value="{{.Name}}">{{.DisplayName}}</option>
+        {{end}}
+      </select>
+    </label>
+    <div class="toolbar">
+      <button type="button" data-dialog-close>Close</button>
+      <button type="submit" data-variant="primary">Add Participant</button>
+    </div>
+    {{else}}
+    <label>
+      <span>Add Member</span>
+      <input type="text" name="member" placeholder="Member name" required>
+    </label>
+    <div class="toolbar">
+      <button type="button" data-dialog-close>Close</button>
+      <button type="submit" data-variant="primary">Add Participant</button>
+    </div>
+    {{end}}
+  </form>
+  {{else if .CanLeave}}
+  <div class="toolbar">
+    <button type="button" data-dialog-close>Close</button>
+    <form method="post" action="/ui/conversations/{{.ConversationID}}/leave" hx-post="/ui/conversations/{{.ConversationID}}/leave" hx-swap="none">
+      <button type="submit" data-variant="danger">Leave Conversation</button>
+    </form>
+  </div>
+  {{else}}
+  <div class="toolbar">
+    <button type="button" data-dialog-close>Close</button>
+  </div>
+  {{end}}
+</div>
 {{end}}
 
 {{define "slash_menu_items"}}
@@ -21,7 +119,6 @@
 </li>
 {{end}}
 {{end}}
-
 {{define "archive_control"}}
 <form id="archive-control" method="post" action="/ui/conversations/{{.ID}}/archive" hx-post="/ui/conversations/{{.ID}}/archive" hx-swap="none">
   {{if .ArchivedAt}}

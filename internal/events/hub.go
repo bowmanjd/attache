@@ -4,12 +4,18 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
+
+var ErrStreamNotFound = errors.New("stream not found")
+
+const DefaultPresenceGrace = 10 * time.Second
 
 // All 14 Attaché SSE event types.
 const (
@@ -45,10 +51,13 @@ type Event struct {
 }
 
 type SubscribeOptions struct {
-	ConversationID string
-	Platform       string // non-empty for bridge subscribers; restricts stream strictly to linked Conversations
-	Mode           string // "" or "final" (suppresses answer_delta)
-	LastEventID    string
+	ConversationID         string
+	PresenceConversationID string
+	PushSubscriptionID     string
+	Visible                bool
+	Platform               string // non-empty for bridge subscribers; restricts stream strictly to linked Conversations
+	Mode                   string // "" or "final" (suppresses answer_delta)
+	LastEventID            string
 }
 
 type Subscription struct {
@@ -64,20 +73,32 @@ func (s *Subscription) Close() {
 }
 
 type subscriber struct {
-	id       string
-	memberID string
-	opts     SubscribeOptions
-	ch       chan Event
-	closed   bool
+	id                 string
+	memberID           string
+	opts               SubscribeOptions
+	activeConvID       string
+	visible            bool
+	pushSubscriptionID string
+	ch                 chan Event
+	closed             bool
+}
+
+type presenceKey struct {
+	memberID       string
+	conversationID string
 }
 
 type Hub struct {
-	mu          sync.Mutex
-	bootID      string
-	nextSeq     uint64
-	ringCap     int
-	ring        []Event
-	subscribers map[string]*subscriber
+	mu                 sync.Mutex
+	bootID             string
+	nextSeq            uint64
+	ringCap            int
+	ring               []Event
+	subscribers        map[string]*subscriber
+	presenceGrace      time.Duration
+	participantsLookup func(conversationID string) []string
+	graceTimers        map[presenceKey]*time.Timer
+	closed             bool
 }
 
 func NewHub(ringCapacity int) *Hub {
@@ -85,10 +106,12 @@ func NewHub(ringCapacity int) *Hub {
 		ringCapacity = defaultRingCapacity
 	}
 	return &Hub{
-		bootID:      randomHex(6),
-		ringCap:     ringCapacity,
-		ring:        make([]Event, 0, ringCapacity),
-		subscribers: make(map[string]*subscriber),
+		bootID:        randomHex(6),
+		ringCap:       ringCapacity,
+		ring:          make([]Event, 0, ringCapacity),
+		subscribers:   make(map[string]*subscriber),
+		presenceGrace: DefaultPresenceGrace,
+		graceTimers:   make(map[presenceKey]*time.Timer),
 	}
 }
 
@@ -144,14 +167,23 @@ func (h *Hub) Publish(evt Event) Event {
 func (h *Hub) Subscribe(ctx context.Context, memberID string, opts SubscribeOptions) *Subscription {
 	streamID := "stream_" + randomHex(8)
 	ch := make(chan Event, subscriberBufferSize)
+	presConvID := strings.TrimSpace(opts.PresenceConversationID)
 	sub := &subscriber{
-		id:       streamID,
-		memberID: memberID,
-		opts:     opts,
-		ch:       ch,
+		id:                 streamID,
+		memberID:           memberID,
+		opts:               opts,
+		activeConvID:       presConvID,
+		visible:            opts.Visible && presConvID != "",
+		pushSubscriptionID: strings.TrimSpace(opts.PushSubscriptionID),
+		ch:                 ch,
 	}
 
 	h.mu.Lock()
+	var prevPresent []string
+	if memberID != "" && sub.visible && sub.activeConvID != "" {
+		prevPresent = h.presentMembersLocked(sub.activeConvID)
+	}
+
 	var initial []Event
 	if strings.TrimSpace(opts.LastEventID) != "" {
 		replay, needResync, reason := h.replayLocked(sub, opts.LastEventID)
@@ -166,6 +198,14 @@ func (h *Hub) Subscribe(ctx context.Context, memberID string, opts SubscribeOpti
 		}
 	}
 	h.subscribers[streamID] = sub
+	var presenceNotifyConv string
+	if memberID != "" && sub.visible && sub.activeConvID != "" {
+		h.cancelGraceLocked(memberID, sub.activeConvID)
+		afterPresent := h.presentMembersLocked(sub.activeConvID)
+		if !slices.Equal(prevPresent, afterPresent) {
+			presenceNotifyConv = sub.activeConvID
+		}
+	}
 	for _, e := range initial {
 		select {
 		case ch <- e:
@@ -182,16 +222,36 @@ func (h *Hub) Subscribe(ctx context.Context, memberID string, opts SubscribeOpti
 	}
 	h.mu.Unlock()
 
+	if presenceNotifyConv != "" {
+		h.publishPresenceChanged(presenceNotifyConv)
+	}
+
 	var once sync.Once
 	closeFn := func() {
 		once.Do(func() {
+			var notifyImmediately string
 			h.mu.Lock()
 			if s, ok := h.subscribers[streamID]; ok {
+				wasVisible := s.visible
+				convID := s.activeConvID
+				mid := s.memberID
 				s.closed = true
 				delete(h.subscribers, streamID)
 				close(s.ch)
+
+				if wasVisible && convID != "" && mid != "" && !h.hasLiveVisibleStreamLocked(mid, convID) {
+					if h.presenceGrace <= 0 || h.closed {
+						notifyImmediately = convID
+					} else {
+						h.startGraceLocked(mid, convID)
+					}
+				}
 			}
 			h.mu.Unlock()
+
+			if notifyImmediately != "" {
+				h.publishPresenceChanged(notifyImmediately)
+			}
 		})
 	}
 
