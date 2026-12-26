@@ -798,6 +798,160 @@ attache-composer {
   display: none;
 }
 
+.workspace-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-block-size: 0;
+  min-inline-size: 0;
+
+  &:has(> .browser-panel:not([hidden])) {
+    grid-template-columns: minmax(0, 1fr) minmax(20rem, 45%);
+  }
+}
+
+.chat-pane {
+  display: flex;
+  flex-direction: column;
+  min-block-size: 0;
+  min-inline-size: 0;
+}
+
+.browser-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  padding: var(--space-md);
+  border-inline-start: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  min-block-size: 0;
+  min-inline-size: 0;
+  overflow-y: auto;
+
+  &[hidden] {
+    display: none;
+  }
+
+  > header h3 {
+    margin: 0;
+    font-size: 1rem;
+  }
+}
+
+.browser-page {
+  max-inline-size: var(--size-page);
+  margin-inline: auto;
+  padding: var(--space-md);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  min-block-size: 100dvh;
+}
+
+.browser-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  padding: var(--space-md);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background-color: var(--color-surface);
+  flex: 1 1 auto;
+  min-block-size: 0;
+
+  h2,
+  p {
+    margin: 0;
+  }
+}
+
+.profile-link {
+  padding-block: var(--space-xs);
+  padding-inline: var(--space-sm);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background-color: var(--color-bg);
+  color: var(--color-text);
+
+  &[aria-current="page"] {
+    background-color: var(--color-accent);
+    color: var(--color-accent-text);
+    border-color: var(--color-accent);
+  }
+}
+
+.browser-controls {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.handback-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+
+  input {
+    padding-block: var(--space-xs);
+    padding-inline: var(--space-sm);
+    border-radius: var(--radius);
+    border: 1px solid var(--color-border);
+    background-color: var(--color-bg);
+  }
+}
+
+attache-novnc {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  flex: 1 1 auto;
+  min-block-size: 0;
+  position: relative;
+}
+
+.vnc-keyboard-input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+  inline-size: 0;
+  block-size: 0;
+  border: 0;
+  padding: 0;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+}
+
+.vnc-stage {
+  flex: 1 1 auto;
+  min-block-size: 16rem;
+  aspect-ratio: 16 / 10;
+  inline-size: 100%;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background-color: var(--color-bg);
+  overflow: hidden;
+  touch-action: manipulation;
+
+  &[data-variant="zoomed"] {
+    overflow: auto;
+    touch-action: pan-x pan-y;
+  }
+}
+
+@container (max-width: 60rem) {
+  .workspace-body:has(> .browser-panel:not([hidden])) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(18rem, 45%) minmax(0, 1fr);
+  }
+
+  .browser-panel {
+    order: -1;
+    border-inline-start: 0;
+    border-block-end: 1px solid var(--color-border);
+  }
+}
+
 @container (max-width: 48rem) {
   .shell {
     grid-template-columns: minmax(0, 1fr);

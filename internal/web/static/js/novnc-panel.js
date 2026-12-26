@@ -1,0 +1,296 @@
+import RFB from "/static/vendor/novnc/core/rfb.js";
+import KeyTable from "/static/vendor/novnc/core/input/keysym.js";
+import keysyms from "/static/vendor/novnc/core/input/keysymdef.js";
+
+class AttacheNoVNC extends HTMLElement {
+  connectedCallback() {
+    this.stage = this.querySelector("[data-vnc-stage]");
+    this.stateEl = this.querySelector("[data-vnc-state]");
+    this.zoomBtn = this.querySelector("[data-vnc-zoom]");
+    this.kbBtn = this.querySelector("[data-vnc-keyboard]");
+    this.kbInput = this.querySelector(".vnc-keyboard-input");
+    this.reconnectBtn = this.querySelector("[data-vnc-reconnect]");
+    if (!this.stage) return;
+
+    this.rfb = null;
+    this.zoomed = false;
+    this.pinchStartDist = 0;
+
+    this.zoomBtn?.addEventListener("click", () => this.setZoomed(!this.zoomed));
+    this.reconnectBtn?.addEventListener("click", () => this.connect());
+    this.kbBtn?.addEventListener("click", () => this.openKeyboard());
+    this.bindKeyboardInput();
+    this.bindPinchZoom();
+
+    if (this.hasAttribute("auto-connect")) {
+      this.connect();
+    }
+  }
+
+  disconnectedCallback() {
+    this.disconnect();
+  }
+
+  get profile() {
+    return (this.getAttribute("profile") || "").trim();
+  }
+
+  get conversationId() {
+    return (this.getAttribute("conversation-id") || "").trim();
+  }
+
+  wsURL() {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const base = `${proto}//${window.location.host}/ws/browser/${encodeURIComponent(this.profile)}`;
+    return this.conversationId ? `${base}?conversation_id=${encodeURIComponent(this.conversationId)}` : base;
+  }
+
+  setStatus(text) {
+    if (this.stateEl) this.stateEl.textContent = text;
+  }
+
+  showError(msg) {
+    const box = this.closest(".browser-panel, .browser-page")?.querySelector("[data-browser-error]");
+    if (!box) return;
+    box.textContent = msg || "";
+    box.hidden = !msg;
+  }
+
+  connect() {
+    if (!this.profile || !this.stage) return;
+    if (this.rfb) return;
+
+    this.showError("");
+    this.setStatus("Connecting…");
+    if (this.reconnectBtn) this.reconnectBtn.hidden = true;
+
+    const rfb = new RFB(this.stage, this.wsURL(), { wsProtocols: ["binary"] });
+    rfb.viewOnly = !this.hasAttribute("driving");
+    rfb.scaleViewport = !this.zoomed;
+    rfb.clipViewport = false;
+    rfb.resizeSession = false;
+    rfb.focusOnClick = true;
+
+    rfb.addEventListener("connect", () => {
+      this.setStatus(rfb.viewOnly ? "Watching (view-only)" : "Driving");
+      if (!rfb.viewOnly) rfb.focus({ preventScroll: true });
+    });
+
+    rfb.addEventListener("disconnect", (e) => {
+      if (this.rfb === rfb) this.rfb = null;
+      this.setStatus(e?.detail?.clean ? "Disconnected" : "Connection lost");
+      if (this.reconnectBtn) this.reconnectBtn.hidden = false;
+    });
+
+    rfb.addEventListener("securityfailure", () => {
+      this.showError("Browser display rejected the connection.");
+    });
+
+    this.rfb = rfb;
+  }
+
+  disconnect() {
+    if (!this.rfb) return;
+    const old = this.rfb;
+    this.rfb = null;
+    try {
+      old.disconnect();
+    } catch {
+      // Ignore disconnect errors when already closed.
+    }
+    this.setStatus("Disconnected");
+    if (this.reconnectBtn) this.reconnectBtn.hidden = false;
+  }
+
+  setDriving(active) {
+    if (active) this.setAttribute("driving", "");
+    else this.removeAttribute("driving");
+    if (this.rfb) {
+      this.rfb.viewOnly = !active;
+      this.setStatus(active ? "Driving" : "Watching (view-only)");
+      if (active) this.rfb.focus({ preventScroll: true });
+    }
+  }
+
+  setZoomed(zoomed) {
+    this.zoomed = Boolean(zoomed);
+    this.stage.dataset.variant = this.zoomed ? "zoomed" : "";
+    if (this.rfb) this.rfb.scaleViewport = !this.zoomed;
+    if (this.zoomBtn) {
+      this.zoomBtn.setAttribute("aria-pressed", String(this.zoomed));
+      this.zoomBtn.textContent = this.zoomed ? "Fit screen" : "Zoom 1:1";
+    }
+  }
+
+  openKeyboard() {
+    if (this.rfb && !this.rfb.viewOnly) {
+      this.rfb.focus({ preventScroll: true });
+    }
+    if (this.kbInput) {
+      this.kbInput.value = "";
+      this.kbInput.focus({ preventScroll: true });
+    }
+  }
+
+  bindKeyboardInput() {
+    if (!this.kbInput) return;
+    this.kbInput.addEventListener("input", () => {
+      const text = this.kbInput.value;
+      this.kbInput.value = "";
+      if (!text || !this.rfb || this.rfb.viewOnly) return;
+      for (const ch of text) {
+        const ks = keysyms.lookup(ch.codePointAt(0));
+        if (ks) this.rfb.sendKey(ks);
+      }
+    });
+    this.kbInput.addEventListener("keydown", (e) => {
+      if (!this.rfb || this.rfb.viewOnly) return;
+      const special = {
+        Backspace: KeyTable.XK_BackSpace,
+        Enter: KeyTable.XK_Return,
+        Tab: KeyTable.XK_Tab,
+        Escape: KeyTable.XK_Escape,
+      };
+      if (e.key in special) {
+        e.preventDefault();
+        this.rfb.sendKey(special[e.key]);
+      }
+    });
+  }
+
+  bindPinchZoom() {
+    const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+    this.stage.addEventListener("touchstart", (e) => {
+      if (e.touches.length === 2) this.pinchStartDist = dist(e.touches);
+    }, { passive: true });
+    this.stage.addEventListener("touchmove", (e) => {
+      if (e.touches.length !== 2 || !this.pinchStartDist) return;
+      const ratio = dist(e.touches) / this.pinchStartDist;
+      if (ratio > 1.2 && !this.zoomed) {
+        this.setZoomed(true);
+        this.pinchStartDist = dist(e.touches);
+      } else if (ratio < 0.85 && this.zoomed) {
+        this.setZoomed(false);
+        this.pinchStartDist = dist(e.touches);
+      }
+    }, { passive: true });
+    this.stage.addEventListener("touchend", (e) => {
+      if (e.touches.length < 2) this.pinchStartDist = 0;
+    }, { passive: true });
+  }
+
+  async startDriving() {
+    if (!this.profile) return;
+    this.showError("");
+    this.connect();
+    try {
+      const payload = this.conversationId ? { conversation_id: this.conversationId } : {};
+      const resp = await fetch(`/api/v1/browser/${encodeURIComponent(this.profile)}/drive`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data?.error?.message || "Could not start driving the browser.");
+      this.setDriving(true);
+    } catch (err) {
+      this.showError(err?.message || "Could not start driving the browser.");
+    }
+  }
+
+  async handBack(note = "") {
+    if (!this.profile) return;
+    this.showError("");
+    try {
+      const payload = {};
+      if (this.conversationId) payload.conversation_id = this.conversationId;
+      if (note.trim()) payload.note = note.trim();
+      const resp = await fetch(`/api/v1/browser/${encodeURIComponent(this.profile)}/hand-back`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data?.error?.message || "Could not hand back the browser.");
+      this.setDriving(false);
+    } catch (err) {
+      this.showError(err?.message || "Could not hand back the browser.");
+    }
+  }
+}
+
+if (!customElements.get("attache-novnc")) {
+  customElements.define("attache-novnc", AttacheNoVNC);
+}
+
+function openConversationBrowserPanel() {
+  const panel = document.getElementById("browser-panel");
+  const toggle = document.querySelector("[data-browser-toggle]");
+  if (!panel) return document.querySelector("attache-novnc");
+  panel.hidden = false;
+  if (toggle) toggle.setAttribute("aria-expanded", "true");
+  const vnc = panel.querySelector("attache-novnc");
+  vnc?.connect();
+  return vnc;
+}
+
+function closeConversationBrowserPanel() {
+  const panel = document.getElementById("browser-panel");
+  const toggle = document.querySelector("[data-browser-toggle]");
+  if (!panel) return;
+  panel.hidden = true;
+  if (toggle) toggle.setAttribute("aria-expanded", "false");
+  panel.querySelector("attache-novnc")?.disconnect();
+}
+
+document.addEventListener("click", async (e) => {
+  const toggleBtn = e.target.closest("[data-browser-toggle]");
+  if (toggleBtn) {
+    const panel = document.getElementById("browser-panel");
+    if (!panel) return;
+    if (panel.hidden) openConversationBrowserPanel();
+    else closeConversationBrowserPanel();
+    return;
+  }
+
+  const closeBtn = e.target.closest("[data-browser-close]");
+  if (closeBtn) {
+    closeConversationBrowserPanel();
+    return;
+  }
+
+  const driveBtn = e.target.closest("[data-browser-drive]");
+  if (driveBtn) {
+    e.preventDefault();
+    driveBtn.disabled = true;
+    try {
+      const vnc = openConversationBrowserPanel() || document.querySelector("attache-novnc");
+      await vnc?.startDriving();
+    } finally {
+      driveBtn.disabled = false;
+    }
+  }
+});
+
+document.addEventListener("submit", async (e) => {
+  const form = e.target.closest("form[data-browser-hand-back]");
+  if (!form) return;
+  e.preventDefault();
+  const noteInput = form.querySelector('input[name="note"]');
+  const submitBtn = form.querySelector('button[type="submit"]');
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    const vnc = form.closest(".browser-panel, .browser-page")?.querySelector("attache-novnc") || document.querySelector("attache-novnc");
+    await vnc?.handBack(noteInput?.value || "");
+    if (noteInput) noteInput.value = "";
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+});
+
+document.addEventListener("htmx:after:swap", () => {
+  const controls = document.getElementById("browser-status-controls");
+  const vnc = controls?.closest(".browser-panel, .browser-page")?.querySelector("attache-novnc");
+  if (!controls || !vnc) return;
+  vnc.setDriving(controls.dataset.selfDriving === "true");
+});

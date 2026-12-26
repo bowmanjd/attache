@@ -29,6 +29,7 @@ const (
 
 var (
 	ErrProfileNotFound = errors.New("browser profile not found")
+	ErrVNCUnavailable  = errors.New("browser VNC display is unavailable")
 	ErrInvalidInput    = errors.New("invalid browser input")
 	ErrForbidden       = errors.New("forbidden")
 	ErrNoActiveTab     = errors.New("no open tab for this conversation; call browser_navigate first")
@@ -253,6 +254,7 @@ type profileState struct {
 	startedAt         time.Time
 	driverConnected   bool
 	watchers          int
+	memberConns       map[string]int
 	keepAliveCancel   context.CancelFunc
 	expiryTimer       *time.Timer
 	expirySeq         uint64
@@ -337,6 +339,7 @@ func NewService(opts Options) *Service {
 	for name := range profiles {
 		states[name] = &profileState{
 			waitingHelp: make(map[string]bool),
+			memberConns: make(map[string]int),
 		}
 	}
 
@@ -1283,6 +1286,39 @@ func (s *Service) NotifyWatcherDisconnected(profile string) {
 	s.mu.Unlock()
 	if changed {
 		s.broadcastStatus(key)
+	}
+}
+
+func (s *Service) registerVNCConnection(profile, member string) {
+	key := strings.ToLower(strings.TrimSpace(profile))
+	memKey := strings.ToLower(strings.TrimSpace(member))
+	s.mu.Lock()
+	if st := s.states[key]; st != nil && memKey != "" {
+		st.memberConns[memKey]++
+	}
+	s.mu.Unlock()
+	s.NotifyWatcherConnected(profile)
+	s.NotifyDriverConnected(profile, member)
+}
+
+func (s *Service) unregisterVNCConnection(profile, member string) {
+	key := strings.ToLower(strings.TrimSpace(profile))
+	memKey := strings.ToLower(strings.TrimSpace(member))
+	var remaining int
+	s.mu.Lock()
+	if st := s.states[key]; st != nil && memKey != "" {
+		if st.memberConns[memKey] > 0 {
+			st.memberConns[memKey]--
+		}
+		remaining = st.memberConns[memKey]
+		if remaining == 0 {
+			delete(st.memberConns, memKey)
+		}
+	}
+	s.mu.Unlock()
+	s.NotifyWatcherDisconnected(profile)
+	if remaining == 0 {
+		s.NotifyDriverDisconnected(profile, member)
 	}
 }
 

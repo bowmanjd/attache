@@ -313,3 +313,42 @@
 <p>No detailed steps recorded.</p>
 {{end}}
 {{end}}
+
+{{define "browser_status_controls"}}
+<div id="browser-status-controls" class="browser-controls" data-profile="{{.Profile}}" data-mode="{{.Mode}}" data-self-driving="{{if .IsSelfDriving}}true{{else}}false{{end}}">
+  <div class="toolbar">
+    <span class="badge"{{if .Driving}} data-variant="unread"{{end}}>{{.StatusLabel}}</span>
+    <div class="actions">
+      {{if .IsSelfDriving}}
+      <form class="handback-form" data-browser-hand-back>
+        <input type="text" name="note" placeholder="Optional note for Atty…" aria-label="Optional note for Atty">
+        <button type="submit" data-variant="primary">Hand back to Atty</button>
+      </form>
+      {{else if .Driving}}
+      <span>{{.DriverLabel}} is driving</span>
+      {{else}}
+      <button type="button" data-variant="primary" data-browser-drive="{{.Profile}}"{{if .ConversationID}} data-conversation-id="{{.ConversationID}}"{{end}}>Drive the browser</button>
+      {{end}}
+      {{if .Collapsible}}
+      <button type="button" data-browser-close aria-label="Close browser panel">Close</button>
+      {{end}}
+    </div>
+  </div>
+  <p class="banner" data-variant="danger" data-browser-error role="alert" hidden></p>
+</div>
+{{end}}
+
+{{define "novnc_island"}}
+<attache-novnc profile="{{.Profile}}"{{if .ConversationID}} conversation-id="{{.ConversationID}}"{{end}}{{if .AutoConnect}} auto-connect{{end}}{{if .IsSelfDriving}} driving{{end}}>
+  <div class="toolbar">
+    <small data-vnc-state>Disconnected</small>
+    <div class="actions">
+      <button type="button" data-vnc-zoom aria-pressed="false">Zoom 1:1</button>
+      <button type="button" data-vnc-keyboard>Keyboard</button>
+      <button type="button" data-vnc-reconnect hidden>Reconnect</button>
+    </div>
+  </div>
+  <input type="text" class="vnc-keyboard-input" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="On-screen keyboard input">
+  <div class="vnc-stage" data-vnc-stage></div>
+</attache-novnc>
+{{end}}

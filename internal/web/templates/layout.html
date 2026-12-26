@@ -14,6 +14,7 @@
   <script type="module" src="/static/js/composer.js"></script>
   <script type="module" src="/static/js/scroller.js"></script>
   <script type="module" src="/static/js/presence-push.js"></script>
+  {{if .BrowserEnabled}}<script type="module" src="/static/js/novnc-panel.js"></script>{{end}}
 </head>
 <body>
   <div class="shell">
@@ -52,6 +53,7 @@
         {{if .Active}}
         {{template "model_controls" .ModelControls}}
         <div class="actions">
+          {{if .BrowserPanel.Enabled}}<button type="button" data-browser-toggle aria-expanded="false" aria-controls="browser-panel">Watch browser</button>{{end}}
           {{template "group_mode_control" .Active}}
           {{template "mute_control" .Active}}
           <button type="button" data-dialog-open="participants-dialog">Participants</button>
@@ -61,6 +63,7 @@
         </div>
         {{end}}
         <nav class="topbar-actions" aria-label="Account">
+          {{if .BrowserEnabled}}<a href="/browser">Browser</a>{{end}}
           <a href="/settings">Settings</a>
           <span>{{.Member}}</span>
           {{if .OIDCEnabled}}
@@ -79,6 +82,8 @@
       {{end}}
 
       {{if .Active}}
+      <div class="workspace-body">
+      <div class="chat-pane">
       <attache-scroller>
         <div class="timeline">
           <div id="message-list">
@@ -124,6 +129,17 @@
           </form>
         </attache-composer>
       </footer>
+      </div>
+      {{if .BrowserPanel.Enabled}}
+      <aside id="browser-panel" class="browser-panel" aria-label="Live browser" hidden>
+        <header>
+          <h3>Browser: {{.BrowserPanel.ProfileLabel}}</h3>
+        </header>
+        {{template "browser_status_controls" .BrowserPanel}}
+        {{template "novnc_island" .BrowserPanel}}
+      </aside>
+      {{end}}
+      </div>
 
       <dialog id="participants-dialog" class="modal" aria-labelledby="participants-dialog-title">
         {{template "participants_panel" .ParticipantsPanel}}

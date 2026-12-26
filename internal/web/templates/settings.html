@@ -17,6 +17,7 @@
       <h1>Settings</h1>
       <nav class="topbar-actions" aria-label="Navigation">
         <a href="/">Back to Conversations</a>
+        {{if .BrowserEnabled}}<a href="/browser">Browser</a>{{end}}
         <span>{{.Member}}</span>
         {{if .OIDCEnabled}}
         <form method="post" action="/auth/logout">

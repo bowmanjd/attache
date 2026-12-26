@@ -545,7 +545,7 @@ func isInternalAgentPath(path string) bool {
 }
 
 func isAPIPath(path string) bool {
-	return strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/v1/")
+	return strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/v1/") || strings.HasPrefix(path, "/ws/")
 }
 
 func (s *Service) writeAuthFailure(w http.ResponseWriter, r *http.Request, status int, code, message string) {
