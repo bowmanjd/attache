@@ -302,6 +302,10 @@ li > code {
     border-color: var(--color-success);
   }
 
+  &[data-variant="warning"] {
+    border-color: var(--color-warning);
+  }
+
   h3,
   p {
     margin: 0;
@@ -458,12 +462,87 @@ attache-scroller {
     gap: var(--space-xs);
   }
 
-  input[type="text"] {
+  input[type="text"],
+  select {
     inline-size: 100%;
     padding-block: var(--space-xs);
     padding-inline: var(--space-sm);
     border-radius: var(--radius);
     border: 1px solid var(--color-border);
+    background-color: var(--color-surface);
+  }
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding-inline: var(--space-xs);
+  border-radius: var(--radius);
+  font-size: 0.75rem;
+  font-weight: 600;
+
+  &[data-variant="unread"] {
+    background-color: var(--color-accent);
+    color: var(--color-accent-text);
+  }
+}
+
+.presence {
+  margin: 0;
+  padding-block: var(--space-xs);
+  padding-inline: var(--space-md);
+  font-size: 0.85rem;
+  color: var(--color-text-muted);
+  border-block-end: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+
+  &[hidden] {
+    display: none;
+  }
+}
+
+.mention {
+  padding-inline: var(--space-xs);
+  border-radius: var(--radius);
+  background-color: var(--color-surface);
+  color: var(--color-accent);
+  font-weight: 600;
+
+  &[data-variant="agent"] {
+    background-color: var(--color-accent);
+    color: var(--color-accent-text);
+  }
+}
+
+.participants-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+
+  h3,
+  p {
+    margin: 0;
+  }
+}
+
+.participant-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+
+  li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-sm);
+    padding-block: var(--space-xs);
+    padding-inline: var(--space-sm);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius);
     background-color: var(--color-surface);
   }
 }
@@ -653,7 +732,8 @@ attache-composer {
   gap: var(--space-sm);
 }
 
-.slash-menu {
+.slash-menu,
+.mention-menu {
   list-style: none;
   margin: 0;
   padding: var(--space-xs);

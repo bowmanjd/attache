@@ -53,6 +53,13 @@ type CreateConversationOptions struct {
 	ExternalChannelID string
 }
 
+type ConversationPatch struct {
+	Title          *string
+	Archived       *bool
+	GroupReplyMode *string
+	Owner          *string
+}
+
 type SendMessageRequest struct {
 	Body          string
 	AttachmentIDs []string
@@ -91,6 +98,7 @@ type Service struct {
 	bgCancel    context.CancelFunc
 	bgWG        sync.WaitGroup
 	cleanupOnce sync.Once
+	group       *groupCoordinator
 
 	streamMu      sync.Mutex
 	streamStatus  map[string]string
@@ -108,6 +116,7 @@ func NewService(cfg *config.Config, st *store.Store, mgr *agent.Manager, hub *ev
 		httpClient:    &http.Client{Timeout: 15 * time.Second},
 		bgCtx:         bgCtx,
 		bgCancel:      bgCancel,
+		group:         newGroupCoordinator(),
 		streamStatus:  make(map[string]string),
 		ownerExtCache: make(map[string][]agent.AvailableModel),
 	}
@@ -120,6 +129,15 @@ func NewService(cfg *config.Config, st *store.Store, mgr *agent.Manager, hub *ev
 		VoiceBusyCooldown:   cfg.Voice.BusyCooldown.Duration,
 		ActiveConversations: svc.hasActiveConversations,
 	})
+	if hub != nil && st != nil {
+		hub.SetParticipantsLookup(func(conversationID string) []string {
+			parts, err := st.ListParticipants(bgCtx, conversationID)
+			if err != nil {
+				return nil
+			}
+			return parts
+		})
+	}
 	return svc
 }
 
@@ -131,6 +149,9 @@ func (s *Service) Close() {
 	if s.models != nil {
 		s.models.Close()
 	}
+	if s.group != nil {
+		s.group.close()
+	}
 	s.bgCancel()
 	s.bgWG.Wait()
 }
@@ -141,6 +162,29 @@ func (s *Service) SetAgentManager(mgr *agent.Manager) {
 
 func (s *Service) SetRoster(roster *config.MemberRoster) {
 	s.roster = roster
+}
+
+func (s *Service) RosterMembers() []config.MemberEntry {
+	if s.roster == nil {
+		return nil
+	}
+	return append([]config.MemberEntry(nil), s.roster.Members...)
+}
+
+func (s *Service) MemberDisplayName(memberID string) string {
+	if s.roster != nil {
+		if dn := s.roster.DisplayName(memberID); dn != "" {
+			return dn
+		}
+	}
+	return memberID
+}
+
+func (s *Service) ListMemberSentMessages(ctx context.Context, memberID, conversationID string, limit int) ([]string, error) {
+	if _, err := s.GetConversation(ctx, memberID, conversationID); err != nil {
+		return nil, err
+	}
+	return s.store.ListMemberSentMessages(ctx, conversationID, memberID, limit)
 }
 
 func (s *Service) IsStreaming(conversationID string) bool {
@@ -355,7 +399,7 @@ func (s *Service) SendBridgeMessage(ctx context.Context, platform, conversationI
 		SenderID:             senderID,
 		SenderDisplayName:    displayName,
 		BodyMarkdown:         body,
-		SentToAgent:          shouldTrigger,
+		SentToAgent:          false,
 		SourcePlatform:       platform,
 		SourceExternalUserID: extUserID,
 		SourceMessageID:      strings.TrimSpace(req.SourceMessageID),
@@ -382,23 +426,19 @@ func (s *Service) SendBridgeMessage(ctx context.Context, platform, conversationI
 		}
 	}
 
-	s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
-
 	if !shouldTrigger {
+		s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
 		return SendMessageResult{
 			Action:  "stored",
 			Message: &msg,
 		}, nil
 	}
 
-	mode := agent.DeliverySteer
-	if req.Delivery == string(agent.DeliveryFollowUp) {
-		mode = agent.DeliveryFollowUp
-	}
-	promptText := fmt.Sprintf("[%s]: %s", displayName, body)
-	if err := s.agent.SendPrompt(ctx, s.conversationSpec(conv), promptText, mode); err != nil {
+	if _, err := s.dispatchUnsentAndSend(ctx, conv, req.Delivery, true); err != nil {
 		return SendMessageResult{}, err
 	}
+	msg.SentToAgent = true
+	s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
 	return SendMessageResult{
 		Action:  "sent",
 		Message: &msg,
@@ -439,16 +479,35 @@ func (s *Service) GetConversation(ctx context.Context, memberID, conversationID 
 	if errors.Is(err, store.ErrNotFound) {
 		return store.Conversation{}, ErrNotFound
 	}
-	return conv, err
+	if err != nil {
+		return store.Conversation{}, err
+	}
+	if unread, lastRead, err := s.store.UnreadCountForMember(ctx, conversationID, memberID); err == nil {
+		conv.UnreadCount = unread
+		conv.LastReadMessageID = lastRead
+	}
+	return conv, nil
 }
 
 func (s *Service) UpdateConversation(ctx context.Context, memberID, conversationID string, title *string, archived *bool) (store.Conversation, error) {
+	return s.UpdateConversationFields(ctx, memberID, conversationID, ConversationPatch{
+		Title:    title,
+		Archived: archived,
+	})
+}
+
+func (s *Service) UpdateConversationFields(ctx context.Context, memberID, conversationID string, patch ConversationPatch) (store.Conversation, error) {
 	conv, err := s.GetConversation(ctx, memberID, conversationID)
 	if err != nil {
 		return store.Conversation{}, err
 	}
-	if title != nil {
-		trimmed := strings.TrimSpace(*title)
+	if patch.Owner != nil {
+		if strings.TrimSpace(*patch.Owner) != conv.Owner {
+			return store.Conversation{}, fmt.Errorf("%w: conversation owner is immutable", ErrForbidden)
+		}
+	}
+	if patch.Title != nil {
+		trimmed := strings.TrimSpace(*patch.Title)
 		if trimmed == "" {
 			return store.Conversation{}, fmt.Errorf("%w: title cannot be empty", ErrInvalidInput)
 		}
@@ -456,21 +515,222 @@ func (s *Service) UpdateConversation(ctx context.Context, memberID, conversation
 			return store.Conversation{}, err
 		}
 	}
-	if archived != nil {
-		if conv.Owner != "household" && conv.Owner != memberID {
-			return store.Conversation{}, ErrForbidden
+	if patch.GroupReplyMode != nil {
+		mode := strings.TrimSpace(*patch.GroupReplyMode)
+		if mode != "auto" && mode != "mentions_only" {
+			return store.Conversation{}, fmt.Errorf("%w: group_reply_mode must be auto or mentions_only", ErrInvalidInput)
 		}
-		if err := s.store.SetConversationArchived(ctx, conversationID, *archived); err != nil {
+		if err := s.store.SetConversationGroupReplyMode(ctx, conversationID, mode); err != nil {
 			return store.Conversation{}, err
 		}
 	}
-	updated, err := s.store.GetConversation(ctx, conversationID)
+	if patch.Archived != nil {
+		if conv.Owner != "household" && conv.Owner != memberID {
+			return store.Conversation{}, ErrForbidden
+		}
+		if err := s.store.SetConversationArchived(ctx, conversationID, *patch.Archived); err != nil {
+			return store.Conversation{}, err
+		}
+	}
+	updated, err := s.GetConversation(ctx, memberID, conversationID)
 	if err != nil {
 		return store.Conversation{}, err
 	}
 	s.syncTranscript(ctx, updated)
 	s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, updated.Participants, updated)
 	return updated, nil
+}
+
+func (s *Service) AddParticipants(ctx context.Context, actorMemberID, conversationID string, memberIDs []string) (store.Conversation, []string, error) {
+	conv, err := s.GetConversation(ctx, actorMemberID, conversationID)
+	if err != nil {
+		return store.Conversation{}, nil, err
+	}
+	if conv.Owner != "household" && conv.Owner != actorMemberID {
+		return store.Conversation{}, nil, fmt.Errorf("%w: only the Conversation owner can add Participants", ErrForbidden)
+	}
+	if len(memberIDs) == 0 {
+		return store.Conversation{}, nil, fmt.Errorf("%w: at least one member is required", ErrInvalidInput)
+	}
+
+	cleaned := make([]string, 0, len(memberIDs))
+	for _, raw := range memberIDs {
+		m := strings.TrimSpace(raw)
+		if m == "" {
+			continue
+		}
+		if strings.EqualFold(m, "household") {
+			return store.Conversation{}, nil, fmt.Errorf("%w: household cannot be added as a Participant", ErrInvalidInput)
+		}
+		if s.roster != nil && len(s.roster.Members) > 0 {
+			entry, ok := s.roster.LookupMember(m)
+			if !ok {
+				return store.Conversation{}, nil, fmt.Errorf("%w: unknown Member %q", ErrInvalidInput, m)
+			}
+			m = entry.Name
+		}
+		cleaned = append(cleaned, m)
+	}
+	if len(cleaned) == 0 {
+		return store.Conversation{}, nil, fmt.Errorf("%w: at least one valid member is required", ErrInvalidInput)
+	}
+
+	oldParticipants := append([]string(nil), conv.Participants...)
+	added, err := s.store.AddParticipants(ctx, conversationID, cleaned, actorMemberID)
+	if err != nil {
+		return store.Conversation{}, nil, err
+	}
+	updated, err := s.GetConversation(ctx, actorMemberID, conversationID)
+	if err != nil {
+		return store.Conversation{}, nil, err
+	}
+	s.syncTranscript(ctx, updated)
+
+	audience := unionStrings(oldParticipants, updated.Participants)
+	s.publishConvEvent(ctx, events.TypeParticipantsChanged, updated.ID, audience, map[string]any{
+		"conversation_id": updated.ID,
+		"participants":    updated.Participants,
+		"added":           added,
+		"actor":           actorMemberID,
+	})
+	s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, audience, updated)
+	return updated, added, nil
+}
+
+func (s *Service) RemoveParticipant(ctx context.Context, actorMemberID, conversationID, targetMemberID string) (store.Conversation, error) {
+	conv, err := s.GetConversation(ctx, actorMemberID, conversationID)
+	if err != nil {
+		return store.Conversation{}, err
+	}
+	target := strings.TrimSpace(targetMemberID)
+	if target == "" {
+		return store.Conversation{}, fmt.Errorf("%w: member is required", ErrInvalidInput)
+	}
+	if conv.Owner == "household" {
+		return store.Conversation{}, fmt.Errorf("%w: cannot remove Participants from a household Conversation", ErrForbidden)
+	}
+	if conv.Owner != actorMemberID {
+		return store.Conversation{}, fmt.Errorf("%w: only the Conversation owner can remove Participants", ErrForbidden)
+	}
+	if target == conv.Owner {
+		return store.Conversation{}, fmt.Errorf("%w: Conversation owner cannot be removed; delete the Conversation instead", ErrForbidden)
+	}
+
+	oldParticipants := append([]string(nil), conv.Participants...)
+	if err := s.store.RemoveParticipant(ctx, conversationID, target); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.Conversation{}, ErrNotFound
+		}
+		return store.Conversation{}, err
+	}
+	updated, err := s.GetConversation(ctx, actorMemberID, conversationID)
+	if err != nil {
+		return store.Conversation{}, err
+	}
+	s.syncTranscript(ctx, updated)
+
+	audience := unionStrings(oldParticipants, updated.Participants)
+	s.publishConvEvent(ctx, events.TypeParticipantsChanged, updated.ID, audience, map[string]any{
+		"conversation_id": updated.ID,
+		"participants":    updated.Participants,
+		"removed":         target,
+		"actor":           actorMemberID,
+	})
+	s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, audience, updated)
+	return updated, nil
+}
+
+func (s *Service) LeaveConversation(ctx context.Context, memberID, conversationID string) error {
+	conv, err := s.GetConversation(ctx, memberID, conversationID)
+	if err != nil {
+		return err
+	}
+	if conv.Owner == "household" {
+		return fmt.Errorf("%w: cannot leave a household Conversation", ErrForbidden)
+	}
+	if conv.Owner == memberID {
+		return fmt.Errorf("%w: Conversation owner cannot leave without deleting the Conversation", ErrForbidden)
+	}
+
+	oldParticipants := append([]string(nil), conv.Participants...)
+	if err := s.store.RemoveParticipant(ctx, conversationID, memberID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrNotFound
+		}
+		return err
+	}
+	updated, err := s.store.GetConversation(ctx, conversationID)
+	if err != nil {
+		return err
+	}
+	s.syncTranscript(ctx, updated)
+
+	audience := unionStrings(oldParticipants, updated.Participants)
+	s.publishConvEvent(ctx, events.TypeParticipantsChanged, updated.ID, audience, map[string]any{
+		"conversation_id": updated.ID,
+		"participants":    updated.Participants,
+		"left":            memberID,
+		"actor":           memberID,
+	})
+	s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, audience, updated)
+	return nil
+}
+
+func (s *Service) MarkConversationRead(ctx context.Context, memberID, conversationID string, lastReadMessageID int64) (int64, int, error) {
+	if _, err := s.GetConversation(ctx, memberID, conversationID); err != nil {
+		return 0, 0, err
+	}
+	if lastReadMessageID <= 0 {
+		return 0, 0, fmt.Errorf("%w: last_read_message_id must be a positive integer", ErrInvalidInput)
+	}
+	effective, unread, err := s.store.MarkConversationRead(ctx, conversationID, memberID, lastReadMessageID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return 0, 0, ErrNotFound
+		}
+		return 0, 0, err
+	}
+	// Notify only this Member's open tabs so sidebars clear unread badges without emitting read receipts to others.
+	s.hub.Publish(events.Event{
+		Type:           events.TypeConversationUpdated,
+		ConversationID: conversationID,
+		Participants:   []string{memberID},
+		Data: map[string]any{
+			"id":                   conversationID,
+			"last_read_message_id": effective,
+			"unread_count":         unread,
+		},
+	})
+	return effective, unread, nil
+}
+
+func (s *Service) MarkConversationLatestRead(ctx context.Context, memberID, conversationID string) (int64, int, error) {
+	if _, err := s.GetConversation(ctx, memberID, conversationID); err != nil {
+		return 0, 0, err
+	}
+	latestID, err := s.store.LatestMessageID(ctx, conversationID)
+	if err != nil || latestID <= 0 {
+		return 0, 0, err
+	}
+	return s.MarkConversationRead(ctx, memberID, conversationID, latestID)
+}
+
+func unionStrings(a, b []string) []string {
+	out := make([]string, 0, len(a)+len(b))
+	seen := make(map[string]struct{}, len(a)+len(b))
+	for _, s := range a {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (s *Service) DeleteConversation(ctx context.Context, memberID, conversationID string) error {
@@ -488,6 +748,9 @@ func (s *Service) DeleteConversation(ctx context.Context, memberID, conversation
 	var agentFilePath string
 	if conv.AgentFilePath != nil {
 		agentFilePath = *conv.AgentFilePath
+	}
+	if s.group != nil {
+		s.group.cancelConversation(conversationID)
 	}
 	if s.agent != nil {
 		if closedPath, err := s.agent.CloseConversation(ctx, conversationID); err == nil && closedPath != "" {
@@ -595,7 +858,7 @@ func (s *Service) SendMessage(ctx context.Context, memberID, conversationID stri
 		return s.handleSlashCommand(ctx, memberID, conv, body, req)
 	}
 
-	return s.persistAndDispatch(ctx, memberID, conv, body, req.AttachmentIDs, req.Delivery)
+	return s.persistAndDispatch(ctx, memberID, conv, body, req.AttachmentIDs, req.Delivery, req.Trigger)
 }
 
 func (s *Service) handleSlashCommand(ctx context.Context, memberID string, conv store.Conversation, body string, req SendMessageRequest) (SendMessageResult, error) {
@@ -626,7 +889,7 @@ func (s *Service) handleSlashCommand(ctx context.Context, memberID string, conv 
 
 	default:
 		if s.isAllowedAgentSlashCommand(cmd) {
-			return s.persistAndDispatch(ctx, memberID, conv, body, req.AttachmentIDs, req.Delivery)
+			return s.persistAndDispatch(ctx, memberID, conv, body, req.AttachmentIDs, req.Delivery, "always")
 		}
 		return SendMessageResult{}, fmt.Errorf("%w: %s", ErrUnknownCommand, fields[0])
 	}
@@ -676,16 +939,33 @@ func (s *Service) isAllowedAgentSlashCommand(cmd string) bool {
 	return false
 }
 
-func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv store.Conversation, body string, attachmentIDs []string, delivery string) (SendMessageResult, error) {
+func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv store.Conversation, body string, attachmentIDs []string, delivery, trigger string) (SendMessageResult, error) {
 	// Vision check runs before persisting the message so uploaded attachment_ids
 	// stay unlinked and intact on disk for retry when the active model lacks vision.
 	if err := s.checkVisionForAttachments(ctx, conv, attachmentIDs); err != nil {
 		return SendMessageResult{}, err
 	}
-
 	existingCount, err := s.store.CountMessages(ctx, conv.ID)
 	if err != nil {
 		return SendMessageResult{}, err
+	}
+
+	triggerMode := strings.ToLower(strings.TrimSpace(trigger))
+	if triggerMode != "" && triggerMode != "auto" && triggerMode != "always" && triggerMode != "never" {
+		return SendMessageResult{}, fmt.Errorf("%w: trigger must be auto, always, or never", ErrInvalidInput)
+	}
+
+	isGroup := len(conv.Participants) >= 2
+	triggerImmediately := false
+	switch triggerMode {
+	case "never":
+		triggerImmediately = false
+	case "always":
+		triggerImmediately = true
+	default:
+		if !isGroup || isExplicitGroupTrigger(body) {
+			triggerImmediately = true
+		}
 	}
 
 	wasArchived := conv.ArchivedAt != nil
@@ -693,9 +973,9 @@ func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv 
 		ConversationID:    conv.ID,
 		SenderKind:        "member",
 		SenderID:          memberID,
-		SenderDisplayName: memberID,
+		SenderDisplayName: s.MemberDisplayName(memberID),
 		BodyMarkdown:      body,
-		SentToAgent:       true,
+		SentToAgent:       false,
 		AttachmentIDs:     attachmentIDs,
 		ExpectedUploader:  memberID,
 	})
@@ -735,32 +1015,30 @@ func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv 
 		}
 	}
 
+	if triggerImmediately {
+		if _, err := s.dispatchUnsentAndSend(ctx, conv, delivery, isGroup); err != nil {
+			return SendMessageResult{}, err
+		}
+		msg.SentToAgent = true
+		s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
+		return SendMessageResult{
+			Action:  "sent",
+			Message: &msg,
+		}, nil
+	}
+
 	s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
 
-	mode := agent.DeliverySteer
-	if delivery == string(agent.DeliveryFollowUp) {
-		mode = agent.DeliveryFollowUp
-	}
-
-	var agentImages []agent.ImageAttachment
-	for _, att := range msg.Attachments {
-		raw, err := os.ReadFile(att.StoragePath)
-		if err != nil {
-			return SendMessageResult{}, fmt.Errorf("read attachment %s: %w", att.ID, err)
+	if triggerMode != "never" && isGroup && conv.GroupReplyMode == "auto" && decisionEndpointURL(s.cfg.GroupDecision.URL) != "" {
+		if s.IsStreaming(conv.ID) {
+			s.evaluateGroupMessageNow(conv.ID, memberID, msg.SenderDisplayName, msg.ID, delivery)
+		} else {
+			s.scheduleGroupDebounce(conv.ID, memberID, msg.SenderDisplayName, msg.ID, delivery)
 		}
-		agentImages = append(agentImages, agent.ImageAttachment{
-			MimeType: att.MimeType,
-			Data:     raw,
-		})
-	}
-
-	spec := s.conversationSpec(conv)
-	if err := s.agent.SendPrompt(ctx, spec, body, mode, agentImages...); err != nil {
-		return SendMessageResult{}, err
 	}
 
 	return SendMessageResult{
-		Action:  "sent",
+		Action:  "stored",
 		Message: &msg,
 	}, nil
 }
