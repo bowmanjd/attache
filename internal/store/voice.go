@@ -239,3 +239,143 @@ func scanVoiceTask(r rowScanner) (VoiceTask, error) {
 	}
 	return vt, nil
 }
+
+type VoiceBinding struct {
+	HAConversationID string  `json:"ha_conversation_id"`
+	SatelliteID      *string `json:"satellite_id,omitempty"`
+	ConversationID   string  `json:"conversation_id"`
+	IsStub           bool    `json:"is_stub"`
+	UpdatedAt        string  `json:"updated_at"`
+}
+
+type UpsertVoiceBindingParams struct {
+	HAConversationID string
+	SatelliteID      string
+	ConversationID   string
+	IsStub           bool
+}
+
+func (s *Store) UpsertVoiceBinding(ctx context.Context, p UpsertVoiceBindingParams) (VoiceBinding, error) {
+	haID := strings.TrimSpace(p.HAConversationID)
+	convID := strings.TrimSpace(p.ConversationID)
+	if haID == "" || convID == "" {
+		return VoiceBinding{}, fmt.Errorf("ha_conversation_id and conversation_id are required")
+	}
+	now := NowRFC3339Nano()
+	stubInt := 0
+	if p.IsStub {
+		stubInt = 1
+	}
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO voice_bindings (
+			ha_conversation_id, satellite_id, conversation_id, is_stub, updated_at
+		) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(ha_conversation_id) DO UPDATE SET
+			satellite_id = excluded.satellite_id,
+			conversation_id = excluded.conversation_id,
+			is_stub = excluded.is_stub,
+			updated_at = excluded.updated_at`,
+		haID, nullString(strings.TrimSpace(p.SatelliteID)), convID, stubInt, now,
+	)
+	if err != nil {
+		return VoiceBinding{}, fmt.Errorf("upsert voice_binding: %w", err)
+	}
+	return s.GetVoiceBinding(ctx, haID)
+}
+
+func (s *Store) GetVoiceBinding(ctx context.Context, haConversationID string) (VoiceBinding, error) {
+	haID := strings.TrimSpace(haConversationID)
+	if haID == "" {
+		return VoiceBinding{}, ErrNotFound
+	}
+	row := s.db.QueryRowContext(ctx, `
+		SELECT ha_conversation_id, satellite_id, conversation_id, is_stub, updated_at
+		FROM voice_bindings
+		WHERE ha_conversation_id = ?`, haID)
+	vb, err := scanVoiceBinding(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return VoiceBinding{}, ErrNotFound
+	}
+	return vb, err
+}
+
+func (s *Store) GetVoiceBindingByConversationID(ctx context.Context, conversationID string) (VoiceBinding, error) {
+	convID := strings.TrimSpace(conversationID)
+	if convID == "" {
+		return VoiceBinding{}, ErrNotFound
+	}
+	row := s.db.QueryRowContext(ctx, `
+		SELECT ha_conversation_id, satellite_id, conversation_id, is_stub, updated_at
+		FROM voice_bindings
+		WHERE conversation_id = ?
+		ORDER BY updated_at DESC
+		LIMIT 1`, convID)
+	vb, err := scanVoiceBinding(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return VoiceBinding{}, ErrNotFound
+	}
+	return vb, err
+}
+
+func (s *Store) SetVoiceBindingStub(ctx context.Context, haConversationID string, isStub bool) error {
+	haID := strings.TrimSpace(haConversationID)
+	if haID == "" {
+		return ErrNotFound
+	}
+	stubInt := 0
+	if isStub {
+		stubInt = 1
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE voice_bindings SET is_stub = ?, updated_at = ?
+		WHERE ha_conversation_id = ?`,
+		stubInt, NowRFC3339Nano(), haID,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteVoiceBinding(ctx context.Context, haConversationID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM voice_bindings WHERE ha_conversation_id = ?`, strings.TrimSpace(haConversationID))
+	return err
+}
+
+func voiceWebNoticeKey(conversationID string) string {
+	return "voice_web_notice:" + strings.TrimSpace(conversationID)
+}
+
+// ConsumeVoiceWebNotice atomically records that a voice-originated Conversation
+// has received its first typed web/API message, returning true exactly once.
+func (s *Store) ConsumeVoiceWebNotice(ctx context.Context, conversationID string) (bool, error) {
+	key := voiceWebNoticeKey(conversationID)
+	res, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO gateway_state (key, value, updated_at)
+		VALUES (?, '1', ?)`, key, NowRFC3339Nano())
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func scanVoiceBinding(r rowScanner) (VoiceBinding, error) {
+	var vb VoiceBinding
+	var satID sql.NullString
+	var stubInt int
+	err := r.Scan(&vb.HAConversationID, &satID, &vb.ConversationID, &stubInt, &vb.UpdatedAt)
+	if err != nil {
+		return VoiceBinding{}, err
+	}
+	if satID.Valid {
+		vb.SatelliteID = &satID.String
+	}
+	vb.IsStub = stubInt != 0
+	return vb, nil
+}

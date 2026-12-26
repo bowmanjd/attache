@@ -464,7 +464,7 @@ func (s *Service) SendBridgeMessage(ctx context.Context, platform, conversationI
 		}, nil
 	}
 
-	if _, err := s.dispatchUnsentAndSend(ctx, conv, req.Delivery, true); err != nil {
+	if _, err := s.dispatchUnsentAndSend(ctx, conv, req.Delivery, true, false); err != nil {
 		return SendMessageResult{}, err
 	}
 	msg.SentToAgent = true
@@ -852,7 +852,11 @@ func (s *Service) DeleteConversation(ctx context.Context, memberID, conversation
 	if conv.Owner != "household" && conv.Owner != memberID {
 		return ErrForbidden
 	}
+	return s.hardDeleteConversation(ctx, conv)
+}
 
+func (s *Service) hardDeleteConversation(ctx context.Context, conv store.Conversation) error {
+	conversationID := conv.ID
 	platforms, _ := s.store.ListConversationLinkPlatforms(ctx, conversationID)
 	attachmentPaths, _ := s.store.ListConversationAttachmentPaths(ctx, conversationID)
 
@@ -1127,7 +1131,7 @@ func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv 
 	}
 
 	if triggerImmediately {
-		if _, err := s.dispatchUnsentAndSend(ctx, conv, delivery, isGroup); err != nil {
+		if _, err := s.dispatchUnsentAndSend(ctx, conv, delivery, isGroup, true); err != nil {
 			return SendMessageResult{}, err
 		}
 		msg.SentToAgent = true
@@ -1504,6 +1508,22 @@ func (s *Service) conversationSpec(conv store.Conversation) agent.ConversationSp
 				piThinking = models.MapThinkingLevel(models.CatalogModel{}, conv.ThinkingLevel)
 			}
 		}
+	} else if conv.Origin == "voice_live" && conv.ThinkingLevel != "" {
+		piThinking = models.MapThinkingLevel(models.CatalogModel{}, conv.ThinkingLevel)
+	}
+
+	var appendPrompt string
+	switch conv.Origin {
+	case "voice_live":
+		appendPrompt = strings.TrimSpace(s.cfg.Voice.LiveSystemPrompt)
+		if appendPrompt == "" {
+			appendPrompt = DefaultVoiceLiveSystemPrompt
+		}
+	case "voice_delegation":
+		appendPrompt = strings.TrimSpace(s.cfg.Voice.DelegationSystemPrompt)
+		if appendPrompt == "" {
+			appendPrompt = DefaultVoiceDelegationSystemPrompt
+		}
 	}
 
 	return agent.ConversationSpec{
@@ -1517,6 +1537,7 @@ func (s *Service) conversationSpec(conv store.Conversation) agent.ConversationSp
 		Provider:             provider,
 		ModelID:              modelID,
 		ThinkingLevel:        piThinking,
+		AppendSystemPrompt:   appendPrompt,
 	}
 }
 

@@ -701,6 +701,87 @@ func (s *fakeState) runTurn(prompt string) {
 		})
 	}
 
+	if strings.Contains(prompt, "CALL_RETURN_TO_HOME") {
+		s.writeJSON(map[string]any{
+			"type": "message_start",
+			"message": map[string]any{
+				"role":       "assistant",
+				"stopReason": "pending",
+			},
+		})
+		resText, err := s.callInternalVoice("/internal/agent/voice/return-to-home", map[string]any{})
+		reply := resText
+		if err != nil {
+			reply = "return_to_home error: " + err.Error()
+		}
+		s.emitTextDelta(reply)
+		s.finishAssistant(reply, "stop", false)
+		return
+	}
+
+	if idx := strings.Index(prompt, "CALL_IDENTIFY_SPEAKER:"); idx >= 0 {
+		rawJSON := strings.TrimSpace(prompt[idx+len("CALL_IDENTIFY_SPEAKER:"):])
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(rawJSON), &payload); err != nil {
+			payload = map[string]any{"member": rawJSON}
+		}
+		s.writeJSON(map[string]any{
+			"type": "message_start",
+			"message": map[string]any{
+				"role":       "assistant",
+				"stopReason": "pending",
+			},
+		})
+		switched, msgText, err := s.callInternalIdentifySpeaker(payload)
+		if err != nil {
+			reply := "identify_speaker error: " + err.Error()
+			s.emitTextDelta(reply)
+			s.finishAssistant(reply, "stop", false)
+			return
+		}
+		if switched {
+			// Wait for the gateway's abort signal after stream transfer.
+			select {
+			case <-s.abortCh:
+				s.finishAssistant("", "aborted", true)
+			case <-time.After(2 * time.Second):
+				s.finishAssistant("", "aborted", true)
+			}
+			return
+		}
+		s.emitTextDelta(msgText)
+		s.finishAssistant(msgText, "stop", false)
+		return
+	}
+
+	if strings.Contains(prompt, "LIVE_SLOW") {
+		s.writeJSON(map[string]any{
+			"type": "message_start",
+			"message": map[string]any{
+				"role":       "assistant",
+				"stopReason": "pending",
+			},
+		})
+		pre := "Let me check that information for you right now, it will take just a moment. "
+		s.emitTextDelta(pre)
+
+		select {
+		case steered := <-s.steerCh:
+			tail := "Updated with: " + steered
+			s.emitTextDelta(tail)
+			s.finishAssistant(pre+tail, "stop", false)
+			return
+		case <-s.abortCh:
+			s.finishAssistant(pre, "aborted", true)
+			return
+		case <-time.After(350 * time.Millisecond):
+			tail := "Finished checking **everything** for you."
+			s.emitTextDelta(tail)
+			s.finishAssistant(pre+tail, "stop", false)
+			return
+		}
+	}
+
 	if strings.Contains(prompt, "SLOW") {
 		s.writeJSON(map[string]any{
 			"type": "message_start",
@@ -729,6 +810,10 @@ func (s *fakeState) runTurn(prompt string) {
 
 	var reply string
 	switch {
+	case strings.Contains(prompt, "ASK_WHO_IS_THIS"):
+		reply = "Who is this?"
+	case strings.Contains(prompt, "REPORT_MEMBER"):
+		reply = fmt.Sprintf("Member %s heard: %s", os.Getenv("ATTACHE_MEMBER"), prompt)
 	case strings.Contains(prompt, "HUGE"):
 		reply = "HUGE:" + strings.Repeat("A", 128*1024)
 	case strings.Contains(prompt, "MARKDOWN"):
@@ -784,8 +869,71 @@ func (s *fakeState) finishAssistant(fullText, stopReason string, aborted bool) {
 	})
 	s.writeJSON(map[string]any{"type": "turn_end"})
 	s.writeJSON(map[string]any{"type": "agent_end", "willRetry": false})
+	// Clear streaming state before emitting agent_settled so an immediate follow-up prompt never races.
+	s.mu.Lock()
+	s.isStreaming = false
+	s.mu.Unlock()
 	// Authoritative completion signal.
 	s.writeJSON(map[string]any{"type": "agent_settled", "aborted": aborted})
+}
+
+func (s *fakeState) callInternalVoice(path string, payload map[string]any) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(os.Getenv("ATTACHE_INTERNAL_URL")), "/")
+	token := strings.TrimSpace(os.Getenv("ATTACHE_AGENT_TOKEN"))
+	if base == "" || token == "" {
+		return "", errors.New("missing ATTACHE_INTERNAL_URL or ATTACHE_AGENT_TOKEN")
+	}
+	b, _ := json.Marshal(payload)
+	req, err := http.NewRequest(http.MethodPost, base+path, bytes.NewReader(b))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var parsed struct {
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(raw, &parsed)
+	return parsed.Message, nil
+}
+
+func (s *fakeState) callInternalIdentifySpeaker(payload map[string]any) (bool, string, error) {
+	base := strings.TrimRight(strings.TrimSpace(os.Getenv("ATTACHE_INTERNAL_URL")), "/")
+	token := strings.TrimSpace(os.Getenv("ATTACHE_AGENT_TOKEN"))
+	if base == "" || token == "" {
+		return false, "", errors.New("missing ATTACHE_INTERNAL_URL or ATTACHE_AGENT_TOKEN")
+	}
+	b, _ := json.Marshal(payload)
+	req, err := http.NewRequest(http.MethodPost, base+"/internal/agent/voice/identify-speaker", bytes.NewReader(b))
+	if err != nil {
+		return false, "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return false, "", err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false, "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var parsed struct {
+		Switched bool   `json:"switched"`
+		Message  string `json:"message"`
+	}
+	_ = json.Unmarshal(raw, &parsed)
+	return parsed.Switched, parsed.Message, nil
 }
 
 func randomID() string {

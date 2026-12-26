@@ -12,19 +12,20 @@ import (
 )
 
 const (
-	DefaultListen             = "127.0.0.1:8085"
-	DefaultIdleTimeout        = 15 * time.Minute
-	DefaultAttachmentMaxBytes = 20 * 1024 * 1024
-	DefaultAttachmentPurgeAge = 24 * time.Hour
-	DefaultDriveExpiry        = 5 * time.Minute
-	DefaultBrowserKeepAlive   = 60 * time.Second
-	DefaultVoiceSwapDelay     = 3 * time.Second
-	DefaultVoiceSpillTimeout  = 60 * time.Second
-	DefaultVoiceBusyCooldown  = 30 * time.Second
-	DefaultGroupDebounce      = 2 * time.Second
-	DefaultGroupTimeout       = 2 * time.Second
-	DefaultPostAttyThreshold  = 0.6
-	DefaultGeneralThreshold   = 0.9
+	DefaultListen              = "127.0.0.1:8085"
+	DefaultIdleTimeout         = 15 * time.Minute
+	DefaultAttachmentMaxBytes  = 20 * 1024 * 1024
+	DefaultAttachmentPurgeAge  = 24 * time.Hour
+	DefaultDriveExpiry         = 5 * time.Minute
+	DefaultBrowserKeepAlive    = 60 * time.Second
+	DefaultVoiceSwapDelay      = 3 * time.Second
+	DefaultVoiceSpillTimeout   = 60 * time.Second
+	DefaultVoiceBusyCooldown   = 30 * time.Second
+	DefaultAttachePipelineName = "Attaché Pipeline"
+	DefaultGroupDebounce       = 2 * time.Second
+	DefaultGroupTimeout        = 2 * time.Second
+	DefaultPostAttyThreshold   = 0.6
+	DefaultGeneralThreshold    = 0.9
 )
 
 // Duration marshals and unmarshals Go duration strings such as "15m" in JSON.
@@ -188,14 +189,17 @@ type GroupDecisionConfig struct {
 }
 
 type VoiceConfig struct {
-	TokenEnv           string   `json:"token_env,omitempty"`
-	DefaultSatelliteID string   `json:"default_satellite_id,omitempty"`
-	ProxyURL           string   `json:"proxy_url,omitempty"`
-	ProxyTokenFile     string   `json:"proxy_token_file,omitempty"`
-	CABundleFile       string   `json:"ca_bundle_file,omitempty"`
-	ModelSwapDelay     Duration `json:"model_swap_delay,omitempty"`
-	LiveSpillTimeout   Duration `json:"live_spill_timeout,omitempty"`
-	BusyCooldown       Duration `json:"busy_cooldown,omitempty"`
+	TokenEnv               string   `json:"token_env,omitempty"`
+	DefaultSatelliteID     string   `json:"default_satellite_id,omitempty"`
+	AttachePipelineName    string   `json:"attache_pipeline_name,omitempty"`
+	LiveSystemPrompt       string   `json:"live_system_prompt,omitempty"`
+	DelegationSystemPrompt string   `json:"delegation_system_prompt,omitempty"`
+	ProxyURL               string   `json:"proxy_url,omitempty"`
+	ProxyTokenFile         string   `json:"proxy_token_file,omitempty"`
+	CABundleFile           string   `json:"ca_bundle_file,omitempty"`
+	ModelSwapDelay         Duration `json:"model_swap_delay,omitempty"`
+	LiveSpillTimeout       Duration `json:"live_spill_timeout,omitempty"`
+	BusyCooldown           Duration `json:"busy_cooldown,omitempty"`
 }
 
 type BrowserConfig struct {
@@ -254,10 +258,11 @@ func Default() *Config {
 			Timeout:           Duration{Duration: DefaultGroupTimeout},
 		},
 		Voice: VoiceConfig{
-			TokenEnv:         "ATTACHE_HA_VOICE_TOKEN",
-			ModelSwapDelay:   Duration{Duration: DefaultVoiceSwapDelay},
-			LiveSpillTimeout: Duration{Duration: DefaultVoiceSpillTimeout},
-			BusyCooldown:     Duration{Duration: DefaultVoiceBusyCooldown},
+			TokenEnv:            "ATTACHE_HA_VOICE_TOKEN",
+			AttachePipelineName: DefaultAttachePipelineName,
+			ModelSwapDelay:      Duration{Duration: DefaultVoiceSwapDelay},
+			LiveSpillTimeout:    Duration{Duration: DefaultVoiceSpillTimeout},
+			BusyCooldown:        Duration{Duration: DefaultVoiceBusyCooldown},
 		},
 		Browser: BrowserConfig{
 			AccessKeyEnv:          "CAMOFOX_ACCESS_KEY",
@@ -325,6 +330,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Voice.BusyCooldown.Duration <= 0 {
 		c.Voice.BusyCooldown.Duration = DefaultVoiceBusyCooldown
+	}
+	if strings.TrimSpace(c.Voice.AttachePipelineName) == "" {
+		c.Voice.AttachePipelineName = DefaultAttachePipelineName
 	}
 	if strings.TrimSpace(c.Browser.AccessKeyEnv) == "" {
 		c.Browser.AccessKeyEnv = "CAMOFOX_ACCESS_KEY"

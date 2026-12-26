@@ -102,6 +102,7 @@ type ConversationSpec struct {
 	Provider             string
 	ModelID              string
 	ThinkingLevel        string
+	AppendSystemPrompt   string
 }
 
 type CallbackScope struct {
@@ -116,6 +117,7 @@ type ManagerConfig struct {
 	Binary           string
 	SessionsDir      string
 	Extensions       []string
+	VoiceExtension   string
 	Skills           []string
 	Tools            string
 	Provider         string
@@ -641,8 +643,14 @@ func (m *Manager) spawnLocked(spec ConversationSpec) (*actor, error) {
 	for _, ext := range m.cfg.Extensions {
 		args = append(args, "--extension", ext)
 	}
+	if spec.Origin == "voice_live" && strings.TrimSpace(m.cfg.VoiceExtension) != "" {
+		args = append(args, "--extension", strings.TrimSpace(m.cfg.VoiceExtension))
+	}
 	for _, skill := range m.cfg.Skills {
 		args = append(args, "--skill", skill)
+	}
+	if prompt := strings.TrimSpace(spec.AppendSystemPrompt); prompt != "" {
+		args = append(args, "--append-system-prompt", prompt)
 	}
 
 	token := randomHex(24)

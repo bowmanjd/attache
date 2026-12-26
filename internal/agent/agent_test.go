@@ -730,3 +730,102 @@ func TestAvailableModelsSetModelTelemetryAndHasActiveTurns(t *testing.T) {
 		t.Fatal("expected HasActiveTurns=false after turn settled")
 	}
 }
+
+func TestVoiceLiveExtensionAndAppendSystemPrompt(t *testing.T) {
+	ctx := context.Background()
+	logPath := filepath.Join(t.TempDir(), "pi-voice.log")
+	voiceExtPath := filepath.Join(t.TempDir(), "attache-voice.ts")
+	if err := os.WriteFile(voiceExtPath, []byte("// stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	doneCh := make(chan agent.Event, 8)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := agent.NewManager(agent.ManagerConfig{
+		Binary:         exe,
+		SessionsDir:    filepath.Join(t.TempDir(), "sessions"),
+		VoiceExtension: voiceExtPath,
+		IdleTimeout:    5 * time.Minute,
+		ShutdownGrace:  2 * time.Second,
+		ExtraEnv: []string{
+			fakepi.EnvHelperMode + "=1",
+			"FAKE_PI_LOG=" + logPath,
+		},
+		OnEvent: func(e agent.Event) {
+			if e.Kind == agent.EventTurnCompleted || e.Kind == agent.EventTurnError {
+				doneCh <- e
+			}
+		},
+	})
+	defer mgr.Shutdown(ctx)
+
+	// Non-voice_live Conversation must NOT pass attache-voice.ts.
+	webSpec := agent.ConversationSpec{
+		ConversationID: "conv_web_only",
+		Owner:          "alice",
+		Origin:         "web",
+	}
+	if err := mgr.SendPrompt(ctx, webSpec, "hello web", agent.DeliveryDefault); err != nil {
+		t.Fatalf("SendPrompt web: %v", err)
+	}
+	_ = waitEvent(t, doneCh)
+
+	delegSpec := agent.ConversationSpec{
+		ConversationID:     "conv_deleg_only",
+		Owner:              "household",
+		Origin:             "voice_delegation",
+		AppendSystemPrompt: "Lead with a short spoken summary.",
+	}
+	if err := mgr.SendPrompt(ctx, delegSpec, "hello delegation", agent.DeliveryDefault); err != nil {
+		t.Fatalf("SendPrompt delegation: %v", err)
+	}
+	_ = waitEvent(t, doneCh)
+
+	// voice_live Conversation MUST pass attache-voice.ts and --append-system-prompt.
+	liveSpec := agent.ConversationSpec{
+		ConversationID:     "conv_live_only",
+		Owner:              "household",
+		Origin:             "voice_live",
+		ThinkingLevel:      "off",
+		AppendSystemPrompt: "Speak in two plain sentences.",
+	}
+	if err := mgr.SendPrompt(ctx, liveSpec, "hello live", agent.DeliveryDefault); err != nil {
+		t.Fatalf("SendPrompt live: %v", err)
+	}
+	_ = waitEvent(t, doneCh)
+
+	rawLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	var startLines []string
+	for _, line := range strings.Split(string(rawLog), "\n") {
+		if strings.HasPrefix(line, "start ") {
+			startLines = append(startLines, line)
+		}
+	}
+	if len(startLines) != 3 {
+		t.Fatalf("expected 3 start lines, got %d:\n%s", len(startLines), string(rawLog))
+	}
+	if strings.Contains(startLines[0], "attache-voice.ts") {
+		t.Errorf("web Conversation must not load attache-voice.ts: %s", startLines[0])
+	}
+	if strings.Contains(startLines[1], "attache-voice.ts") {
+		t.Errorf("voice_delegation Conversation must not load attache-voice.ts: %s", startLines[1])
+	}
+	if !strings.Contains(startLines[1], "--append-system-prompt Lead with a short spoken summary.") {
+		t.Errorf("voice_delegation should pass --append-system-prompt: %s", startLines[1])
+	}
+	if !strings.Contains(startLines[2], "--extension "+voiceExtPath) {
+		t.Errorf("voice_live Conversation must pass --extension %s: %s", voiceExtPath, startLines[2])
+	}
+	if !strings.Contains(startLines[2], "--thinking off") {
+		t.Errorf("voice_live Conversation must pass --thinking off: %s", startLines[2])
+	}
+	if !strings.Contains(startLines[2], "--append-system-prompt Speak in two plain sentences.") {
+		t.Errorf("voice_live Conversation must pass --append-system-prompt: %s", startLines[2])
+	}
+}

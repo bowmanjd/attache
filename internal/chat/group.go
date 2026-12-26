@@ -232,10 +232,10 @@ func (s *Service) evaluateAndMaybeDispatch(ctx context.Context, conversationID, 
 		return
 	}
 
-	_, _ = s.dispatchUnsentAndSend(ctx, conv, delivery, true)
+	_, _ = s.dispatchUnsentAndSend(ctx, conv, delivery, true, true)
 }
 
-func (s *Service) dispatchUnsentAndSend(ctx context.Context, conv store.Conversation, delivery string, isGroup bool) (bool, error) {
+func (s *Service) dispatchUnsentAndSend(ctx context.Context, conv store.Conversation, delivery string, isGroup bool, fromWebOrAPI bool) (bool, error) {
 	mu := s.group.lockFor(conv.ID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -264,6 +264,12 @@ func (s *Service) dispatchUnsentAndSend(ctx context.Context, conv store.Conversa
 		promptText = strings.Join(lines, "\n")
 	} else {
 		promptText = unsent[0].BodyMarkdown
+	}
+
+	if fromWebOrAPI && (conv.Origin == "voice_live" || conv.Origin == "voice_delegation") {
+		if first, err := s.store.ConsumeVoiceWebNotice(ctx, conv.ID); err == nil && first {
+			promptText = promptText + "\n\n" + VoiceToWebChannelNotice
+		}
 	}
 
 	var agentImages []agent.ImageAttachment

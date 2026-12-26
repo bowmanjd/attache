@@ -256,6 +256,10 @@ func runServe(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	voiceExtPath, err := extensions.MaterializeVoice(filepath.Join(runtimeDir, "extensions"))
+	if err != nil {
+		return err
+	}
 
 	extList := append([]string(nil), embeddedExts...)
 	if cfg.Pi.ExtensionsDir != "" {
@@ -316,6 +320,7 @@ func runServe(args []string, stderr io.Writer) error {
 		Binary:           cfg.Pi.Binary,
 		SessionsDir:      cfg.SessionsDir(),
 		Extensions:       extList,
+		VoiceExtension:   voiceExtPath,
 		Skills:           skills,
 		Tools:            cfg.Pi.Tools,
 		Provider:         cfg.Pi.Provider,

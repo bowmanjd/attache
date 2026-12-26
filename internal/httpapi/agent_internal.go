@@ -9,6 +9,7 @@ import (
 
 	"github.com/bowmanjd/attache/internal/agent"
 	"github.com/bowmanjd/attache/internal/chat"
+	"github.com/bowmanjd/attache/internal/voice"
 )
 
 const agentScopeContextKey contextKey = "attache_agent_scope"
@@ -70,6 +71,8 @@ func (s *Server) registerInternalAgentRoutes(mux *http.ServeMux) {
 	s.RegisterAgentRoute(mux, "GET /internal/agent/context", s.handleAgentContext)
 	s.RegisterAgentRoute(mux, "GET /internal/agent/bootstrap", s.handleAgentBootstrap)
 	s.RegisterAgentRoute(mux, "POST /internal/agent/switch-model", s.handleAgentSwitchModel)
+	s.RegisterAgentRoute(mux, "POST /internal/agent/voice/return-to-home", s.handleAgentVoiceReturnToHome)
+	s.RegisterAgentRoute(mux, "POST /internal/agent/voice/identify-speaker", s.handleAgentVoiceIdentifySpeaker)
 }
 
 func (s *Server) handleAgentBootstrap(w http.ResponseWriter, r *http.Request) {
@@ -98,7 +101,59 @@ func (s *Server) handleAgentSwitchModel(w http.ResponseWriter, r *http.Request) 
 		writeServiceError(w, err)
 		return
 	}
+	if res.Delayed && scope.Origin == "voice_live" && s.voice != nil {
+		s.voice.WatchSharedSwitchAnnouncement(scope.VoiceSatelliteID, res.Model, res.DisplayName)
+	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAgentVoiceReturnToHome(w http.ResponseWriter, r *http.Request) {
+	scope, ok := AgentScopeFromContext(r.Context())
+	if !ok {
+		WriteError(w, http.StatusUnauthorized, "unauthorized", "missing agent callback scope", nil)
+		return
+	}
+	if s.voice == nil {
+		WriteError(w, http.StatusServiceUnavailable, "voice_unavailable", "voice service is not enabled", nil)
+		return
+	}
+	res, err := s.voice.ReturnToHome(r.Context(), scope)
+	if err != nil {
+		WriteError(w, http.StatusBadGateway, "home_assistant_error", err.Error(), nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAgentVoiceIdentifySpeaker(w http.ResponseWriter, r *http.Request) {
+	scope, ok := AgentScopeFromContext(r.Context())
+	if !ok {
+		WriteError(w, http.StatusUnauthorized, "unauthorized", "missing agent callback scope", nil)
+		return
+	}
+	if s.voice == nil {
+		WriteError(w, http.StatusServiceUnavailable, "voice_unavailable", "voice service is not enabled", nil)
+		return
+	}
+	var req voice.IdentifySpeakerRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
+		return
+	}
+	res, cleanupFn, err := s.voice.IdentifySpeaker(r.Context(), scope, req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	// Run old-turn abort and optional stub deletion after writing the HTTP response
+	// so the old pi process unblocks from its tool HTTP fetch before receiving abort.
+	if cleanupFn != nil {
+		cleanupFn()
+	}
 }
 
 func (s *Server) handleAgentHealth(w http.ResponseWriter, r *http.Request) {
