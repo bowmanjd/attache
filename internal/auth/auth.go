@@ -528,6 +528,7 @@ func hasForbiddenDevProxyHeader(h http.Header) (string, bool) {
 
 func isPublicPath(path string) bool {
 	return strings.HasPrefix(path, "/static/") ||
+		path == "/sw.js" ||
 		path == "/auth/login" ||
 		path == "/auth/callback" ||
 		path == "/auth/logout"

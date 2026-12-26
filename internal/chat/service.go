@@ -19,6 +19,7 @@ import (
 	"github.com/bowmanjd/attache/internal/agent"
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
+	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/transcript"
 )
@@ -99,6 +100,7 @@ type Service struct {
 	store      *store.Store
 	agent      *agent.Manager
 	hub        *events.Hub
+	push       *push.Service
 	roster     *config.MemberRoster
 	transcript *transcript.Writer
 	httpClient *http.Client
@@ -171,6 +173,27 @@ func (s *Service) SetAgentManager(mgr *agent.Manager) {
 
 func (s *Service) SetRoster(roster *config.MemberRoster) {
 	s.roster = roster
+}
+
+func (s *Service) SetPushService(p *push.Service) {
+	s.push = p
+}
+
+func (s *Service) PushService() *push.Service {
+	return s.push
+}
+
+func (s *Service) dispatchPush(fn func(ctx context.Context)) {
+	if s == nil || s.push == nil {
+		return
+	}
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		pushCtx, cancel := context.WithTimeout(s.bgCtx, 15*time.Second)
+		defer cancel()
+		fn(pushCtx)
+	}()
 }
 
 func (s *Service) RosterMembers() []config.MemberEntry {
@@ -437,6 +460,13 @@ func (s *Service) SendBridgeMessage(ctx context.Context, platform, conversationI
 
 	if !shouldTrigger {
 		s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
+		if len(conv.Participants) >= 2 {
+			convCopy := conv
+			msgCopy := msg
+			s.dispatchPush(func(pctx context.Context) {
+				s.push.NotifyGroupMessage(pctx, convCopy, msgCopy)
+			})
+		}
 		return SendMessageResult{
 			Action:  "stored",
 			Message: &msg,
@@ -448,6 +478,13 @@ func (s *Service) SendBridgeMessage(ctx context.Context, platform, conversationI
 	}
 	msg.SentToAgent = true
 	s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
+	if len(conv.Participants) >= 2 {
+		convCopy := conv
+		msgCopy := msg
+		s.dispatchPush(func(pctx context.Context) {
+			s.push.NotifyGroupMessage(pctx, convCopy, msgCopy)
+		})
+	}
 	return SendMessageResult{
 		Action:  "sent",
 		Message: &msg,
@@ -616,6 +653,9 @@ func (s *Service) GetConversation(ctx context.Context, memberID, conversationID 
 		conv.UnreadCount = unread
 		conv.LastReadMessageID = lastRead
 	}
+	if muted, err := s.store.IsParticipantMuted(ctx, conversationID, memberID); err == nil {
+		conv.Muted = muted
+	}
 	return conv, nil
 }
 
@@ -724,6 +764,14 @@ func (s *Service) AddParticipants(ctx context.Context, actorMemberID, conversati
 		"actor":           actorMemberID,
 	})
 	s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, audience, updated)
+	if len(added) > 0 {
+		convCopy := updated
+		addedCopy := append([]string(nil), added...)
+		actorName := s.MemberDisplayName(actorMemberID)
+		s.dispatchPush(func(pctx context.Context) {
+			s.push.NotifyParticipantsAdded(pctx, convCopy, actorMemberID, actorName, addedCopy)
+		})
+	}
 	return updated, added, nil
 }
 
@@ -804,6 +852,69 @@ func (s *Service) LeaveConversation(ctx context.Context, memberID, conversationI
 	})
 	s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, audience, updated)
 	return nil
+}
+
+func (s *Service) SetConversationMuted(ctx context.Context, memberID, conversationID string, muted bool) (bool, error) {
+	if _, err := s.GetConversation(ctx, memberID, conversationID); err != nil {
+		return false, err
+	}
+	if err := s.store.SetParticipantMuted(ctx, conversationID, memberID, muted); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return false, ErrNotFound
+		}
+		return false, err
+	}
+	s.hub.Publish(events.Event{
+		Type:           events.TypeConversationUpdated,
+		ConversationID: conversationID,
+		Participants:   []string{memberID},
+		Data: map[string]any{
+			"id":    conversationID,
+			"muted": muted,
+		},
+	})
+	return muted, nil
+}
+
+// NotifyBrowserHelpRequest records a browser_help_request notice in the Conversation
+// and delivers the push notification that replaces that turn's Atty-answer notification.
+func (s *Service) NotifyBrowserHelpRequest(ctx context.Context, conversationID, body string) (store.Message, error) {
+	conv, err := s.store.GetConversation(ctx, conversationID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.Message{}, ErrNotFound
+		}
+		return store.Message{}, err
+	}
+	text := strings.TrimSpace(body)
+	if text == "" {
+		text = "Atty needs your help in the browser."
+	}
+	msg, err := s.store.CreateMessage(ctx, store.CreateMessageParams{
+		ConversationID:    conv.ID,
+		SenderKind:        "system",
+		SenderDisplayName: "Atty",
+		BodyMarkdown:      text,
+		EventKind:         "browser_help_request",
+		SentToAgent:       true,
+	})
+	if err != nil {
+		return store.Message{}, err
+	}
+	if updatedConv, err := s.store.GetConversation(ctx, conv.ID); err == nil {
+		conv = updatedConv
+		s.syncTranscript(ctx, conv)
+	}
+	s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
+	if s.push != nil {
+		s.push.MarkBrowserHelpTurn(conv.ID)
+		convCopy := conv
+		msgCopy := msg
+		s.dispatchPush(func(pctx context.Context) {
+			s.push.NotifyBrowserHelpRequest(pctx, convCopy, msgCopy)
+		})
+	}
+	return msg, nil
 }
 
 func (s *Service) MarkConversationRead(ctx context.Context, memberID, conversationID string, lastReadMessageID int64) (int64, int, error) {
@@ -1146,6 +1257,13 @@ func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv 
 		}
 		msg.SentToAgent = true
 		s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
+		if isGroup {
+			convCopy := conv
+			msgCopy := msg
+			s.dispatchPush(func(pctx context.Context) {
+				s.push.NotifyGroupMessage(pctx, convCopy, msgCopy)
+			})
+		}
 		return SendMessageResult{
 			Action:  "sent",
 			Message: &msg,
@@ -1153,6 +1271,13 @@ func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv 
 	}
 
 	s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
+	if isGroup {
+		convCopy := conv
+		msgCopy := msg
+		s.dispatchPush(func(pctx context.Context) {
+			s.push.NotifyGroupMessage(pctx, convCopy, msgCopy)
+		})
+	}
 
 	if triggerMode != "never" && isGroup && conv.GroupReplyMode == "auto" && decisionEndpointURL(s.cfg.GroupDecision.URL) != "" {
 		if s.IsStreaming(conv.ID) {
@@ -1379,10 +1504,20 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 			s.syncTranscript(ctx, conv)
 		}
 		s.publishConvEvent(ctx, events.TypeMessageCompleted, conv.ID, conv.Participants, msg)
+		if s.push != nil && !s.push.ConsumeAnswerSuppression(conv.ID) {
+			convCopy := conv
+			msgCopy := msg
+			s.dispatchPush(func(pctx context.Context) {
+				s.push.NotifyAgentAnswer(pctx, convCopy, msgCopy)
+			})
+		}
 		s.maybeStartAutoTitle(ctx, conv, evt.FinalText)
 
 	case agent.EventTurnAborted:
 		s.clearStreamStatus(conv.ID)
+		if s.push != nil {
+			s.push.ClearTurnSuppression(conv.ID)
+		}
 		if evt.ConversationFilePath != "" {
 			_ = s.store.SetConversationAgentFilePath(ctx, conv.ID, evt.ConversationFilePath)
 		}
@@ -1408,6 +1543,9 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 
 	case agent.EventTurnError:
 		s.clearStreamStatus(conv.ID)
+		if s.push != nil {
+			s.push.ClearTurnSuppression(conv.ID)
+		}
 		notice := evt.ErrorMessage
 		if strings.TrimSpace(notice) == "" {
 			notice = "Atty stopped unexpectedly."

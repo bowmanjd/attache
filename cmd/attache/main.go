@@ -24,6 +24,7 @@ import (
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/httpapi"
 	"github.com/bowmanjd/attache/internal/jail"
+	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/web"
 )
@@ -295,8 +296,18 @@ func runServe(args []string, stderr io.Writer) error {
 	selfExe, _ := os.Executable()
 
 	hub := events.NewHub(2048)
+	pushSvc, err := push.New(initCtx, push.Options{
+		Store:      st,
+		Hub:        hub,
+		Subscriber: cfg.ExternalURL,
+	})
+	if err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("init web push: %w", err)
+	}
 	chatSvc := chat.NewService(cfg, st, nil, hub)
 	chatSvc.SetRoster(roster)
+	chatSvc.SetPushService(pushSvc)
 
 	mgr := agent.NewManager(agent.ManagerConfig{
 		Binary:           cfg.Pi.Binary,
@@ -328,12 +339,14 @@ func runServe(args []string, stderr io.Writer) error {
 		Auth:           authSvc,
 		Chat:           chatSvc,
 		Hub:            hub,
+		Push:           pushSvc,
 		AgentCallbacks: mgr,
 	})
 	ui, err := web.New(web.Options{
 		Auth: authSvc,
 		Chat: chatSvc,
 		Hub:  hub,
+		Push: pushSvc,
 	})
 	if err != nil {
 		_ = ln.Close()

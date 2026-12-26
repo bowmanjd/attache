@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{if .Active}}{{.Active.Title}} — Attaché{{else}}Attaché{{end}}</title>
+  <link rel="manifest" href="/static/manifest.webmanifest">
+  <link rel="icon" href="/static/icons/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/css/variables.css">
   <link rel="stylesheet" href="/static/css/app.css">
   <link rel="stylesheet" href="/static/css/chroma.css">
@@ -50,6 +52,7 @@
         {{if .Active}}
         <div class="actions">
           {{template "group_mode_control" .Active}}
+          {{template "mute_control" .Active}}
           <button type="button" data-dialog-open="participants-dialog">Participants</button>
           <button type="button" data-dialog-open="rename-dialog">Rename</button>
           {{if .CanArchive}}{{template "archive_control" .Active}}{{end}}

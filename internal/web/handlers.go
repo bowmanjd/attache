@@ -18,6 +18,7 @@ import (
 	"github.com/bowmanjd/attache/internal/auth"
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/events"
+	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
 )
 
@@ -27,6 +28,7 @@ type Options struct {
 	Auth     *auth.Service
 	Chat     *chat.Service
 	Hub      *events.Hub
+	Push     *push.Service
 	PageSize int
 }
 
@@ -34,6 +36,7 @@ type Server struct {
 	auth     *auth.Service
 	chat     *chat.Service
 	hub      *events.Hub
+	push     *push.Service
 	pageSize int
 	renderer *Renderer
 	tmpl     *template.Template
@@ -114,12 +117,15 @@ type pageData struct {
 }
 
 type settingsPageData struct {
-	Member        string
-	OIDCEnabled   bool
-	Tokens        []store.APIToken
-	CreatedName   string
-	CreatedSecret string
-	Error         string
+	Member            string
+	OIDCEnabled       bool
+	Tokens            []store.APIToken
+	CreatedName       string
+	CreatedSecret     string
+	Error             string
+	PushEnabled       bool
+	PushSubscriptions []store.PushSubscription
+	PushError         string
 }
 
 func New(opts Options) (*Server, error) {
@@ -152,10 +158,15 @@ func New(opts Options) (*Server, error) {
 	if pageSize <= 0 {
 		pageSize = defaultWebPageSize
 	}
+	pushSvc := opts.Push
+	if pushSvc == nil && opts.Chat != nil {
+		pushSvc = opts.Chat.PushService()
+	}
 	return &Server{
 		auth:     opts.Auth,
 		chat:     opts.Chat,
 		hub:      opts.Hub,
+		push:     pushSvc,
 		pageSize: pageSize,
 		renderer: NewRenderer(),
 		tmpl:     tmpl,
@@ -165,16 +176,20 @@ func New(opts Options) (*Server, error) {
 
 func (s *Server) Register(mux *http.ServeMux) {
 	mux.Handle("GET /static/", s.staticFS)
+	mux.HandleFunc("GET /sw.js", s.handleServiceWorker)
 	mux.HandleFunc("GET /{$}", s.handleIndex)
 	mux.HandleFunc("GET /c/{id}", s.handleConversationPage)
 	mux.HandleFunc("GET /settings", s.handleSettingsPage)
 	mux.HandleFunc("POST /ui/tokens", s.handleCreateToken)
 	mux.HandleFunc("POST /ui/tokens/{id}/revoke", s.handleRevokeToken)
+	mux.HandleFunc("GET /ui/push/subscriptions", s.handlePushSectionHTML)
+	mux.HandleFunc("POST /ui/push/subscriptions/{id}/delete", s.handleDeletePushSubscriptionUI)
 	mux.HandleFunc("GET /ui/conversations", s.handleSidebarSearch)
 	mux.HandleFunc("POST /ui/conversations", s.handleCreateConversation)
 	mux.HandleFunc("POST /ui/conversations/{id}/rename", s.handleRenameConversation)
 	mux.HandleFunc("POST /ui/conversations/{id}/archive", s.handleArchiveConversation)
 	mux.HandleFunc("POST /ui/conversations/{id}/delete", s.handleDeleteConversation)
+	mux.HandleFunc("POST /ui/conversations/{id}/mute", s.handleMuteConversationUI)
 	mux.HandleFunc("POST /ui/conversations/{id}/participants", s.handleAddParticipantUI)
 	mux.HandleFunc("POST /ui/conversations/{id}/participants/{member}/remove", s.handleRemoveParticipantUI)
 	mux.HandleFunc("POST /ui/conversations/{id}/leave", s.handleLeaveConversationUI)
@@ -283,6 +298,18 @@ func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+func (s *Server) handleServiceWorker(w http.ResponseWriter, r *http.Request) {
+	raw, err := embeddedFS.ReadFile("static/sw.js")
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Service-Worker-Allowed", "/")
+	_, _ = w.Write(raw)
+}
+
 func (s *Server) handleSettingsPage(w http.ResponseWriter, r *http.Request) {
 	member, ok := s.requireMember(w, r)
 	if !ok {
@@ -297,11 +324,106 @@ func (s *Server) handleSettingsPage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var pushSubs []store.PushSubscription
+	if s.push != nil {
+		var err error
+		pushSubs, err = s.push.ListSubscriptions(r.Context(), member)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
 	s.renderTemplate(w, "settings.html", settingsPageData{
-		Member:      member,
-		OIDCEnabled: s.oidcEnabled(),
-		Tokens:      tokens,
+		Member:            member,
+		OIDCEnabled:       s.oidcEnabled(),
+		Tokens:            tokens,
+		PushEnabled:       s.push != nil,
+		PushSubscriptions: pushSubs,
 	})
+}
+
+func (s *Server) handlePushSectionHTML(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	var pushSubs []store.PushSubscription
+	if s.push != nil {
+		var err error
+		pushSubs, err = s.push.ListSubscriptions(r.Context(), member)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	s.renderTemplate(w, "push_section", settingsPageData{
+		Member:            member,
+		PushEnabled:       s.push != nil,
+		PushSubscriptions: pushSubs,
+	})
+}
+
+func (s *Server) handleDeletePushSubscriptionUI(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	data := settingsPageData{
+		Member:      member,
+		PushEnabled: s.push != nil,
+	}
+	if s.push != nil {
+		if err := s.push.Unsubscribe(r.Context(), member, r.PathValue("id")); err != nil {
+			if errors.Is(err, push.ErrNotFound) {
+				data.PushError = "Device subscription not found."
+			} else {
+				data.PushError = err.Error()
+			}
+		}
+		subs, err := s.push.ListSubscriptions(r.Context(), member)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		data.PushSubscriptions = subs
+	}
+	if r.Header.Get("HX-Request") != "" {
+		s.renderTemplate(w, "push_section", data)
+		return
+	}
+	http.Redirect(w, r, "/settings", http.StatusSeeOther)
+}
+
+func (s *Server) handleMuteConversationUI(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	convID := r.PathValue("id")
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form data", http.StatusBadRequest)
+		return
+	}
+	muted := parseUIVisible(r.FormValue("muted"), false)
+	if _, err := s.chat.SetConversationMuted(r.Context(), member, convID, muted); err != nil {
+		if errors.Is(err, chat.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	conv, err := s.chat.GetConversation(r.Context(), member, convID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if r.Header.Get("HX-Request") == "" {
+		http.Redirect(w, r, "/c/"+convID, http.StatusSeeOther)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(s.renderMuteControlPartial(conv)))
 }
 
 func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
@@ -787,13 +909,15 @@ func (s *Server) handleUIPresence(w http.ResponseWriter, r *http.Request) {
 	}
 	var streamID, convID string
 	var visible bool
+	var pushSubID *string
 
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.Contains(ct, "application/json") {
 		var req struct {
-			StreamID       string `json:"stream_id"`
-			ConversationID string `json:"conversation_id"`
-			Visible        bool   `json:"visible"`
+			StreamID           string  `json:"stream_id"`
+			ConversationID     string  `json:"conversation_id"`
+			Visible            bool    `json:"visible"`
+			PushSubscriptionID *string `json:"push_subscription_id"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "invalid JSON", http.StatusBadRequest)
@@ -802,6 +926,7 @@ func (s *Server) handleUIPresence(w http.ResponseWriter, r *http.Request) {
 		streamID = strings.TrimSpace(req.StreamID)
 		convID = strings.TrimSpace(req.ConversationID)
 		visible = req.Visible
+		pushSubID = req.PushSubscriptionID
 	} else {
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, "invalid form data", http.StatusBadRequest)
@@ -810,6 +935,10 @@ func (s *Server) handleUIPresence(w http.ResponseWriter, r *http.Request) {
 		streamID = strings.TrimSpace(r.FormValue("stream_id"))
 		convID = strings.TrimSpace(r.FormValue("conversation_id"))
 		visible = parseUIVisible(r.FormValue("visible"), false)
+		if r.Form.Has("push_subscription_id") {
+			v := strings.TrimSpace(r.FormValue("push_subscription_id"))
+			pushSubID = &v
+		}
 	}
 
 	if streamID == "" {
@@ -826,7 +955,7 @@ func (s *Server) handleUIPresence(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.hub.UpdatePresence(streamID, member, convID, visible); err != nil {
+	if err := s.hub.UpdatePresenceWithPush(streamID, member, convID, visible, pushSubID); err != nil {
 		if errors.Is(err, events.ErrStreamNotFound) {
 			http.NotFound(w, r)
 			return
@@ -1201,6 +1330,12 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 						out.WriteString(s.renderArchiveControlPartial(conv))
 						out.WriteString(s.renderArchivedBannerPartial(conv))
 						out.WriteString(s.renderGroupModeControlPartial(conv))
+					} else if m, ok := evt.Data.(map[string]any); ok {
+						if _, hasMuted := m["muted"]; hasMuted {
+							if conv, err := s.chat.GetConversation(r.Context(), member, activeConvID); err == nil {
+								out.WriteString(s.renderMuteControlPartial(conv))
+							}
+						}
 					}
 				}
 				writeSSEHTML(w, rc, evt.ID, out.String())
@@ -1398,6 +1533,12 @@ func (s *Server) renderGroupModeControlPartial(conv store.Conversation) string {
 	var buf bytes.Buffer
 	_ = s.tmpl.ExecuteTemplate(&buf, "group_mode_control", conv)
 	return `<hx-partial hx-target="#group-mode-control" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
+}
+
+func (s *Server) renderMuteControlPartial(conv store.Conversation) string {
+	var buf bytes.Buffer
+	_ = s.tmpl.ExecuteTemplate(&buf, "mute_control", conv)
+	return `<hx-partial hx-target="#mute-control" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
 }
 
 func (s *Server) renderMentionMenuPartial(targets []mentionTarget) string {
