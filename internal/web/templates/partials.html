@@ -1,8 +1,37 @@
 {{define "sidebar_items"}}
 {{range .Conversations}}
 <li>
-  <a href="/c/{{.ID}}"{{if eq .ID $.ActiveID}} aria-current="page"{{end}}>{{.Title}}</a>
+  <a href="/c/{{.ID}}"{{if eq .ID $.ActiveID}} aria-current="page"{{end}}>
+    <span>{{.Title}}</span>
+    {{if .ArchivedAt}}<small>Archived</small>{{end}}
+  </a>
 </li>
+{{else}}
+<li class="empty-note">No matching Conversations.</li>
+{{end}}
+{{end}}
+
+{{define "archive_control"}}
+<form id="archive-control" method="post" action="/ui/conversations/{{.ID}}/archive" hx-post="/ui/conversations/{{.ID}}/archive" hx-swap="none">
+  {{if .ArchivedAt}}
+  <input type="hidden" name="archived" value="false">
+  <button type="submit">Restore</button>
+  {{else}}
+  <input type="hidden" name="archived" value="true">
+  <button type="submit">Archive</button>
+  {{end}}
+</form>
+{{end}}
+
+{{define "archived_banner"}}
+<p id="archived-banner" class="banner" data-variant="warning" role="status"{{if not .ArchivedAt}} hidden{{end}}>This Conversation is archived. Sending a new message restores it automatically.</p>
+{{end}}
+
+{{define "history_loader"}}
+{{if .HasMore}}
+<div id="history-loader" class="history-loader">
+  <button type="button" hx-get="/ui/conversations/{{.ConversationID}}/messages?before={{.NextBefore}}" hx-target="#history-loader" hx-swap="outerHTML">Load older messages</button>
+</div>
 {{end}}
 {{end}}
 
@@ -13,13 +42,35 @@
     <time datetime="{{.CreatedAt}}">{{.CreatedAt}}</time>
   </header>
   {{if .ToolSummary}}
-  <details>
-    <summary>Used {{.ToolSummary.Count}} tool{{if ne .ToolSummary.Count 1}}s{{end}}</summary>
-    <ul>
-      {{range .ToolSummary.Names}}<li>{{.}}</li>{{end}}
-    </ul>
+  <details class="tool-trace" hx-get="/ui/conversations/{{.ConversationID}}/messages/{{.ID}}/steps" hx-trigger="toggle[this.open] once" hx-target="#msg-steps-{{.ID}}" hx-swap="innerHTML">
+    <summary>{{if gt .ToolSummary.Count 0}}Used {{.ToolSummary.Count}} tool{{if ne .ToolSummary.Count 1}}s{{end}}{{else}}Thought process{{end}}</summary>
+    <div id="msg-steps-{{.ID}}" class="steps">
+      <p>Loading steps…</p>
+    </div>
   </details>
   {{end}}
   <div class="markdown">{{.BodyHTML}}</div>
 </article>
+{{end}}
+
+{{define "message_steps"}}
+{{range .}}
+{{if eq .Kind "thinking"}}
+<article class="step" data-variant="thinking">
+  <header><strong>Thinking</strong></header>
+  <p>{{.Text}}</p>
+</article>
+{{else}}
+<article class="step" data-variant="{{if .IsError}}danger{{else}}tool{{end}}">
+  <header>
+    <strong>{{.ToolName}}</strong>
+    {{if .IsError}}<span>Error</span>{{end}}
+  </header>
+  {{if .InputJSON}}<pre><code>{{.InputJSON}}</code></pre>{{end}}
+  {{if .Output}}<pre><code>{{.Output}}</code></pre>{{end}}
+</article>
+{{end}}
+{{else}}
+<p>No detailed steps recorded.</p>
+{{end}}
 {{end}}

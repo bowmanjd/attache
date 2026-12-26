@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,19 +30,31 @@ func TestMain(m *testing.M) {
 }
 
 type testEnv struct {
-	server  *httptest.Server
-	store   *store.Store
-	hub     *events.Hub
-	agent   *agent.Manager
-	chat    *chat.Service
-	logPath string
+	server        *httptest.Server
+	cfg           *config.Config
+	store         *store.Store
+	hub           *events.Hub
+	agent         *agent.Manager
+	chat          *chat.Service
+	logPath       string
+	transcriptDir string
 }
 
-func newTestEnv(t *testing.T, ringCap int) *testEnv {
+func newTestEnv(t *testing.T, ringCap int, cfgMods ...func(*config.Config)) *testEnv {
 	t.Helper()
 	dir := t.TempDir()
+	transcriptDir := filepath.Join(dir, "transcripts")
 	cfg := config.Default()
 	cfg.StateDir = dir
+	cfg.Transcripts = config.TranscriptsConfig{
+		MemberDirTemplate: filepath.Join(transcriptDir, "{member}", "conversations"),
+		HouseholdDir:      filepath.Join(transcriptDir, "shared", "conversations"),
+	}
+	for _, mod := range cfgMods {
+		if mod != nil {
+			mod(cfg)
+		}
+	}
 	logPath := filepath.Join(dir, "fake-pi.log")
 
 	st, err := store.Open(cfg.DBPath())
@@ -80,17 +93,20 @@ func newTestEnv(t *testing.T, ringCap int) *testEnv {
 
 	t.Cleanup(func() {
 		srv.Close()
+		chatSvc.Close()
 		_ = mgr.Shutdown(context.Background())
 		_ = st.Close()
 	})
 
 	return &testEnv{
-		server:  srv,
-		store:   st,
-		hub:     hub,
-		agent:   mgr,
-		chat:    chatSvc,
-		logPath: logPath,
+		server:        srv,
+		cfg:           cfg,
+		store:         st,
+		hub:           hub,
+		agent:         mgr,
+		chat:          chatSvc,
+		logPath:       logPath,
+		transcriptDir: transcriptDir,
 	}
 }
 
@@ -321,6 +337,422 @@ func TestSteerAndAbortOverHTTP(t *testing.T) {
 			break
 		}
 	}
+}
+
+func TestSearchPaginationArchiveAndHardDeleteCleanup(t *testing.T) {
+	env := newTestEnv(t, 128)
+	conv := createConversation(t, env.server.URL)
+
+	// Open SSE stream to observe turn completions and conversation_updated broadcasts.
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, env.server.URL+"/api/v1/events?conversation_id="+conv.ID, nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+	reader := bufio.NewReader(sseResp.Body)
+	_ = readSSEFrame(t, reader) // connected
+
+	// Send two turns (4 messages total) to populate FTS5, JSONL, and Markdown transcript.
+	for _, body := range []string{
+		"How do I roast root parsnips for winter supper?",
+		"What temperature works best for carrots too?",
+	} {
+		st, respBody := postJSON(t, env.server.URL+"/api/v1/conversations/"+conv.ID+"/messages", map[string]any{"body": body})
+		if st != http.StatusCreated {
+			t.Fatalf("POST message status = %d body = %s", st, respBody)
+		}
+		for {
+			ev := readSSEFrame(t, reader)
+			if ev.Event == events.TypeMessageCompleted {
+				break
+			}
+		}
+	}
+
+	// Verify pagination: limit=2 returns latest 2 with has_more=true and next_before.
+	var page1 struct {
+		Messages   []store.Message `json:"messages"`
+		HasMore    bool            `json:"has_more"`
+		NextBefore int64           `json:"next_before"`
+	}
+	getJSON(t, env.server.URL+"/api/v1/conversations/"+conv.ID+"/messages?limit=2", &page1)
+	if !page1.HasMore || len(page1.Messages) != 2 || page1.NextBefore != page1.Messages[0].ID {
+		t.Fatalf("page1 = %+v, want 2 messages with has_more=true and next_before=%d", page1, page1.Messages[0].ID)
+	}
+
+	var page2 struct {
+		Messages []store.Message `json:"messages"`
+		HasMore  bool            `json:"has_more"`
+	}
+	getJSON(t, env.server.URL+"/api/v1/conversations/"+conv.ID+"/messages?before="+strconv.FormatInt(page1.NextBefore, 10)+"&limit=2", &page2)
+	if page2.HasMore || len(page2.Messages) != 2 || page2.Messages[1].ID >= page1.Messages[0].ID {
+		t.Fatalf("page2 = %+v, want older 2 messages with has_more=false", page2)
+	}
+
+	// Verify FTS5 prefix search finds conversation by body text.
+	var searchRes struct {
+		Conversations []store.Conversation `json:"conversations"`
+	}
+	getJSON(t, env.server.URL+"/api/v1/conversations?q=parsn", &searchRes)
+	if len(searchRes.Conversations) != 1 || searchRes.Conversations[0].ID != conv.ID {
+		t.Fatalf("search q=parsn = %+v", searchRes.Conversations)
+	}
+
+	// Verify derived Markdown transcript exists with immutable filename.
+	transcriptDir := filepath.Join(env.transcriptDir, "alice", "conversations")
+	transcriptPath := filepath.Join(transcriptDir, conv.CreatedAt[:10]+"_"+conv.ID+".md")
+	rawTranscript, err := os.ReadFile(transcriptPath)
+	if err != nil {
+		t.Fatalf("expected transcript at %s: %v", transcriptPath, err)
+	}
+	if !strings.Contains(string(rawTranscript), "member: alice") || !strings.Contains(string(rawTranscript), "parsnips") {
+		t.Fatalf("unexpected transcript contents:\n%s", string(rawTranscript))
+	}
+
+	// Manual rename sets title_source=manual and updates transcript in place (same filename).
+	patchStatus, patchBody := patchJSON(t, env.server.URL+"/api/v1/conversations/"+conv.ID, map[string]any{
+		"title": "Root Vegetable Roasting",
+	})
+	if patchStatus != http.StatusOK {
+		t.Fatalf("PATCH title status = %d body = %s", patchStatus, patchBody)
+	}
+	var renamed store.Conversation
+	_ = json.Unmarshal([]byte(patchBody), &renamed)
+	if renamed.Title != "Root Vegetable Roasting" || renamed.TitleSource != "manual" {
+		t.Fatalf("renamed conv = %+v", renamed)
+	}
+	rawRenamed, _ := os.ReadFile(transcriptPath)
+	if !strings.Contains(string(rawRenamed), "title: Root Vegetable Roasting") {
+		t.Fatalf("transcript title not updated after rename:\n%s", string(rawRenamed))
+	}
+
+	// Archive hides from default list, keeps searchable under archived=true and archived=all.
+	archStatus, _ := patchJSON(t, env.server.URL+"/api/v1/conversations/"+conv.ID, map[string]any{"archived": true})
+	if archStatus != http.StatusOK {
+		t.Fatalf("archive status = %d", archStatus)
+	}
+	var activeAfterArch struct {
+		Conversations []store.Conversation `json:"conversations"`
+	}
+	getJSON(t, env.server.URL+"/api/v1/conversations", &activeAfterArch)
+	if len(activeAfterArch.Conversations) != 0 {
+		t.Fatalf("archived conv leaked into default list: %+v", activeAfterArch.Conversations)
+	}
+	var onlyArch struct {
+		Conversations []store.Conversation `json:"conversations"`
+	}
+	getJSON(t, env.server.URL+"/api/v1/conversations?archived=true", &onlyArch)
+	if len(onlyArch.Conversations) != 1 || onlyArch.Conversations[0].ID != conv.ID {
+		t.Fatalf("archived=true = %+v", onlyArch.Conversations)
+	}
+	var allArchSearch struct {
+		Conversations []store.Conversation `json:"conversations"`
+	}
+	getJSON(t, env.server.URL+"/api/v1/conversations?q=Roasting&archived=all", &allArchSearch)
+	if len(allArchSearch.Conversations) != 1 || allArchSearch.Conversations[0].ID != conv.ID {
+		t.Fatalf("archived=all search = %+v", allArchSearch.Conversations)
+	}
+
+	// New message automatically unarchives the Conversation.
+	st, _ := postJSON(t, env.server.URL+"/api/v1/conversations/"+conv.ID+"/messages", map[string]any{"body": "Add thyme too?"})
+	if st != http.StatusCreated {
+		t.Fatalf("unarchive send status = %d", st)
+	}
+	for {
+		ev := readSSEFrame(t, reader)
+		if ev.Event == events.TypeMessageCompleted {
+			break
+		}
+	}
+	var unarchivedList struct {
+		Conversations []store.Conversation `json:"conversations"`
+	}
+	getJSON(t, env.server.URL+"/api/v1/conversations", &unarchivedList)
+	if len(unarchivedList.Conversations) != 1 || unarchivedList.Conversations[0].ArchivedAt != nil {
+		t.Fatalf("expected auto-unarchived conv in default list: %+v", unarchivedList.Conversations)
+	}
+
+	// Attach a dummy file in attachments table to verify hard Delete cleans up attachment files too.
+	attFile := filepath.Join(env.cfg.AttachmentsDir(), "att_test1")
+	_ = os.MkdirAll(filepath.Dir(attFile), 0o750)
+	if err := os.WriteFile(attFile, []byte("png-bytes"), 0o600); err != nil {
+		t.Fatalf("write dummy attachment: %v", err)
+	}
+	if _, err := env.store.DB().Exec(
+		`INSERT INTO attachments(id, conversation_id, uploaded_by, mime_type, size_bytes, storage_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		"att_test1", conv.ID, "alice", "image/png", 9, attFile, store.NowRFC3339(),
+	); err != nil {
+		t.Fatalf("insert attachment row: %v", err)
+	}
+
+	// Capture pi JSONL session file path before hard Delete.
+	dbConv, err := env.store.GetConversation(context.Background(), conv.ID)
+	if err != nil || dbConv.AgentFilePath == nil || *dbConv.AgentFilePath == "" {
+		t.Fatalf("expected non-empty AgentFilePath on dbConv, got %+v err=%v", dbConv, err)
+	}
+	jsonlPath := *dbConv.AgentFilePath
+	if _, err := os.Stat(jsonlPath); err != nil {
+		t.Fatalf("expected JSONL file at %s before delete: %v", jsonlPath, err)
+	}
+
+	// Hard Delete removes SQLite rows, pi JSONL file, attachment file, and Markdown transcript.
+	delReq, _ := http.NewRequest(http.MethodDelete, env.server.URL+"/api/v1/conversations/"+conv.ID, nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("DELETE conversation: %v", err)
+	}
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE status = %d, want 204", delResp.StatusCode)
+	}
+
+	if env.agent.IsRunning(conv.ID) {
+		t.Fatal("agent process still running after hard Delete")
+	}
+	if _, err := os.Stat(jsonlPath); !os.IsNotExist(err) {
+		t.Fatalf("expected JSONL file %s deleted, stat err = %v", jsonlPath, err)
+	}
+	if _, err := os.Stat(transcriptPath); !os.IsNotExist(err) {
+		t.Fatalf("expected transcript %s deleted, stat err = %v", transcriptPath, err)
+	}
+	if _, err := os.Stat(attFile); !os.IsNotExist(err) {
+		t.Fatalf("expected attachment %s deleted, stat err = %v", attFile, err)
+	}
+	getResp, _ := http.Get(env.server.URL + "/api/v1/conversations/" + conv.ID)
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET after delete status = %d, want 404", getResp.StatusCode)
+	}
+}
+
+func TestOnDemandToolStepsEndpointWithoutLiveAgent(t *testing.T) {
+	env := newTestEnv(t, 64)
+	conv := createConversation(t, env.server.URL)
+
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, env.server.URL+"/api/v1/events?conversation_id="+conv.ID, nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+	reader := bufio.NewReader(sseResp.Body)
+	_ = readSSEFrame(t, reader) // connected
+
+	postJSON(t, env.server.URL+"/api/v1/conversations/"+conv.ID+"/messages", map[string]any{"body": "TOOL weather check"})
+
+	var assistantMsgID int64
+	var sawStatus bool
+	for {
+		ev := readSSEFrame(t, reader)
+		if ev.Event == events.TypeAnswerStatus {
+			sawStatus = true
+		}
+		if ev.Event == events.TypeMessageCompleted {
+			var payload struct {
+				Data store.Message `json:"data"`
+			}
+			_ = json.Unmarshal([]byte(ev.Data), &payload)
+			assistantMsgID = payload.Data.ID
+			break
+		}
+	}
+	if !sawStatus {
+		t.Fatal("expected answer_status SSE event during tool execution")
+	}
+	if assistantMsgID == 0 {
+		t.Fatal("missing assistant message ID from message_completed")
+	}
+
+	// Shut down the pi process so /steps proves on-demand disk JSONL reading without launching pi.
+	if _, err := env.agent.CloseConversation(context.Background(), conv.ID); err != nil {
+		t.Fatalf("CloseConversation: %v", err)
+	}
+
+	var stepsResp struct {
+		Steps []agent.Step `json:"steps"`
+	}
+	getJSON(t, env.server.URL+"/api/v1/conversations/"+conv.ID+"/messages/"+strconv.FormatInt(assistantMsgID, 10)+"/steps", &stepsResp)
+	if env.agent.IsRunning(conv.ID) {
+		t.Fatal("GET /steps must not spawn a pi process")
+	}
+
+	var sawThinking, sawTool bool
+	for _, st := range stepsResp.Steps {
+		if st.Kind == agent.StepThinking && st.Text != "" {
+			sawThinking = true
+		}
+		if st.Kind == agent.StepToolCall && st.ToolName == "web_search" && strings.Contains(st.Output, "TOOL weather check") {
+			sawTool = true
+		}
+	}
+	if !sawThinking || !sawTool {
+		t.Fatalf("expected thinking and web_search steps, got %+v", stepsResp.Steps)
+	}
+
+	// Non-agent message returns empty steps; unknown message returns 404.
+	var userSteps struct {
+		Steps []agent.Step `json:"steps"`
+	}
+	getJSON(t, env.server.URL+"/api/v1/conversations/"+conv.ID+"/messages/"+strconv.FormatInt(assistantMsgID-1, 10)+"/steps", &userSteps)
+	if len(userSteps.Steps) != 0 {
+		t.Fatalf("expected 0 steps for user message, got %+v", userSteps.Steps)
+	}
+	notFoundResp, err := http.Get(env.server.URL + "/api/v1/conversations/" + conv.ID + "/messages/999999/steps")
+	if err != nil {
+		t.Fatalf("GET unknown message steps: %v", err)
+	}
+	notFoundResp.Body.Close()
+	if notFoundResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown message steps status = %d, want 404", notFoundResp.StatusCode)
+	}
+}
+
+func TestAutoTitlingBackgroundAndManualRenameGuard(t *testing.T) {
+	var titleCalls int
+	blockSecond := make(chan struct{})
+	secondStarted := make(chan struct{})
+
+	titleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		titleCalls++
+		callNum := titleCalls
+		if callNum == 2 {
+			close(secondStarted)
+			<-blockSecond
+		}
+		title := `"Roasted Parsnips Recipe"`
+		if callNum == 2 {
+			title = "Should Not Overwrite Manual"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": title}},
+			},
+		})
+	}))
+	defer titleSrv.Close()
+
+	env := newTestEnv(t, 64, func(cfg *config.Config) {
+		cfg.Models.TitleModel = "fast"
+		cfg.Models.TitleURL = titleSrv.URL
+	})
+
+	// Conversation 1: auto-title upgrades immediate snippet after turn 1 completes.
+	conv1 := createConversation(t, env.server.URL)
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, env.server.URL+"/api/v1/events?conversation_id="+conv1.ID, nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+	reader := bufio.NewReader(sseResp.Body)
+	_ = readSSEFrame(t, reader) // connected
+
+	longPrompt := "Can you give me a detailed recipe for roasting parsnips and carrots with olive oil and rosemary for dinner tonight?"
+	postJSON(t, env.server.URL+"/api/v1/conversations/"+conv1.ID+"/messages", map[string]any{"body": longPrompt})
+
+	// Wait for conversation_updated carrying the background auto-generated title.
+	var gotAutoTitle bool
+	deadline := time.Now().Add(5 * time.Second)
+	for !gotAutoTitle && time.Now().Before(deadline) {
+		ev := readSSEFrame(t, reader)
+		if ev.Event == events.TypeConversationUpdated && strings.Contains(ev.Data, "Roasted Parsnips Recipe") {
+			gotAutoTitle = true
+		}
+	}
+	if !gotAutoTitle {
+		t.Fatal("did not receive conversation_updated with background generated title")
+	}
+
+	var gotConv store.Conversation
+	getJSON(t, env.server.URL+"/api/v1/conversations/"+conv1.ID, &gotConv)
+	if gotConv.Title != "Roasted Parsnips Recipe" || gotConv.TitleSource != "auto" {
+		t.Fatalf("conv1 after auto-title = %+v", gotConv)
+	}
+
+	// Transcript file reflects the updated auto-title at the same immutable path.
+	transcriptPath := filepath.Join(env.transcriptDir, "alice", "conversations", conv1.CreatedAt[:10]+"_"+conv1.ID+".md")
+	rawT, err := os.ReadFile(transcriptPath)
+	if err != nil || !strings.Contains(string(rawT), "title: Roasted Parsnips Recipe") {
+		t.Fatalf("expected updated transcript title at %s, err=%v content=%s", transcriptPath, err, string(rawT))
+	}
+
+	// Second turn on conv1 must NOT call the title model again.
+	postJSON(t, env.server.URL+"/api/v1/conversations/"+conv1.ID+"/messages", map[string]any{"body": "Second question"})
+	for {
+		ev := readSSEFrame(t, reader)
+		if ev.Event == events.TypeMessageCompleted {
+			break
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	if titleCalls != 1 {
+		t.Fatalf("titleCalls after turn 2 = %d, want 1", titleCalls)
+	}
+
+	// Conversation 2: manual rename during in-flight background title call must win.
+	conv2 := createConversation(t, env.server.URL)
+	postJSON(t, env.server.URL+"/api/v1/conversations/"+conv2.ID+"/messages", map[string]any{"body": "Help me plan a weekend hike"})
+
+	select {
+	case <-secondStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for background title request on conv2")
+	}
+
+	patchStatus, _ := patchJSON(t, env.server.URL+"/api/v1/conversations/"+conv2.ID, map[string]any{"title": "Manual Hike Plan"})
+	if patchStatus != http.StatusOK {
+		t.Fatalf("manual rename status = %d", patchStatus)
+	}
+	close(blockSecond)
+	time.Sleep(150 * time.Millisecond)
+
+	var gotConv2 store.Conversation
+	getJSON(t, env.server.URL+"/api/v1/conversations/"+conv2.ID, &gotConv2)
+	if gotConv2.Title != "Manual Hike Plan" || gotConv2.TitleSource != "manual" {
+		t.Fatalf("manual rename was overwritten: %+v", gotConv2)
+	}
+}
+
+func getJSON(t *testing.T, url string, out any) {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("GET %s status = %d body = %s", url, resp.StatusCode, string(raw))
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		t.Fatalf("decode %s: %v", url, err)
+	}
+}
+
+func patchJSON(t *testing.T, url string, payload any) (int, string) {
+	t.Helper()
+	b, _ := json.Marshal(payload)
+	req, _ := http.NewRequest(http.MethodPatch, url, bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("PATCH %s: %v", url, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(raw)
 }
 
 func createConversation(t *testing.T, baseURL string) store.Conversation {

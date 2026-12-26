@@ -46,8 +46,10 @@ const (
 )
 
 type ToolSummary struct {
-	Count int      `json:"count"`
-	Names []string `json:"names"`
+	Count       int      `json:"count"`
+	Names       []string `json:"names,omitempty"`
+	HasThinking bool     `json:"has_thinking,omitempty"`
+	TraceToken  string   `json:"trace_token,omitempty"`
 }
 
 type Event struct {
@@ -234,6 +236,9 @@ func (m *Manager) SendPrompt(ctx context.Context, spec ConversationSpec, message
 	a.settled = false
 	a.textBuf.Reset()
 	a.tools = nil
+	a.toolCallIDs = nil
+	a.entryIDs = nil
+	a.hasThinking = false
 	a.lastActive = time.Now()
 	a.stateMu.Unlock()
 
@@ -288,6 +293,30 @@ func (m *Manager) Stop(ctx context.Context, conversationID string) error {
 		return errors.New(resp.Error)
 	}
 	return nil
+}
+
+// CloseConversation shuts down any active process for conversationID, waits for
+// exit, and returns the process's known on-disk session file path if any.
+func (m *Manager) CloseConversation(ctx context.Context, conversationID string) (string, error) {
+	m.mu.Lock()
+	a, ok := m.actors[conversationID]
+	m.mu.Unlock()
+	if !ok {
+		return "", nil
+	}
+
+	a.stateMu.Lock()
+	sessionFile := a.sessionFile
+	a.stateMu.Unlock()
+
+	a.gracefulShutdown(ctx, m.cfg.ShutdownGrace)
+
+	a.stateMu.Lock()
+	if a.sessionFile != "" {
+		sessionFile = a.sessionFile
+	}
+	a.stateMu.Unlock()
+	return sessionFile, nil
 }
 
 func (m *Manager) Compact(ctx context.Context, spec ConversationSpec) error {
@@ -599,6 +628,9 @@ type actor struct {
 	sessionFile       string
 	textBuf           strings.Builder
 	tools             []string
+	toolCallIDs       []string
+	entryIDs          []string
+	hasThinking       bool
 	closing           bool
 	exited            bool
 
@@ -828,16 +860,45 @@ func (a *actor) handleRecord(raw []byte) {
 				Delta:          delta,
 			})
 		case "thinking_start":
+			a.stateMu.Lock()
+			a.hasThinking = true
+			a.lastActive = time.Now()
+			a.stateMu.Unlock()
 			a.mgr.emit(Event{
 				ConversationID: a.conversationID,
 				Kind:           EventAnswerStatus,
 				StatusText:     "Thinking...",
 			})
+		case "thinking_delta":
+			a.stateMu.Lock()
+			a.hasThinking = true
+			a.lastActive = time.Now()
+			a.stateMu.Unlock()
+		}
+
+	case "entry_appended":
+		var ea struct {
+			Entry struct {
+				ID   string `json:"id"`
+				Type string `json:"type"`
+			} `json:"entry"`
+		}
+		if err := json.Unmarshal(raw, &ea); err != nil {
+			return
+		}
+		if ea.Entry.ID != "" && ea.Entry.Type == "message" {
+			a.stateMu.Lock()
+			if a.turnActive || !a.settled {
+				a.entryIDs = append(a.entryIDs, ea.Entry.ID)
+			}
+			a.lastActive = time.Now()
+			a.stateMu.Unlock()
 		}
 
 	case "tool_execution_start":
 		var te struct {
-			ToolName string `json:"toolName"`
+			ToolCallID string `json:"toolCallId"`
+			ToolName   string `json:"toolName"`
 		}
 		if err := json.Unmarshal(raw, &te); err != nil {
 			return
@@ -845,6 +906,9 @@ func (a *actor) handleRecord(raw []byte) {
 		a.stateMu.Lock()
 		if te.ToolName != "" {
 			a.tools = append(a.tools, te.ToolName)
+		}
+		if te.ToolCallID != "" {
+			a.toolCallIDs = append(a.toolCallIDs, te.ToolCallID)
 		}
 		a.lastActive = time.Now()
 		a.stateMu.Unlock()
@@ -920,18 +984,27 @@ func (a *actor) handleRecord(raw []byte) {
 		a.stateMu.Lock()
 		finalText := a.textBuf.String()
 		toolsCopy := append([]string(nil), a.tools...)
+		toolCallIDsCopy := append([]string(nil), a.toolCallIDs...)
+		entryIDsCopy := append([]string(nil), a.entryIDs...)
+		hasThinking := a.hasThinking
+		sessionFile := a.sessionFile
 		a.textBuf.Reset()
 		a.tools = nil
+		a.toolCallIDs = nil
+		a.entryIDs = nil
+		a.hasThinking = false
 		a.turnActive = false
 		a.settled = true
 		a.lastActive = time.Now()
 		a.stateMu.Unlock()
 
 		var summary *ToolSummary
-		if len(toolsCopy) > 0 {
+		if len(toolsCopy) > 0 || hasThinking {
 			summary = &ToolSummary{
-				Count: len(toolsCopy),
-				Names: toolsCopy,
+				Count:       len(toolsCopy),
+				Names:       toolsCopy,
+				HasThinking: hasThinking,
+				TraceToken:  encodeTraceToken(entryIDsCopy, toolCallIDsCopy),
 			}
 		}
 
@@ -940,17 +1013,19 @@ func (a *actor) handleRecord(raw []byte) {
 
 		if settled.Aborted {
 			a.mgr.emit(Event{
-				ConversationID: a.conversationID,
-				Kind:           EventTurnAborted,
-				FinalText:      finalText,
-				ToolSummary:    summary,
+				ConversationID:       a.conversationID,
+				Kind:                 EventTurnAborted,
+				FinalText:            finalText,
+				ToolSummary:          summary,
+				ConversationFilePath: sessionFile,
 			})
 		} else {
 			a.mgr.emit(Event{
-				ConversationID: a.conversationID,
-				Kind:           EventTurnCompleted,
-				FinalText:      finalText,
-				ToolSummary:    summary,
+				ConversationID:       a.conversationID,
+				Kind:                 EventTurnCompleted,
+				FinalText:            finalText,
+				ToolSummary:          summary,
+				ConversationFilePath: sessionFile,
 			})
 		}
 	}

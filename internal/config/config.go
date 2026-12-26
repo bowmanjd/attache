@@ -132,6 +132,7 @@ type ModelsConfig struct {
 	SmartProxyURL string              `json:"smart_proxy_url,omitempty"`
 	DefaultShared string              `json:"default_shared,omitempty"`
 	TitleModel    string              `json:"title_model,omitempty"`
+	TitleURL      string              `json:"title_url,omitempty"`
 	Catalog       []ModelCatalogEntry `json:"catalog,omitempty"`
 }
 
@@ -306,6 +307,32 @@ func (c *Config) SessionsDir() string {
 
 func (c *Config) AttachmentsDir() string {
 	return filepath.Join(c.StateDir, "attachments")
+}
+
+// TitleEndpointURL returns the OpenAI-compatible chat completions endpoint for
+// background auto-titling, or "" when no resident title model endpoint is configured.
+func (c *Config) TitleEndpointURL() string {
+	if strings.TrimSpace(c.Models.TitleModel) == "" {
+		return ""
+	}
+	base := strings.TrimSpace(c.Models.TitleURL)
+	if base == "" {
+		base = strings.TrimSpace(c.Models.SmartProxyURL)
+	}
+	if base == "" {
+		base = strings.TrimSpace(c.Pi.BaseURL)
+	}
+	if base == "" {
+		return ""
+	}
+	base = strings.TrimRight(base, "/")
+	if strings.HasSuffix(base, "/chat/completions") {
+		return base
+	}
+	if strings.HasSuffix(base, "/v1") {
+		return base + "/chat/completions"
+	}
+	return base + "/v1/chat/completions"
 }
 
 func (c *Config) AgentDirForOwner(owner string) string {
