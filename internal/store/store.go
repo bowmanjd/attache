@@ -95,6 +95,7 @@ type CreateConversationParams struct {
 	TitleSource      string
 	Origin           string
 	VoiceSatelliteID string
+	ThinkingLevel    string
 	GroupReplyMode   string
 	Participants     []string
 	AddedBy          string
@@ -216,6 +217,10 @@ func (s *Store) CreateConversation(ctx context.Context, p CreateConversationPara
 	if groupMode == "" {
 		groupMode = "auto"
 	}
+	thinkingLevel := strings.TrimSpace(p.ThinkingLevel)
+	if thinkingLevel == "" {
+		thinkingLevel = "normal"
+	}
 	now := NowRFC3339()
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -228,9 +233,9 @@ func (s *Store) CreateConversation(ctx context.Context, p CreateConversationPara
 		INSERT INTO conversations (
 			id, owner, title, title_source, origin, voice_satellite_id,
 			thinking_level, group_reply_mode, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, 'normal', ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, p.Owner, title, titleSource, origin, nullString(p.VoiceSatelliteID),
-		groupMode, now, now,
+		thinkingLevel, groupMode, now, now,
 	)
 	if err != nil {
 		return Conversation{}, fmt.Errorf("insert conversation: %w", err)
@@ -854,6 +859,9 @@ func (s *Store) DeleteConversation(ctx context.Context, conversationID string) e
 	// Delete messages explicitly before conversations so external-content FTS5
 	// AFTER DELETE triggers fire even without PRAGMA recursive_triggers.
 	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE conversation_id = ?`, conversationID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM gateway_state WHERE key = ?`, voiceWebNoticeKey(conversationID)); err != nil {
 		return err
 	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM conversations WHERE id = ?`, conversationID)

@@ -63,3 +63,38 @@ func TestMaterializeActivatesExtensionsStrictlyFromConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestMaterializeVoiceExtension(t *testing.T) {
+	dir := t.TempDir()
+
+	path, err := extensions.MaterializeVoice(dir)
+	if err != nil {
+		t.Fatalf("MaterializeVoice: %v", err)
+	}
+	if filepath.Base(path) != "attache-voice.ts" {
+		t.Fatalf("MaterializeVoice basename = %q, want attache-voice.ts", filepath.Base(path))
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read materialized attache-voice.ts: %v", err)
+	}
+	text := string(raw)
+	for _, want := range []string{
+		`ATTACHE_ORIGIN`,
+		`"voice_live"`,
+		`return_to_home`,
+		`identify_speaker`,
+		`/internal/agent/voice/return-to-home`,
+		`/internal/agent/voice/identify-speaker`,
+		`pending_request`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("attache-voice.ts missing expected contract token %q", want)
+		}
+	}
+	for _, forbidden := range []string{"/srv/", "/var/lib/attache"} {
+		if strings.Contains(strings.ToLower(text), forbidden) {
+			t.Errorf("attache-voice.ts must not contain deployment/private string %q", forbidden)
+		}
+	}
+}
