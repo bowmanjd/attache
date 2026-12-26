@@ -82,9 +82,10 @@ func newTestEnv(t *testing.T, ringCap int, cfgMods ...func(*config.Config)) *tes
 	chatSvc.SetAgentManager(mgr)
 
 	api := httpapi.New(httpapi.Options{
-		DevMember: "alice",
-		Chat:      chatSvc,
-		Hub:       hub,
+		DevMember:      "alice",
+		Chat:           chatSvc,
+		Hub:            hub,
+		AgentCallbacks: mgr,
 	})
 	mux := http.NewServeMux()
 	api.Register(mux)
@@ -836,5 +837,208 @@ func readSSEFrame(t *testing.T, r *bufio.Reader) sseFrame {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out reading SSE frame")
 		return sseFrame{}
+	}
+}
+
+func TestInternalAgentAuthLoopbackAndInFlightIdleTracking(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.StateDir = dir
+	cfg.Members.AgentDirTemplate = filepath.Join(dir, "members", "{member}", "pi-agent")
+	cfg.Members.HouseholdAgentDir = filepath.Join(dir, "household-agent")
+	logPath := filepath.Join(dir, "fake-pi.log")
+
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	hub := events.NewHub(64)
+	chatSvc := chat.NewService(cfg, st, nil, hub)
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	// Short idle timeout to verify in-flight /internal/agent/... requests hold the actor alive.
+	mgr := agent.NewManager(agent.ManagerConfig{
+		Binary:        exe,
+		SessionsDir:   cfg.SessionsDir(),
+		IdleTimeout:   140 * time.Millisecond,
+		ShutdownGrace: 500 * time.Millisecond,
+		ExtraEnv: []string{
+			fakepi.EnvHelperMode + "=1",
+			"FAKE_PI_LOG=" + logPath,
+		},
+		OnEvent: chatSvc.HandleAgentEvent,
+	})
+	t.Cleanup(func() { _ = mgr.Shutdown(context.Background()) })
+	chatSvc.SetAgentManager(mgr)
+
+	api := httpapi.New(httpapi.Options{
+		DevMember:      "alice",
+		Chat:           chatSvc,
+		Hub:            hub,
+		AgentCallbacks: mgr,
+	})
+	mux := http.NewServeMux()
+	api.Register(mux)
+
+	// Register a blocking test callback route using the public RegisterAgentRoute helper.
+	enteredCh := make(chan struct{}, 1)
+	releaseCh := make(chan struct{})
+	api.RegisterAgentRoute(mux, "POST /internal/agent/test-hold", func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := httpapi.AgentScopeFromContext(r.Context())
+		if !ok {
+			httpapi.WriteError(w, http.StatusInternalServerError, "missing_scope", "scope missing", nil)
+			return
+		}
+		enteredCh <- struct{}{}
+		<-releaseCh
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(scope)
+	})
+
+	handler := api.Wrap(mux)
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	// 1. Non-loopback RemoteAddr must be rejected with 403 even before token check.
+	nonLoopReq := httptest.NewRequest(http.MethodGet, "/internal/agent/context", nil)
+	nonLoopReq.RemoteAddr = "192.0.2.50:44321"
+	nonLoopRec := httptest.NewRecorder()
+	handler.ServeHTTP(nonLoopRec, nonLoopReq)
+	if nonLoopRec.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback status = %d, want 403 (body=%s)", nonLoopRec.Code, nonLoopRec.Body.String())
+	}
+
+	// 2. Missing bearer token on loopback returns 401 (even in --dev-member mode).
+	resp, err := http.Get(srv.URL + "/internal/agent/context")
+	if err != nil {
+		t.Fatalf("GET without token: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing token status = %d, want 401", resp.StatusCode)
+	}
+
+	// 3. Invalid bearer token on loopback returns 401.
+	badReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/internal/agent/context", nil)
+	badReq.Header.Set("Authorization", "Bearer not-a-real-token")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatalf("GET bad token: %v", err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("invalid token status = %d, want 401", badResp.StatusCode)
+	}
+
+	// 4. Create a household Conversation and start its agent process.
+	conv, err := st.CreateConversation(context.Background(), store.CreateConversationParams{
+		Owner:        "household",
+		Title:        "Family chat",
+		Origin:       "web",
+		Participants: []string{"alice"},
+		AddedBy:      "alice",
+	})
+	if err != nil {
+		t.Fatalf("CreateConversation household: %v", err)
+	}
+
+	status, body := postJSON(t, srv.URL+"/api/v1/conversations/"+conv.ID+"/messages", map[string]any{
+		"body": "Hello household",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("send household message status = %d body = %s", status, body)
+	}
+
+	// Wait briefly for turn to complete while process is still running.
+	var token string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if tok, ok := mgr.ActiveTokenForTest(conv.ID); ok {
+			token = tok
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if token == "" {
+		t.Fatal("expected active agent token for household conversation")
+	}
+
+	// 5. Valid loopback bearer token on /internal/agent/context returns bound scope.
+	ctxReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/internal/agent/context", nil)
+	ctxReq.Header.Set("Authorization", "Bearer "+token)
+	ctxResp, err := http.DefaultClient.Do(ctxReq)
+	if err != nil {
+		t.Fatalf("GET /internal/agent/context: %v", err)
+	}
+	defer ctxResp.Body.Close()
+	if ctxResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(ctxResp.Body)
+		t.Fatalf("GET /internal/agent/context status = %d body = %s", ctxResp.StatusCode, string(raw))
+	}
+	var ctxBody struct {
+		OK             bool   `json:"ok"`
+		ConversationID string `json:"conversation_id"`
+		Owner          string `json:"owner"`
+		BrowserProfile string `json:"browser_profile"`
+		Origin         string `json:"origin"`
+	}
+	if err := json.NewDecoder(ctxResp.Body).Decode(&ctxBody); err != nil {
+		t.Fatalf("decode /internal/agent/context: %v", err)
+	}
+	if !ctxBody.OK || ctxBody.ConversationID != conv.ID || ctxBody.Owner != "household" || ctxBody.BrowserProfile != "household" || ctxBody.Origin != "web" {
+		t.Fatalf("unexpected context payload: %+v", ctxBody)
+	}
+
+	// Verify household Conversation launched with --agent-dir <household-agent-dir>.
+	logRaw, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(logRaw), "--agent-dir "+cfg.Members.HouseholdAgentDir) {
+		t.Fatalf("expected household --agent-dir %q in log:\n%s", cfg.Members.HouseholdAgentDir, string(logRaw))
+	}
+
+	// 6. Start a blocking callback request and hold it longer than IdleTimeout; actor must stay running.
+	holdDone := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/internal/agent/test-hold", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			holdDone <- 0
+			return
+		}
+		defer r.Body.Close()
+		holdDone <- r.StatusCode
+	}()
+
+	select {
+	case <-enteredCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for callback handler entry")
+	}
+
+	time.Sleep(240 * time.Millisecond)
+	if !mgr.IsRunning(conv.ID) {
+		t.Fatal("pi actor shut down while /internal/agent/test-hold callback was in flight")
+	}
+
+	close(releaseCh)
+	if code := <-holdDone; code != http.StatusOK {
+		t.Fatalf("held callback status = %d, want 200", code)
+	}
+
+	// After callback finishes, idle timeout must shut down the actor cleanly.
+	shutdownDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(shutdownDeadline) {
+		if !mgr.IsRunning(conv.ID) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if mgr.IsRunning(conv.ID) {
+		t.Fatal("pi actor did not shut down after callback completed and idle timeout elapsed")
 	}
 }

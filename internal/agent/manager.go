@@ -74,6 +74,7 @@ type SlashCommand struct {
 type ConversationSpec struct {
 	ConversationID       string
 	Owner                string
+	BrowserProfile       string
 	Origin               string
 	VoiceSatelliteID     string
 	AgentDir             string
@@ -81,31 +82,38 @@ type ConversationSpec struct {
 }
 
 type CallbackScope struct {
-	ConversationID   string
-	Owner            string
-	Origin           string
-	VoiceSatelliteID string
+	ConversationID   string `json:"conversation_id"`
+	Owner            string `json:"owner"`
+	BrowserProfile   string `json:"browser_profile"`
+	Origin           string `json:"origin"`
+	VoiceSatelliteID string `json:"satellite_id,omitempty"`
 }
 
 type ManagerConfig struct {
-	Binary        string
-	SessionsDir   string
-	Extensions    []string
-	Skills        []string
-	Tools         string
-	Provider      string
-	Model         string
-	APIKey        string
-	InternalURL   string
-	ProxyURL      string
-	ProxyToken    string
-	CAFile        string
-	CABundleFile  string
-	NoProxy       string
-	IdleTimeout   time.Duration
-	ShutdownGrace time.Duration
-	ExtraEnv      []string
-	OnEvent       func(Event)
+	Binary           string
+	SessionsDir      string
+	Extensions       []string
+	Skills           []string
+	Tools            string
+	Provider         string
+	Model            string
+	APIKey           string
+	InternalURL      string
+	AttacheBinary    string
+	JailPolicyPath   string
+	WebSearchURL     string
+	WebSearchMode    string
+	HomeAssistantURL string
+	ProxyURL         string
+	ProxyToken       string
+	ProxyTokenFile   string
+	CAFile           string
+	CABundleFile     string
+	NoProxy          string
+	IdleTimeout      time.Duration
+	ShutdownGrace    time.Duration
+	ExtraEnv         []string
+	OnEvent          func(Event)
 }
 
 // Manager coordinates per-Conversation agent child processes.
@@ -468,6 +476,11 @@ func (m *Manager) spawnLocked(spec ConversationSpec) (*actor, error) {
 	}
 	setChildOOMScoreAdj(cmd.Process.Pid, childOOMScoreAdj)
 
+	browserProfile := spec.BrowserProfile
+	if browserProfile == "" {
+		browserProfile = spec.Owner
+	}
+
 	act := &actor{
 		mgr:            m,
 		conversationID: spec.ConversationID,
@@ -475,6 +488,7 @@ func (m *Manager) spawnLocked(spec ConversationSpec) (*actor, error) {
 		scope: CallbackScope{
 			ConversationID:   spec.ConversationID,
 			Owner:            spec.Owner,
+			BrowserProfile:   browserProfile,
 			Origin:           spec.Origin,
 			VoiceSatelliteID: spec.VoiceSatelliteID,
 		},
@@ -497,11 +511,16 @@ func (m *Manager) spawnLocked(spec ConversationSpec) (*actor, error) {
 
 func (m *Manager) buildChildEnv(spec ConversationSpec, token string) []string {
 	// Keep child environment minimal so gateway secrets are never passed to agent processes.
-	allowKeys := []string{"PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "USER", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"}
-	env := make([]string, 0, len(allowKeys)+len(m.cfg.ExtraEnv)+10)
+	allowKeys := []string{"PATH", "HOME", "LANG", "TZ", "TMPDIR", "USER", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"}
+	env := make([]string, 0, len(allowKeys)+len(m.cfg.ExtraEnv)+16)
 	for _, k := range allowKeys {
 		if v, ok := os.LookupEnv(k); ok {
 			env = append(env, k+"="+v)
+		}
+	}
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "LC_") {
+			env = append(env, entry)
 		}
 	}
 
@@ -513,8 +532,34 @@ func (m *Manager) buildChildEnv(spec ConversationSpec, token string) []string {
 	if m.cfg.InternalURL != "" {
 		env = append(env, "ATTACHE_INTERNAL_URL="+m.cfg.InternalURL)
 	}
-	if m.cfg.ProxyURL != "" && m.cfg.ProxyToken != "" {
-		proxyVal := strings.Replace(m.cfg.ProxyURL, "://", "://attache:"+m.cfg.ProxyToken+"@", 1)
+	if m.cfg.AttacheBinary != "" {
+		env = append(env, "ATTACHE_BIN="+m.cfg.AttacheBinary)
+	}
+	if m.cfg.JailPolicyPath != "" {
+		env = append(env, "ATTACHE_JAIL_POLICY="+m.cfg.JailPolicyPath)
+	}
+	if m.cfg.WebSearchURL != "" {
+		env = append(env, "ATTACHE_WEB_SEARCH_URL="+m.cfg.WebSearchURL)
+		mode := strings.TrimSpace(m.cfg.WebSearchMode)
+		if mode == "" {
+			mode = "tavily"
+		}
+		env = append(env, "ATTACHE_WEB_SEARCH_MODE="+mode)
+	}
+	if m.cfg.HomeAssistantURL != "" {
+		env = append(env, "ATTACHE_HA_URL="+m.cfg.HomeAssistantURL)
+	}
+
+	proxyToken := m.cfg.ProxyToken
+	if m.cfg.ProxyTokenFile != "" {
+		if raw, err := os.ReadFile(m.cfg.ProxyTokenFile); err == nil {
+			if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
+				proxyToken = trimmed
+			}
+		}
+	}
+	if m.cfg.ProxyURL != "" && proxyToken != "" {
+		proxyVal := strings.Replace(m.cfg.ProxyURL, "://", "://attache:"+proxyToken+"@", 1)
 		env = append(env,
 			"HTTPS_PROXY="+proxyVal,
 			"https_proxy="+proxyVal,
