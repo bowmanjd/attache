@@ -26,6 +26,7 @@ import (
 	"github.com/bowmanjd/attache/internal/jail"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
+	"github.com/bowmanjd/attache/internal/voice"
 	"github.com/bowmanjd/attache/internal/web"
 )
 
@@ -335,11 +336,19 @@ func runServe(args []string, stderr io.Writer) error {
 	chatSvc.SetAgentManager(mgr)
 	chatSvc.StartAttachmentCleanup(0)
 
+	voiceSvc := voice.NewService(voice.ServiceOptions{
+		Config: cfg,
+		Store:  st,
+		Chat:   chatSvc,
+		Hub:    hub,
+	})
+
 	api := httpapi.New(httpapi.Options{
 		Auth:           authSvc,
 		Chat:           chatSvc,
 		Hub:            hub,
 		Push:           pushSvc,
+		Voice:          voiceSvc,
 		AgentCallbacks: mgr,
 	})
 	ui, err := web.New(web.Options{
@@ -377,6 +386,7 @@ func runServe(args []string, stderr io.Writer) error {
 
 	select {
 	case err := <-errCh:
+		voiceSvc.Close()
 		hub.Close()
 		chatSvc.Close()
 		_ = mgr.Shutdown(context.Background())
@@ -385,6 +395,7 @@ func runServe(args []string, stderr io.Writer) error {
 		slog.Info("shutting down Attaché")
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		voiceSvc.Close()
 		hub.Close()
 		chatSvc.Close()
 		_ = mgr.Shutdown(shutCtx)

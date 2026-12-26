@@ -408,7 +408,7 @@ func (s *Store) UnreadCountForMember(ctx context.Context, conversationID, member
 		       (SELECT COUNT(*) FROM messages m
 		        WHERE m.conversation_id = p.conversation_id
 		          AND m.id > COALESCE(p.last_read_message_id, 0)
-		          AND NOT (m.sender_kind = 'member' AND m.sender_id = p.member_id))
+		          AND NOT (m.sender_kind = 'member' AND COALESCE(m.sender_id, '') = p.member_id))
 		FROM participants p
 		WHERE p.conversation_id = ? AND p.member_id = ?`,
 		conversationID, memberID,
@@ -610,7 +610,7 @@ func (s *Store) ListConversations(ctx context.Context, memberID string, opts Con
 		       (SELECT COUNT(*) FROM messages m
 		        WHERE m.conversation_id = c.id
 		          AND m.id > COALESCE(p.last_read_message_id, 0)
-		          AND NOT (m.sender_kind = 'member' AND m.sender_id = p.member_id))
+		          AND NOT (m.sender_kind = 'member' AND COALESCE(m.sender_id, '') = p.member_id))
 		FROM conversations c
 		JOIN participants p ON p.conversation_id = c.id
 		WHERE ` + strings.Join(where, " AND ") + `

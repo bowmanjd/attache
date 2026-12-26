@@ -187,12 +187,14 @@ type GroupDecisionConfig struct {
 }
 
 type VoiceConfig struct {
-	TokenEnv         string   `json:"token_env,omitempty"`
-	ProxyURL         string   `json:"proxy_url,omitempty"`
-	ProxyTokenFile   string   `json:"proxy_token_file,omitempty"`
-	ModelSwapDelay   Duration `json:"model_swap_delay,omitempty"`
-	LiveSpillTimeout Duration `json:"live_spill_timeout,omitempty"`
-	BusyCooldown     Duration `json:"busy_cooldown,omitempty"`
+	TokenEnv           string   `json:"token_env,omitempty"`
+	DefaultSatelliteID string   `json:"default_satellite_id,omitempty"`
+	ProxyURL           string   `json:"proxy_url,omitempty"`
+	ProxyTokenFile     string   `json:"proxy_token_file,omitempty"`
+	CABundleFile       string   `json:"ca_bundle_file,omitempty"`
+	ModelSwapDelay     Duration `json:"model_swap_delay,omitempty"`
+	LiveSpillTimeout   Duration `json:"live_spill_timeout,omitempty"`
+	BusyCooldown       Duration `json:"busy_cooldown,omitempty"`
 }
 
 type BrowserConfig struct {
