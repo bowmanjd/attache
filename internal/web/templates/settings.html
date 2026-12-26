@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Settings — Attaché</title>
+  <link rel="stylesheet" href="/static/css/variables.css">
+  <link rel="stylesheet" href="/static/css/app.css">
+  <script src="/static/vendor/htmx.min.js" defer></script>
+</head>
+<body>
+  <main class="settings-page">
+    <header class="topbar">
+      <h1>Settings</h1>
+      <nav class="topbar-actions" aria-label="Navigation">
+        <a href="/">Back to Conversations</a>
+        <span>{{.Member}}</span>
+        {{if .OIDCEnabled}}
+        <form method="post" action="/auth/logout">
+          <button type="submit" data-variant="ghost">Sign out</button>
+        </form>
+        {{end}}
+      </nav>
+    </header>
+
+    {{template "token_section" .}}
+  </main>
+</body>
+</html>
+
+{{define "token_section"}}
+<section id="token-section" class="settings-panel">
+  <h2>API Tokens</h2>
+  <p>Personal API tokens let scripts and the Attaché CLI act as {{.Member}}. Token secrets are shown once at creation and stored hashed.</p>
+
+  {{if .Error}}
+  <p class="banner" data-variant="danger" role="alert">{{.Error}}</p>
+  {{end}}
+
+  {{if .CreatedSecret}}
+  <article class="notice" data-variant="success" role="status">
+    <h3>Token created: {{.CreatedName}}</h3>
+    <p>Copy this secret now. It will not be shown again.</p>
+    <p><code>{{.CreatedSecret}}</code></p>
+  </article>
+  {{end}}
+
+  <form class="token-form" method="post" action="/ui/tokens" hx-post="/ui/tokens" hx-target="#token-section" hx-swap="outerHTML">
+    <label>
+      Token name
+      <input type="text" name="name" placeholder="e.g. laptop-cli" required>
+    </label>
+    <button type="submit" data-variant="primary">Create token</button>
+  </form>
+
+  {{if .Tokens}}
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th scope="col">Name</th>
+        <th scope="col">Created</th>
+        <th scope="col">Last used</th>
+        <th scope="col">Status</th>
+        <th scope="col">Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Tokens}}
+      <tr>
+        <td>{{.Name}}</td>
+        <td><time datetime="{{.CreatedAt}}">{{.CreatedAt}}</time></td>
+        <td>{{if .LastUsedAt}}<time datetime="{{.LastUsedAt}}">{{.LastUsedAt}}</time>{{else}}Never{{end}}</td>
+        <td>{{if .RevokedAt}}Revoked{{else}}Active{{end}}</td>
+        <td>
+          {{if not .RevokedAt}}
+          <form method="post" action="/ui/tokens/{{.ID}}/revoke" hx-post="/ui/tokens/{{.ID}}/revoke" hx-target="#token-section" hx-swap="outerHTML">
+            <button type="submit" data-variant="danger">Revoke</button>
+          </form>
+          {{end}}
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p>No personal API tokens yet.</p>
+  {{end}}
+</section>
+{{end}}

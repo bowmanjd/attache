@@ -14,21 +14,23 @@ import (
 	"time"
 
 	"github.com/bowmanjd/attache/internal/agent"
+	"github.com/bowmanjd/attache/internal/auth"
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/events"
-	"github.com/bowmanjd/attache/internal/httpapi"
 	"github.com/bowmanjd/attache/internal/store"
 )
 
 const defaultWebPageSize = 50
 
 type Options struct {
+	Auth     *auth.Service
 	Chat     *chat.Service
 	Hub      *events.Hub
 	PageSize int
 }
 
 type Server struct {
+	auth     *auth.Service
 	chat     *chat.Service
 	hub      *events.Hub
 	pageSize int
@@ -66,12 +68,22 @@ type historyLoaderData struct {
 
 type pageData struct {
 	Member        string
+	OIDCEnabled   bool
 	Conversations []store.Conversation
 	Active        *store.Conversation
 	Messages      []messageView
 	HistoryLoader historyLoaderData
 	IsStreaming   bool
 	SlashCommands []agent.SlashCommand
+}
+
+type settingsPageData struct {
+	Member        string
+	OIDCEnabled   bool
+	Tokens        []store.APIToken
+	CreatedName   string
+	CreatedSecret string
+	Error         string
 }
 
 func New(opts Options) (*Server, error) {
@@ -105,6 +117,7 @@ func New(opts Options) (*Server, error) {
 		pageSize = defaultWebPageSize
 	}
 	return &Server{
+		auth:     opts.Auth,
 		chat:     opts.Chat,
 		hub:      opts.Hub,
 		pageSize: pageSize,
@@ -118,6 +131,9 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.Handle("GET /static/", s.staticFS)
 	mux.HandleFunc("GET /{$}", s.handleIndex)
 	mux.HandleFunc("GET /c/{id}", s.handleConversationPage)
+	mux.HandleFunc("GET /settings", s.handleSettingsPage)
+	mux.HandleFunc("POST /ui/tokens", s.handleCreateToken)
+	mux.HandleFunc("POST /ui/tokens/{id}/revoke", s.handleRevokeToken)
 	mux.HandleFunc("GET /ui/conversations", s.handleSidebarSearch)
 	mux.HandleFunc("POST /ui/conversations", s.handleCreateConversation)
 	mux.HandleFunc("POST /ui/conversations/{id}/rename", s.handleRenameConversation)
@@ -130,10 +146,26 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /ui/events", s.handleUIEvents)
 }
 
-func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	member, ok := httpapi.MemberFromContext(r.Context())
+func (s *Server) requireMember(w http.ResponseWriter, r *http.Request) (string, bool) {
+	p, ok := auth.PrincipalFromContext(r.Context())
 	if !ok {
 		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return "", false
+	}
+	if p.Kind != auth.PrincipalMember || p.MemberID == "" {
+		http.Error(w, "Member authentication required", http.StatusForbidden)
+		return "", false
+	}
+	return p.MemberID, true
+}
+
+func (s *Server) oidcEnabled() bool {
+	return s.auth != nil && s.auth.OIDCEnabled()
+}
+
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
 		return
 	}
 	convs, err := s.chat.ListConversations(r.Context(), member, store.ConversationListOptions{})
@@ -147,15 +179,15 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	s.renderPage(w, pageData{
 		Member:        member,
+		OIDCEnabled:   s.oidcEnabled(),
 		Conversations: convs,
 		SlashCommands: s.chat.SlashMenuCommands(r.Context(), member, ""),
 	})
 }
 
 func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) {
-	member, ok := httpapi.MemberFromContext(r.Context())
+	member, ok := s.requireMember(w, r)
 	if !ok {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
 		return
 	}
 	convID := r.PathValue("id")
@@ -188,6 +220,7 @@ func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) 
 
 	s.renderPage(w, pageData{
 		Member:        member,
+		OIDCEnabled:   s.oidcEnabled(),
 		Conversations: convs,
 		Active:        &active,
 		Messages:      s.toMessageViews(page.Messages),
@@ -197,10 +230,109 @@ func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (s *Server) handleSidebarSearch(w http.ResponseWriter, r *http.Request) {
-	member, ok := httpapi.MemberFromContext(r.Context())
+func (s *Server) handleSettingsPage(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
 	if !ok {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+	var tokens []store.APIToken
+	if s.auth != nil {
+		var err error
+		tokens, err = s.auth.ListMemberTokens(r.Context(), member)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	s.renderTemplate(w, "settings.html", settingsPageData{
+		Member:      member,
+		OIDCEnabled: s.oidcEnabled(),
+		Tokens:      tokens,
+	})
+}
+
+func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	if s.auth == nil {
+		http.Error(w, "token management unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form data", http.StatusBadRequest)
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("name"))
+
+	data := settingsPageData{
+		Member:      member,
+		OIDCEnabled: s.oidcEnabled(),
+	}
+	if name == "" {
+		data.Error = "Token name is required."
+	} else {
+		tok, secret, err := s.auth.CreateMemberToken(r.Context(), member, name)
+		if err != nil {
+			data.Error = err.Error()
+		} else {
+			data.CreatedName = tok.Name
+			data.CreatedSecret = secret
+		}
+	}
+	tokens, err := s.auth.ListMemberTokens(r.Context(), member)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	data.Tokens = tokens
+
+	if r.Header.Get("HX-Request") != "" {
+		s.renderTemplate(w, "token_section", data)
+		return
+	}
+	s.renderTemplate(w, "settings.html", data)
+}
+
+func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	if s.auth == nil {
+		http.Error(w, "token management unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	tokenID := r.PathValue("id")
+	data := settingsPageData{
+		Member:      member,
+		OIDCEnabled: s.oidcEnabled(),
+	}
+	if err := s.auth.RevokeMemberToken(r.Context(), tokenID, member); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			data.Error = "Token not found."
+		} else {
+			data.Error = err.Error()
+		}
+	}
+	tokens, err := s.auth.ListMemberTokens(r.Context(), member)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	data.Tokens = tokens
+
+	if r.Header.Get("HX-Request") != "" {
+		s.renderTemplate(w, "token_section", data)
+		return
+	}
+	http.Redirect(w, r, "/settings", http.StatusSeeOther)
+}
+
+func (s *Server) handleSidebarSearch(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
@@ -230,9 +362,8 @@ func (s *Server) handleSidebarSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRenameConversation(w http.ResponseWriter, r *http.Request) {
-	member, ok := httpapi.MemberFromContext(r.Context())
+	member, ok := s.requireMember(w, r)
 	if !ok {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
 		return
 	}
 	convID := r.PathValue("id")
@@ -269,9 +400,8 @@ func (s *Server) handleRenameConversation(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleArchiveConversation(w http.ResponseWriter, r *http.Request) {
-	member, ok := httpapi.MemberFromContext(r.Context())
+	member, ok := s.requireMember(w, r)
 	if !ok {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
 		return
 	}
 	convID := r.PathValue("id")
@@ -309,9 +439,8 @@ func (s *Server) handleArchiveConversation(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request) {
-	member, ok := httpapi.MemberFromContext(r.Context())
+	member, ok := s.requireMember(w, r)
 	if !ok {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
 		return
 	}
 	convID := r.PathValue("id")
@@ -336,9 +465,8 @@ func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleOlderMessages(w http.ResponseWriter, r *http.Request) {
-	member, ok := httpapi.MemberFromContext(r.Context())
+	member, ok := s.requireMember(w, r)
 	if !ok {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
 		return
 	}
 	convID := r.PathValue("id")
@@ -383,9 +511,8 @@ func (s *Server) handleOlderMessages(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMessageStepsHTML(w http.ResponseWriter, r *http.Request) {
-	member, ok := httpapi.MemberFromContext(r.Context())
+	member, ok := s.requireMember(w, r)
 	if !ok {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
 		return
 	}
 	convID := r.PathValue("id")
@@ -433,9 +560,8 @@ func (s *Server) handleMessageStepsHTML(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request) {
-	member, ok := httpapi.MemberFromContext(r.Context())
+	member, ok := s.requireMember(w, r)
 	if !ok {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
 		return
 	}
 	conv, err := s.chat.CreateConversation(r.Context(), member, "", "web")
@@ -453,9 +579,8 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
-	member, ok := httpapi.MemberFromContext(r.Context())
+	member, ok := s.requireMember(w, r)
 	if !ok {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
 		return
 	}
 	convID := r.PathValue("id")
@@ -479,14 +604,22 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		Origin:        "web",
 	})
 	if err != nil {
-		if errors.Is(err, chat.ErrUnknownCommand) || errors.Is(err, chat.ErrInvalidInput) || errors.Is(err, chat.ErrForbidden) {
+		switch {
+		case errors.Is(err, chat.ErrNotFound):
+			http.NotFound(w, r)
+			return
+		case errors.Is(err, chat.ErrForbidden):
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		case errors.Is(err, chat.ErrUnknownCommand), errors.Is(err, chat.ErrInvalidInput):
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
 			_, _ = fmt.Fprintf(w, `<hx-partial hx-target="#composer-error" hx-swap="outerHTML"><p id="composer-error" class="banner" data-variant="danger" role="alert">%s</p></hx-partial>`, template.HTMLEscapeString(err.Error()))
 			return
+		default:
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
 	}
 
 	if res.Action == "new_conversation" && res.Conversation != nil {
@@ -517,13 +650,20 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
-	member, ok := httpapi.MemberFromContext(r.Context())
+	member, ok := s.requireMember(w, r)
 	if !ok {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
 		return
 	}
 	convID := r.PathValue("id")
 	if err := s.chat.Abort(r.Context(), member, convID); err != nil {
+		if errors.Is(err, chat.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		if errors.Is(err, chat.ErrForbidden) {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -536,9 +676,8 @@ func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
-	member, ok := httpapi.MemberFromContext(r.Context())
+	member, ok := s.requireMember(w, r)
 	if !ok {
-		http.Error(w, "authentication required", http.StatusUnauthorized)
 		return
 	}
 	activeConvID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
@@ -800,8 +939,12 @@ func (s *Server) renderResyncPartials(ctx context.Context, member, activeConvID 
 }
 
 func (s *Server) renderPage(w http.ResponseWriter, data pageData) {
+	s.renderTemplate(w, "layout.html", data)
+}
+
+func (s *Server) renderTemplate(w http.ResponseWriter, name string, data any) {
 	var buf bytes.Buffer
-	if err := s.tmpl.ExecuteTemplate(&buf, "layout.html", data); err != nil {
+	if err := s.tmpl.ExecuteTemplate(&buf, name, data); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}

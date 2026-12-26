@@ -19,6 +19,7 @@ import (
 
 var (
 	ErrNotFound                = errors.New("not found")
+	ErrConflict                = errors.New("conflict")
 	ErrAttachmentNotFound      = errors.New("attachment not found")
 	ErrAttachmentForbidden     = errors.New("attachment belongs to another member")
 	ErrAttachmentAlreadyLinked = errors.New("attachment is already linked to a message")
