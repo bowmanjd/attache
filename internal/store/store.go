@@ -16,7 +16,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound = errors.New("not found")
+	ErrConflict = errors.New("conflict")
+)
 
 // Store manages Attaché operational state in SQLite WAL mode.
 // All timestamps are stored as RFC3339 UTC TEXT.

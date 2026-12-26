@@ -33,7 +33,15 @@
       <header class="topbar">
         <button type="button" class="drawer-toggle" data-drawer-toggle aria-label="Toggle Conversations">Menu</button>
         <h2 id="conversation-title">{{if .Active}}{{.Active.Title}}{{else}}Welcome{{end}}</h2>
-        <span>{{.Member}}</span>
+        <nav class="topbar-actions" aria-label="Account">
+          <a href="/settings">Settings</a>
+          <span>{{.Member}}</span>
+          {{if .OIDCEnabled}}
+          <form method="post" action="/auth/logout">
+            <button type="submit" data-variant="ghost">Sign out</button>
+          </form>
+          {{end}}
+        </nav>
       </header>
 
       <p id="reconnect-banner" class="banner" data-variant="warning" role="status" hidden>Reconnecting to Attaché…</p>

@@ -3,6 +3,7 @@ package config_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -122,6 +123,112 @@ func TestValidateDevMemberGuards(t *testing.T) {
 			err := cfg.ValidateDevMember(tc.devMember)
 			if (err != nil) != tc.wantErr {
 				t.Errorf("ValidateDevMember(%q) err = %v, wantErr = %v", tc.devMember, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestLoadMemberRosterFromFileAndCredentialsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	rosterJSON := `{
+		"members": [
+			{
+				"name": "alice",
+				"oidc_username": "AliceUser",
+				"display_name": "Alice",
+				"browser_profile": {"instance": 1, "user_id": "alice-browser"}
+			},
+			{
+				"name": "bob",
+				"oidc_username": "bob-oidc"
+			}
+		],
+		"household": {
+			"browser_profile": {"instance": 5, "user_id": "household-browser"}
+		}
+	}`
+
+	// 1. Explicit members.file path.
+	rosterPath := filepath.Join(dir, "custom-members.json")
+	if err := os.WriteFile(rosterPath, []byte(rosterJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Members.File = rosterPath
+
+	roster, err := cfg.LoadMemberRoster()
+	if err != nil {
+		t.Fatalf("LoadMemberRoster(explicit): %v", err)
+	}
+	entry, ok := roster.LookupOIDCUsername("aliceuser")
+	if !ok || entry.Name != "alice" || entry.DisplayName != "Alice" {
+		t.Fatalf("LookupOIDCUsername(aliceuser) = %+v, %v", entry, ok)
+	}
+	if _, ok := roster.LookupOIDCUsername("unknown"); ok {
+		t.Fatalf("expected unknown OIDC username to fail lookup")
+	}
+	if _, ok := roster.LookupOIDCUsername("household"); ok {
+		t.Fatalf("household must never resolve as an OIDC login")
+	}
+	if roster.Household == nil || roster.Household.BrowserProfile == nil || roster.Household.BrowserProfile.UserID != "household-browser" {
+		t.Fatalf("unexpected household profile: %+v", roster.Household)
+	}
+
+	// 2. Fallback to $CREDENTIALS_DIRECTORY/members.json.
+	credDir := filepath.Join(dir, "creds")
+	if err := os.MkdirAll(credDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(credDir, "members.json"), []byte(rosterJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", credDir)
+
+	cfgCred := config.Default()
+	rosterCred, err := cfgCred.LoadMemberRoster()
+	if err != nil {
+		t.Fatalf("LoadMemberRoster(CREDENTIALS_DIRECTORY): %v", err)
+	}
+	if !rosterCred.HasMember("bob") {
+		t.Fatalf("expected bob from CREDENTIALS_DIRECTORY/members.json")
+	}
+}
+
+func TestLoadMemberRosterRejectsHouseholdLoginAndDuplicates(t *testing.T) {
+	dir := t.TempDir()
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "household in members list",
+			raw:  `{"members":[{"name":"household","oidc_username":"house"}]}`,
+		},
+		{
+			name: "duplicate member name",
+			raw:  `{"members":[{"name":"alice","oidc_username":"a1"},{"name":"Alice","oidc_username":"a2"}]}`,
+		},
+		{
+			name: "duplicate oidc username",
+			raw:  `{"members":[{"name":"alice","oidc_username":"same"},{"name":"bob","oidc_username":"SAME"}]}`,
+		},
+		{
+			name: "missing oidc username",
+			raw:  `{"members":[{"name":"alice"}]}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".json")
+			if err := os.WriteFile(p, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := config.Default()
+			cfg.Members.File = p
+			if _, err := cfg.LoadMemberRoster(); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
 	}
