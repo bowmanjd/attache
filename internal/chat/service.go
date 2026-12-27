@@ -1134,7 +1134,7 @@ func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv 
 	default:
 		triggerImmediately = !isShared || isExplicitGroupTrigger(body)
 		// Until a second person writes, a shared Conversation is one person talking to Atty.
-		if !triggerImmediately && conv.GroupReplyMode == "auto" {
+		if !triggerImmediately && conv.GroupReplyMode == "auto" && !mentionsOtherParticipant(body, memberID, conv.Participants) {
 			senders, err := s.store.CountDistinctSenders(ctx, conv.ID)
 			if err != nil {
 				return SendMessageResult{}, err

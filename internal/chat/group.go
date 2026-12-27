@@ -439,6 +439,16 @@ func isExplicitGroupTrigger(body string) bool {
 	return false
 }
 
+func mentionsOtherParticipant(body, senderID string, participants []string) bool {
+	lower := strings.ToLower(body)
+	for _, p := range participants {
+		if !strings.EqualFold(p, senderID) && containsHandleMention(lower, "@"+strings.ToLower(p)) {
+			return true
+		}
+	}
+	return false
+}
+
 func containsHandleMention(lowerText, handle string) bool {
 	offset := 0
 	for {

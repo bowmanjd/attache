@@ -668,7 +668,10 @@ func TestSharedConversationRepliesUntilSecondPersonWrites(t *testing.T) {
 	}
 
 	send("alice", "Thanks", "sent")
+	send("alice", "Hey @bob look at this", "stored")
 	send("alice", "Hello?", "sent")
+	send("alice", "@atty ask @bob about soup", "sent")
+	send("alice", "Note for @alice: buy leeks", "sent")
 	send("bob", "Soup sounds good", "stored")
 	send("alice", "I agree", "stored")
 	send("alice", "Atty, find a recipe", "sent")
