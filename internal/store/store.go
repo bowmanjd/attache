@@ -103,9 +103,15 @@ type CreateConversationParams struct {
 	AddedBy          string
 }
 
+const (
+	ScopeMember    = "member"
+	ScopeHousehold = "household"
+)
+
 type ConversationListOptions struct {
 	Query    string
 	Archived string // "false" (default), "true", "all"
+	Scope    string // "" for every Conversation, ScopeMember, or ScopeHousehold
 	Limit    int
 }
 
@@ -582,6 +588,13 @@ func (s *Store) ListConversations(ctx context.Context, memberID string, opts Con
 	where = append(where, "p.member_id = ?")
 	args = append(args, memberID)
 
+	switch opts.Scope {
+	case ScopeMember:
+		where = append(where, "c.owner <> 'household'")
+	case ScopeHousehold:
+		where = append(where, "c.owner = 'household'")
+	}
+
 	switch archived {
 	case "false":
 		where = append(where, "c.archived_at IS NULL")
@@ -666,6 +679,23 @@ func (s *Store) ListConversations(ctx context.Context, memberID string, opts Con
 		convs[i].Participants = parts
 	}
 	return convs, nil
+}
+
+// CountUnreadConversations counts the active Conversations in scope with messages memberID has not read.
+func (s *Store) CountUnreadConversations(ctx context.Context, memberID, scope string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM conversations c
+		JOIN participants p ON p.conversation_id = c.id
+		WHERE p.member_id = ? AND c.archived_at IS NULL AND (c.owner = 'household') = ?
+		  AND EXISTS (
+			SELECT 1 FROM messages m
+			WHERE m.conversation_id = c.id
+			  AND m.id > COALESCE(p.last_read_message_id, 0)
+			  AND NOT (m.sender_kind = 'member' AND COALESCE(m.sender_id, '') = p.member_id))`,
+		memberID, scope == ScopeHousehold).Scan(&n)
+	return n, err
 }
 
 func (s *Store) UpdateConversationTitle(ctx context.Context, conversationID, title, titleSource string) error {

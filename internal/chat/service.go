@@ -105,6 +105,7 @@ type Service struct {
 
 	streamMu      sync.Mutex
 	streamStatus  map[string]string
+	turnStart     map[string]string // Conversation ID to the event ID just before its running turn
 	ownerExtCache map[string][]agent.AvailableModel
 }
 
@@ -121,6 +122,7 @@ func NewService(cfg *config.Config, st *store.Store, mgr *agent.Manager, hub *ev
 		bgCancel:      bgCancel,
 		group:         newGroupCoordinator(),
 		streamStatus:  make(map[string]string),
+		turnStart:     make(map[string]string),
 		ownerExtCache: make(map[string][]agent.AvailableModel),
 	}
 	svc.models = models.NewManager(cfg.Models, models.Options{
@@ -504,6 +506,10 @@ func (s *Service) publishConvEvent(ctx context.Context, eventType, convID string
 
 func (s *Service) ListConversations(ctx context.Context, memberID string, opts store.ConversationListOptions) ([]store.Conversation, error) {
 	return s.store.ListConversations(ctx, memberID, opts)
+}
+
+func (s *Service) CountUnreadConversations(ctx context.Context, memberID, scope string) (int, error) {
+	return s.store.CountUnreadConversations(ctx, memberID, scope)
 }
 
 func (s *Service) GetConversation(ctx context.Context, memberID, conversationID string) (store.Conversation, error) {
@@ -1341,9 +1347,11 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 		}
 
 	case agent.EventAnswerDelta:
+		s.markTurnStart(conv.ID)
 		s.publishConvEvent(ctx, events.TypeAnswerDelta, conv.ID, conv.Participants, map[string]any{"delta": evt.Delta})
 
 	case agent.EventAnswerStatus:
+		s.markTurnStart(conv.ID)
 		s.streamMu.Lock()
 		s.streamStatus[conv.ID] = evt.StatusText
 		s.streamMu.Unlock()
@@ -1464,7 +1472,27 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 func (s *Service) clearStreamStatus(convID string) {
 	s.streamMu.Lock()
 	delete(s.streamStatus, convID)
+	delete(s.turnStart, convID)
 	s.streamMu.Unlock()
+}
+
+func (s *Service) markTurnStart(convID string) {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	if _, ok := s.turnStart[convID]; !ok {
+		s.turnStart[convID] = s.hub.CurrentID()
+	}
+}
+
+// ReplayCursor returns the event ID from which a newly opened page must replay
+// events to show the running turn in full. Without a running turn, that is the latest event.
+func (s *Service) ReplayCursor(convID string) string {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	if id, ok := s.turnStart[convID]; ok {
+		return id
+	}
+	return s.hub.CurrentID()
 }
 
 func (s *Service) conversationSpec(conv store.Conversation) agent.ConversationSpec {

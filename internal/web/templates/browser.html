@@ -18,14 +18,8 @@
     <header class="topbar">
       <h1>Browser Profiles</h1>
       <nav class="topbar-actions" aria-label="Navigation">
-        <a href="/">Conversations</a>
-        <a href="/settings">Settings</a>
-        <span>{{.Member}}</span>
-        {{if .OIDCEnabled}}
-        <form method="post" action="/auth/logout">
-          <button type="submit" data-variant="ghost">Sign out</button>
-        </form>
-        {{end}}
+        <a href="/{{if eq .Panel.Profile "household"}}?profile=household{{end}}">💬 Chats</a>
+        <a href="/settings">⚙️ Settings</a>
       </nav>
     </header>
 

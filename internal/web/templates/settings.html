@@ -16,14 +16,8 @@
     <header class="topbar">
       <h1>Settings</h1>
       <nav class="topbar-actions" aria-label="Navigation">
-        <a href="/">Back to Conversations</a>
-        {{if .BrowserEnabled}}<a href="/browser">Browser</a>{{end}}
-        <span>{{.Member}}</span>
-        {{if .OIDCEnabled}}
-        <form method="post" action="/auth/logout">
-          <button type="submit" data-variant="ghost">Sign out</button>
-        </form>
-        {{end}}
+        <a href="/">💬 Chats</a>
+        {{if .BrowserEnabled}}<a href="/browser">🌐 Browser</a>{{end}}
       </nav>
     </header>
 

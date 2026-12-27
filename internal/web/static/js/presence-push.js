@@ -226,10 +226,10 @@ document.addEventListener("htmx:sse:after:connection", () => {
 });
 
 document.addEventListener("htmx:after:swap", (e) => {
-  const dlg = e.target?.tagName === "DIALOG" ? e.target : e.detail?.target?.tagName === "DIALOG" ? e.detail.target : null;
-  if (dlg && !dlg.open && dlg.innerHTML.trim() !== "" && typeof dlg.showModal === "function") {
-    dlg.showModal();
-  }
+  // htmx fires this event on the element that sent the request, not on the swap target.
+  let dlg = e.detail?.ctx?.target;
+  if (typeof dlg === "string") dlg = document.querySelector(dlg);
+  if (dlg?.tagName === "DIALOG" && !dlg.open && dlg.innerHTML.trim() !== "") dlg.showModal();
 });
 
 document.addEventListener("htmx:after:request", (e) => {
@@ -251,20 +251,6 @@ document.addEventListener("click", async (e) => {
   if (removeBtn) {
     e.preventDefault();
     await removeWebPush(removeBtn.dataset.pushRemove, removeBtn);
-    return;
-  }
-
-  const openBtn = e.target.closest("[data-dialog-open]");
-  if (openBtn) {
-    const dlg = document.getElementById(openBtn.dataset.dialogOpen);
-    if (dlg && typeof dlg.showModal === "function") {
-      if (dlg.id === "rename-dialog") {
-        const titleEl = document.getElementById("conversation-title");
-        const input = dlg.querySelector('input[name="title"]');
-        if (titleEl && input) input.value = titleEl.textContent.trim();
-      }
-      dlg.showModal();
-    }
     return;
   }
 

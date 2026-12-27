@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -100,19 +101,15 @@ type modelBannerView struct {
 }
 
 type busyDialogView struct {
-	ConversationID     string
-	Model              string
-	DisplayName        string
-	Thinking           string
-	RetryBody          string
-	RetryAttachmentIDs []string
+	newChatForm
+	ConversationID string
+	DisplayName    string
 }
 
 type visionDialogView struct {
+	newChatForm
 	ConversationID string
 	ActiveName     string
-	Body           string
-	AttachmentIDs  []string
 	VisionModels   []models.CatalogModel
 }
 
@@ -174,24 +171,22 @@ type browserPageData struct {
 }
 
 type pageData struct {
-	Member            string
-	OIDCEnabled       bool
-	BrowserEnabled    bool
-	BrowserPanel      browserPanelData
-	Conversations     []store.Conversation
-	Active            *store.Conversation
-	CanArchive        bool
-	CanDelete         bool
-	Messages          []messageView
-	HistoryLoader     historyLoaderData
-	IsStreaming       bool
-	SlashCommands     []agent.SlashCommand
-	MentionTargets    []mentionTarget
-	SentHistory       []string
-	ParticipantsPanel participantsPanelData
-	PresenceBar       presenceBarData
-	ModelControls     modelControlsView
-	ModelBanner       modelBannerView
+	Member         string
+	OIDCEnabled    bool
+	BrowserEnabled bool
+	BrowserPanel   browserPanelData
+	Sidebar        sidebarView
+	EventsURL      string
+	Active         *store.Conversation
+	Messages       []messageView
+	HistoryLoader  historyLoaderData
+	IsStreaming    bool
+	SlashCommands  []agent.SlashCommand
+	MentionTargets []mentionTarget
+	SentHistory    []string
+	PresenceBar    presenceBarData
+	ModelControls  modelControlsView
+	ModelBanner    modelBannerView
 }
 
 type settingsPageData struct {
@@ -208,24 +203,7 @@ type settingsPageData struct {
 }
 
 func New(opts Options) (*Server, error) {
-	funcs := template.FuncMap{
-		"dict": func(pairs ...any) map[string]any {
-			m := make(map[string]any, len(pairs)/2)
-			for i := 0; i+1 < len(pairs); i += 2 {
-				if k, ok := pairs[i].(string); ok {
-					m[k] = pairs[i+1]
-				}
-			}
-			return m
-		},
-		"activeID": func(c *store.Conversation) string {
-			if c == nil {
-				return ""
-			}
-			return c.ID
-		},
-	}
-	tmpl, err := template.New("layout.html").Funcs(funcs).ParseFS(embeddedFS, "templates/*.html")
+	tmpl, err := template.New("layout.html").ParseFS(embeddedFS, "templates/*.html")
 	if err != nil {
 		return nil, fmt.Errorf("parse web templates: %w", err)
 	}
@@ -267,6 +245,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /ui/push/subscriptions/{id}/delete", s.handleDeletePushSubscriptionUI)
 	mux.HandleFunc("GET /ui/conversations", s.handleSidebarSearch)
 	mux.HandleFunc("POST /ui/conversations", s.handleCreateConversation)
+	mux.HandleFunc("GET /ui/conversations/{id}/dialogs/{kind}", s.handleConversationDialog)
 	mux.HandleFunc("POST /ui/conversations/{id}/rename", s.handleRenameConversation)
 	mux.HandleFunc("POST /ui/conversations/{id}/archive", s.handleArchiveConversation)
 	mux.HandleFunc("POST /ui/conversations/{id}/delete", s.handleDeleteConversation)
@@ -583,31 +562,6 @@ func (s *Server) handleBrowserHandBackUI(w http.ResponseWriter, r *http.Request)
 	s.renderTemplate(w, "browser_status_controls", s.browserPanelFromStatus(st, convID, member, collapsible, !collapsible))
 }
 
-func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	member, ok := s.requireMember(w, r)
-	if !ok {
-		return
-	}
-	convs, err := s.chat.ListConversations(r.Context(), member, store.ConversationListOptions{})
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if len(convs) > 0 {
-		http.Redirect(w, r, "/c/"+convs[0].ID, http.StatusSeeOther)
-		return
-	}
-	modelState, _ := s.chat.ModelsStateForUI(r.Context(), member, "")
-	s.renderPage(w, pageData{
-		Member:         member,
-		OIDCEnabled:    s.oidcEnabled(),
-		BrowserEnabled: s.browserEnabled(),
-		Conversations:  convs,
-		SlashCommands:  s.chat.SlashMenuCommands(r.Context(), member, ""),
-		ModelBanner:    buildModelBannerFromState(modelState),
-	})
-}
-
 func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) {
 	member, ok := s.requireMember(w, r)
 	if !ok {
@@ -623,10 +577,14 @@ func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// Read the cursor before the messages, so nothing published in between is missed.
+	cursor := s.chat.ReplayCursor(convID)
+
 	// Opening a Conversation marks messages up to the latest message read for this Member.
 	_, _, _ = s.chat.MarkConversationLatestRead(r.Context(), member, convID)
 
-	convs, err := s.chat.ListConversations(r.Context(), member, store.ConversationListOptions{})
+	profile := profileForOwner(member, active.Owner)
+	sidebar, err := s.buildSidebar(r.Context(), member, profile, convID, store.ConversationListOptions{})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -645,28 +603,34 @@ func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) 
 	}
 
 	sentHistory, _ := s.chat.ListMemberSentMessages(r.Context(), member, convID, 50)
-	canAdmin := active.Owner == member || active.Owner == "household"
+	var newestID int64
+	if n := len(page.Messages); n > 0 {
+		newestID = page.Messages[n-1].ID
+	}
 	modelState, _ := s.chat.ModelsStateForUI(r.Context(), member, convID)
 
 	s.renderPage(w, pageData{
-		Member:            member,
-		OIDCEnabled:       s.oidcEnabled(),
-		BrowserEnabled:    s.browserEnabled(),
-		BrowserPanel:      s.buildBrowserPanel(active.Owner, convID, member, true, false),
-		Conversations:     convs,
-		Active:            &active,
-		CanArchive:        canAdmin,
-		CanDelete:         canAdmin,
-		Messages:          s.toMessageViews(page.Messages, active.Participants, active.Owner),
-		HistoryLoader:     loader,
-		IsStreaming:       s.chat.IsStreaming(convID),
-		SlashCommands:     s.chat.SlashMenuCommands(r.Context(), member, convID),
-		MentionTargets:    s.buildMentionTargets(active.Participants),
-		SentHistory:       sentHistory,
-		ParticipantsPanel: s.buildParticipantsPanel(active, member, ""),
-		PresenceBar:       s.buildPresenceBar(convID, member),
-		ModelControls:     buildModelControls(convID, modelState),
-		ModelBanner:       buildModelBannerFromState(modelState),
+		Member:         member,
+		OIDCEnabled:    s.oidcEnabled(),
+		BrowserEnabled: s.browserEnabled(),
+		BrowserPanel:   s.buildBrowserPanel(active.Owner, convID, member, true, false),
+		Sidebar:        sidebar,
+		EventsURL: "/ui/events?" + url.Values{
+			"conversation_id": {convID},
+			"visible":         {"1"},
+			"since":           {cursor},
+			"seen":            {strconv.FormatInt(newestID, 10)},
+		}.Encode(),
+		Active:         &active,
+		Messages:       s.toMessageViews(page.Messages, active.Participants, active.Owner),
+		HistoryLoader:  loader,
+		IsStreaming:    s.chat.IsStreaming(convID),
+		SlashCommands:  s.chat.SlashMenuCommands(r.Context(), member, convID),
+		MentionTargets: s.buildMentionTargets(active.Participants),
+		SentHistory:    sentHistory,
+		PresenceBar:    s.buildPresenceBar(convID, member),
+		ModelControls:  buildModelControls(convID, modelState),
+		ModelBanner:    buildModelBannerFromState(modelState),
 	})
 }
 
@@ -786,17 +750,11 @@ func (s *Server) handleMuteConversationUI(w http.ResponseWriter, r *http.Request
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	conv, err := s.chat.GetConversation(r.Context(), member, convID)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
 	if r.Header.Get("HX-Request") == "" {
 		http.Redirect(w, r, "/c/"+convID, http.StatusSeeOther)
 		return
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(s.renderMuteControlPartial(conv)))
+	s.writeSidebarUpdate(w, r, member)
 }
 
 func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
@@ -886,6 +844,7 @@ func (s *Server) handleSidebarSearch(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	archived := strings.TrimSpace(r.URL.Query().Get("archived"))
 	activeID := strings.TrimSpace(r.URL.Query().Get("active_id"))
+	profile := profileFromQuery(member, r.URL.Query())
 
 	// Searching from the sidebar includes archived Conversations unless the caller
 	// explicitly filtered archived=false or archived=true.
@@ -897,7 +856,7 @@ func (s *Server) handleSidebarSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	convs, err := s.chat.ListConversations(r.Context(), member, store.ConversationListOptions{
+	sidebar, err := s.buildSidebar(r.Context(), member, profile, activeID, store.ConversationListOptions{
 		Query:    q,
 		Archived: archived,
 	})
@@ -905,8 +864,7 @@ func (s *Server) handleSidebarSearch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(s.renderSidebarItemsHTML(convs, activeID)))
+	s.renderTemplate(w, "sidebar_items", sidebar)
 }
 
 func (s *Server) handleRenameConversation(w http.ResponseWriter, r *http.Request) {
@@ -920,7 +878,7 @@ func (s *Server) handleRenameConversation(w http.ResponseWriter, r *http.Request
 		return
 	}
 	title := r.FormValue("title")
-	conv, err := s.chat.UpdateConversation(r.Context(), member, convID, &title, nil)
+	_, err := s.chat.UpdateConversation(r.Context(), member, convID, &title, nil)
 	if err != nil {
 		if errors.Is(err, chat.ErrNotFound) {
 			http.NotFound(w, r)
@@ -937,14 +895,7 @@ func (s *Server) handleRenameConversation(w http.ResponseWriter, r *http.Request
 		http.Redirect(w, r, "/c/"+convID, http.StatusSeeOther)
 		return
 	}
-	convs, _ := s.chat.ListConversations(r.Context(), member, store.ConversationListOptions{})
-	var out strings.Builder
-	out.WriteString(fmt.Sprintf(`<hx-partial hx-target="#conversation-title" hx-swap="innerHTML">%s</hx-partial>`, template.HTMLEscapeString(conv.Title)))
-	out.WriteString(`<hx-partial hx-target="#sidebar-list" hx-swap="innerHTML">`)
-	out.WriteString(s.renderSidebarItemsHTML(convs, convID))
-	out.WriteString(`</hx-partial>`)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(out.String()))
+	s.writeSidebarUpdate(w, r, member)
 }
 
 func (s *Server) handleArchiveConversation(w http.ResponseWriter, r *http.Request) {
@@ -958,7 +909,7 @@ func (s *Server) handleArchiveConversation(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	archived := strings.EqualFold(strings.TrimSpace(r.FormValue("archived")), "true")
-	conv, err := s.chat.UpdateConversation(r.Context(), member, convID, nil, &archived)
+	_, err := s.chat.UpdateConversation(r.Context(), member, convID, nil, &archived)
 	if err != nil {
 		if errors.Is(err, chat.ErrNotFound) {
 			http.NotFound(w, r)
@@ -975,15 +926,7 @@ func (s *Server) handleArchiveConversation(w http.ResponseWriter, r *http.Reques
 		http.Redirect(w, r, "/c/"+convID, http.StatusSeeOther)
 		return
 	}
-	convs, _ := s.chat.ListConversations(r.Context(), member, store.ConversationListOptions{})
-	var out strings.Builder
-	out.WriteString(`<hx-partial hx-target="#sidebar-list" hx-swap="innerHTML">`)
-	out.WriteString(s.renderSidebarItemsHTML(convs, convID))
-	out.WriteString(`</hx-partial>`)
-	out.WriteString(s.renderArchiveControlPartial(conv))
-	out.WriteString(s.renderArchivedBannerPartial(conv))
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(out.String()))
+	s.writeSidebarUpdate(w, r, member)
 }
 
 func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request) {
@@ -992,6 +935,7 @@ func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request
 		return
 	}
 	convID := r.PathValue("id")
+	page := s.pageFromRequest(r, member)
 	if err := s.chat.DeleteConversation(r.Context(), member, convID); err != nil {
 		if errors.Is(err, chat.ErrNotFound) {
 			http.NotFound(w, r)
@@ -1004,12 +948,7 @@ func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if r.Header.Get("HX-Request") != "" {
-		w.Header().Set("HX-Redirect", "/")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	s.leavePage(w, r, member, convID, page)
 }
 
 func (s *Server) handleOlderMessages(w http.ResponseWriter, r *http.Request) {
@@ -1108,38 +1047,6 @@ func (s *Server) handleMessageStepsHTML(w http.ResponseWriter, r *http.Request) 
 	_, _ = buf.WriteTo(w)
 }
 
-func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request) {
-	member, ok := s.requireMember(w, r)
-	if !ok {
-		return
-	}
-	_ = r.ParseForm()
-	owner := strings.TrimSpace(r.FormValue("owner"))
-	conv, err := s.chat.CreateConversationWithOptions(r.Context(), member, chat.CreateConversationOptions{
-		Owner:  owner,
-		Origin: "web",
-	})
-	if err != nil {
-		if errors.Is(err, chat.ErrForbidden) {
-			http.Error(w, err.Error(), http.StatusForbidden)
-			return
-		}
-		if errors.Is(err, chat.ErrInvalidInput) {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	target := "/c/" + conv.ID
-	if r.Header.Get("HX-Request") != "" {
-		w.Header().Set("HX-Redirect", target)
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	http.Redirect(w, r, target, http.StatusSeeOther)
-}
-
 func (s *Server) handleAddParticipantUI(w http.ResponseWriter, r *http.Request) {
 	member, ok := s.requireMember(w, r)
 	if !ok {
@@ -1177,8 +1084,6 @@ func (s *Server) handleAddParticipantUI(w http.ResponseWriter, r *http.Request) 
 	}
 	var out strings.Builder
 	out.WriteString(s.renderParticipantsPanelPartial(s.buildParticipantsPanel(conv, member, "")))
-	out.WriteString(s.renderGroupModeControlPartial(conv))
-	out.WriteString(s.renderMentionMenuPartial(s.buildMentionTargets(conv.Participants)))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(out.String()))
 }
@@ -1209,8 +1114,6 @@ func (s *Server) handleRemoveParticipantUI(w http.ResponseWriter, r *http.Reques
 	}
 	var out strings.Builder
 	out.WriteString(s.renderParticipantsPanelPartial(s.buildParticipantsPanel(conv, member, "")))
-	out.WriteString(s.renderGroupModeControlPartial(conv))
-	out.WriteString(s.renderMentionMenuPartial(s.buildMentionTargets(conv.Participants)))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(out.String()))
 }
@@ -1221,6 +1124,7 @@ func (s *Server) handleLeaveConversationUI(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	convID := r.PathValue("id")
+	page := s.pageFromRequest(r, member)
 	if err := s.chat.LeaveConversation(r.Context(), member, convID); err != nil {
 		if errors.Is(err, chat.ErrNotFound) {
 			http.NotFound(w, r)
@@ -1233,12 +1137,7 @@ func (s *Server) handleLeaveConversationUI(w http.ResponseWriter, r *http.Reques
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if r.Header.Get("HX-Request") != "" {
-		w.Header().Set("HX-Redirect", "/")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	s.leavePage(w, r, member, convID, page)
 }
 
 func (s *Server) handleGroupReplyModeUI(w http.ResponseWriter, r *http.Request) {
@@ -1357,24 +1256,25 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	body := r.FormValue("body")
 	switchModel := strings.TrimSpace(r.FormValue("switch_model"))
 	force := strings.EqualFold(strings.TrimSpace(r.FormValue("force")), "true")
-	var attachmentIDs []string
-	for _, raw := range r.Form["attachment_ids"] {
-		for _, part := range strings.Split(raw, ",") {
-			if id := strings.TrimSpace(part); id != "" {
-				attachmentIDs = append(attachmentIDs, id)
-			}
+	attachmentIDs := splitFormIDs(r.Form["attachment_ids"])
+
+	if strings.TrimSpace(body) == "/new" {
+		conv, err := s.chat.GetConversation(r.Context(), member, convID)
+		if err != nil {
+			http.NotFound(w, r)
+			return
 		}
+		s.redirectPage(w, r, profileHomeURL(profileForOwner(member, conv.Owner)))
+		return
 	}
 
 	if switchModel != "" {
 		if _, err := s.chat.SetConversationModel(r.Context(), member, convID, switchModel, "", force); err != nil {
 			if errors.Is(err, models.ErrSharedModelBusy) {
-				s.writeBusyDialog409(w, r.Context(), member, convID, switchModel, "", body, attachmentIDs)
+				s.writeBusyDialog409(w, r.Context(), member, convID, newChatForm{Model: switchModel, Body: body, AttachmentIDs: attachmentIDs})
 				return
 			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			_, _ = fmt.Fprintf(w, `<hx-partial hx-target="#composer-error" hx-swap="outerHTML"><p id="composer-error" class="banner" data-variant="danger" role="alert">%s</p></hx-partial>`, template.HTMLEscapeString(err.Error()))
+			writeComposerError(w, err)
 			return
 		}
 	}
@@ -1388,7 +1288,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		var visionErr chat.ModelLacksVisionError
 		switch {
 		case errors.As(err, &visionErr):
-			s.writeVisionDialog409(w, convID, body, attachmentIDs, visionErr)
+			s.writeVisionDialog409(w, convID, newChatForm{Body: body, AttachmentIDs: attachmentIDs}, visionErr)
 			return
 		case errors.Is(err, models.ErrSharedModelBusy):
 			// Triggered from /model <shared-model> slash command while busy.
@@ -1397,7 +1297,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			if len(fields) > 1 {
 				targetModel = fields[1]
 			}
-			s.writeBusyDialog409(w, r.Context(), member, convID, targetModel, "", "", nil)
+			s.writeBusyDialog409(w, r.Context(), member, convID, newChatForm{Model: targetModel})
 			return
 		case errors.Is(err, chat.ErrNotFound):
 			http.NotFound(w, r)
@@ -1406,25 +1306,12 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		case errors.Is(err, chat.ErrUnknownCommand), errors.Is(err, chat.ErrInvalidInput), errors.Is(err, models.ErrUnknownModel):
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			_, _ = fmt.Fprintf(w, `<hx-partial hx-target="#composer-error" hx-swap="outerHTML"><p id="composer-error" class="banner" data-variant="danger" role="alert">%s</p></hx-partial>`, template.HTMLEscapeString(err.Error()))
+			writeComposerError(w, err)
 			return
 		default:
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-	}
-
-	if res.Action == "new_conversation" && res.Conversation != nil {
-		target := "/c/" + res.Conversation.ID
-		if r.Header.Get("HX-Request") != "" {
-			w.Header().Set("HX-Redirect", target)
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		http.Redirect(w, r, target, http.StatusSeeOther)
-		return
 	}
 
 	if r.Header.Get("HX-Request") == "" {
@@ -1463,20 +1350,13 @@ func (s *Server) handleSetConversationModel(w http.ResponseWriter, r *http.Reque
 	thinking := strings.TrimSpace(r.FormValue("thinking"))
 	force := strings.EqualFold(strings.TrimSpace(r.FormValue("force")), "true")
 	retryBody := r.FormValue("retry_body")
-	var retryAttachments []string
-	for _, raw := range r.Form["retry_attachment_ids"] {
-		for _, part := range strings.Split(raw, ",") {
-			if id := strings.TrimSpace(part); id != "" {
-				retryAttachments = append(retryAttachments, id)
-			}
-		}
-	}
+	retryAttachments := splitFormIDs(r.Form["retry_attachment_ids"])
 
 	_, err := s.chat.SetConversationModel(r.Context(), member, convID, modelAlias, thinking, force)
 	if err != nil {
 		switch {
 		case errors.Is(err, models.ErrSharedModelBusy):
-			s.writeBusyDialog409(w, r.Context(), member, convID, modelAlias, thinking, retryBody, retryAttachments)
+			s.writeBusyDialog409(w, r.Context(), member, convID, newChatForm{Model: modelAlias, Thinking: thinking, Body: retryBody, AttachmentIDs: retryAttachments})
 			return
 		case errors.Is(err, chat.ErrNotFound):
 			http.NotFound(w, r)
@@ -1485,9 +1365,7 @@ func (s *Server) handleSetConversationModel(w http.ResponseWriter, r *http.Reque
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		case errors.Is(err, chat.ErrInvalidInput), errors.Is(err, models.ErrUnknownModel):
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			_, _ = fmt.Fprintf(w, `<hx-partial hx-target="#composer-error" hx-swap="outerHTML"><p id="composer-error" class="banner" data-variant="danger" role="alert">%s</p></hx-partial>`, template.HTMLEscapeString(err.Error()))
+			writeComposerError(w, err)
 			return
 		default:
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1522,11 +1400,11 @@ func (s *Server) handleSetConversationModel(w http.ResponseWriter, r *http.Reque
 	_, _ = w.Write([]byte(out.String()))
 }
 
-func (s *Server) writeBusyDialog409(w http.ResponseWriter, ctx context.Context, member, convID, modelAlias, thinking, retryBody string, retryAttachments []string) {
-	displayName := modelAlias
+func (s *Server) writeBusyDialog409(w http.ResponseWriter, ctx context.Context, member, convID string, form newChatForm) {
+	displayName := form.Model
 	if st, err := s.chat.ModelsStateForUI(ctx, member, convID); err == nil {
 		for _, m := range st.Catalog {
-			if strings.EqualFold(m.Alias, modelAlias) || strings.EqualFold(m.Preset, modelAlias) {
+			if strings.EqualFold(m.Alias, form.Model) || strings.EqualFold(m.Preset, form.Model) {
 				displayName = m.DisplayName
 				break
 			}
@@ -1534,29 +1412,25 @@ func (s *Server) writeBusyDialog409(w http.ResponseWriter, ctx context.Context, 
 	}
 	var buf bytes.Buffer
 	_ = s.tmpl.ExecuteTemplate(&buf, "dialog_shared_model_busy", busyDialogView{
-		ConversationID:     convID,
-		Model:              modelAlias,
-		DisplayName:        displayName,
-		Thinking:           thinking,
-		RetryBody:          retryBody,
-		RetryAttachmentIDs: retryAttachments,
+		newChatForm:    form,
+		ConversationID: convID,
+		DisplayName:    displayName,
 	})
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusConflict)
 	_, _ = buf.WriteTo(w)
 }
 
-func (s *Server) writeVisionDialog409(w http.ResponseWriter, convID, body string, attachmentIDs []string, visionErr chat.ModelLacksVisionError) {
+func (s *Server) writeVisionDialog409(w http.ResponseWriter, convID string, form newChatForm, visionErr chat.ModelLacksVisionError) {
 	activeName := visionErr.ActiveDisplayName
 	if activeName == "" {
 		activeName = visionErr.ActiveModel
 	}
 	var buf bytes.Buffer
 	_ = s.tmpl.ExecuteTemplate(&buf, "dialog_model_lacks_vision", visionDialogView{
+		newChatForm:    form,
 		ConversationID: convID,
 		ActiveName:     activeName,
-		Body:           body,
-		AttachmentIDs:  attachmentIDs,
 		VisionModels:   visionErr.VisionModels,
 	})
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -1598,12 +1472,14 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 	activeConvID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
 	var activeBrowserProfile string
 	browserPanelCollapsible := false
+	profile := profileFromQuery(member, r.URL.Query())
 	if activeConvID != "" {
 		conv, err := s.chat.GetConversation(r.Context(), member, activeConvID)
 		if err != nil {
 			http.NotFound(w, r)
 			return
 		}
+		profile = profileForOwner(member, conv.Owner)
 		if s.browserEnabled() && s.browser.HasProfile(conv.Owner) {
 			activeBrowserProfile = strings.ToLower(strings.TrimSpace(conv.Owner))
 			browserPanelCollapsible = true
@@ -1616,11 +1492,18 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 	visible := parseUIVisible(r.URL.Query().Get("visible"), activeConvID != "")
 	pushSubID := strings.TrimSpace(r.URL.Query().Get("push_subscription_id"))
 
+	// The page URL carries the replay position. A reconnecting browser sends a newer one.
+	lastEventID := r.Header.Get("Last-Event-ID")
+	if lastEventID == "" {
+		lastEventID = r.URL.Query().Get("since")
+	}
+	seenID, _ := strconv.ParseInt(r.URL.Query().Get("seen"), 10, 64)
+
 	sub := s.hub.Subscribe(r.Context(), member, events.SubscribeOptions{
 		PresenceConversationID: activeConvID,
 		PushSubscriptionID:     pushSubID,
 		Visible:                visible,
-		LastEventID:            r.Header.Get("Last-Event-ID"),
+		LastEventID:            lastEventID,
 	})
 	defer sub.Close()
 
@@ -1708,7 +1591,7 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 			switch evt.Type {
 			case events.TypeResync:
 				resetStream()
-				html := s.renderResyncPartials(r.Context(), member, activeConvID, activeBrowserProfile, browserPanelCollapsible)
+				html := s.renderResyncPartials(r.Context(), member, profile, activeConvID, activeBrowserProfile, browserPanelCollapsible)
 				if html != "" {
 					writeSSEHTML(w, rc, evt.ID, html)
 				}
@@ -1744,7 +1627,7 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 			case events.TypeMessageCreated:
 				var out strings.Builder
 				if evt.ConversationID == activeConvID {
-					if msg, ok := evt.Data.(store.Message); ok {
+					if msg, ok := evt.Data.(store.Message); ok && msg.ID > seenID {
 						if s.hub.IsStreamVisible(sub.StreamID, activeConvID) {
 							_, _, _ = s.chat.MarkConversationRead(r.Context(), member, activeConvID, msg.ID)
 						}
@@ -1762,11 +1645,7 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				}
-				if convs, err := s.chat.ListConversations(r.Context(), member, store.ConversationListOptions{}); err == nil {
-					out.WriteString(`<hx-partial hx-target="#sidebar-list" hx-swap="innerHTML">`)
-					out.WriteString(s.renderSidebarItemsHTML(convs, activeConvID))
-					out.WriteString(`</hx-partial>`)
-				}
+				out.WriteString(s.renderSidebarPartials(r.Context(), member, profile, activeConvID))
 				if out.Len() > 0 {
 					writeSSEHTML(w, rc, evt.ID, out.String())
 				}
@@ -1789,16 +1668,14 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 						out.WriteString(`<hx-partial hx-target="#stream-trailing" hx-swap="innerHTML"></hx-partial>`)
 						out.WriteString(`<hx-partial hx-target="#stream-status" hx-swap="innerHTML"></hx-partial>`)
 						out.WriteString(s.renderStopButtonPartial(activeConvID, false))
-						out.WriteString(`<hx-partial hx-target="#message-list" hx-swap="beforeend">`)
-						out.WriteString(s.renderMessageHTML(msg, participants, owner))
-						out.WriteString(`</hx-partial>`)
+						if msg.ID > seenID {
+							out.WriteString(`<hx-partial hx-target="#message-list" hx-swap="beforeend">`)
+							out.WriteString(s.renderMessageHTML(msg, participants, owner))
+							out.WriteString(`</hx-partial>`)
+						}
 					}
 				}
-				if convs, err := s.chat.ListConversations(r.Context(), member, store.ConversationListOptions{}); err == nil {
-					out.WriteString(`<hx-partial hx-target="#sidebar-list" hx-swap="innerHTML">`)
-					out.WriteString(s.renderSidebarItemsHTML(convs, activeConvID))
-					out.WriteString(`</hx-partial>`)
-				}
+				out.WriteString(s.renderSidebarPartials(r.Context(), member, profile, activeConvID))
 				if evt.ConversationID == activeConvID && !slashMenuSynced {
 					slashMenuSynced = true
 					cmds := s.chat.SlashMenuCommands(r.Context(), member, activeConvID)
@@ -1855,28 +1732,15 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 				writeSSEHTML(w, rc, evt.ID, out.String())
 
 			case events.TypeConversationUpdated:
-				convs, err := s.chat.ListConversations(r.Context(), member, store.ConversationListOptions{})
-				if err != nil {
-					continue
-				}
 				var out strings.Builder
-				out.WriteString(`<hx-partial hx-target="#sidebar-list" hx-swap="innerHTML">`)
-				out.WriteString(s.renderSidebarItemsHTML(convs, activeConvID))
-				out.WriteString(`</hx-partial>`)
+				out.WriteString(s.renderSidebarPartials(r.Context(), member, profile, activeConvID))
 				if evt.ConversationID == activeConvID {
 					if conv, ok := evt.Data.(store.Conversation); ok {
 						out.WriteString(fmt.Sprintf(`<hx-partial hx-target="#conversation-title" hx-swap="innerHTML">%s</hx-partial>`, template.HTMLEscapeString(conv.Title)))
-						out.WriteString(s.renderArchiveControlPartial(conv))
 						out.WriteString(s.renderArchivedBannerPartial(conv))
 						out.WriteString(s.renderGroupModeControlPartial(conv))
 						if st, err := s.chat.ModelsStateForUI(r.Context(), member, activeConvID); err == nil {
 							out.WriteString(s.renderModelControlsPartial(activeConvID, st))
-						}
-					} else if m, ok := evt.Data.(map[string]any); ok {
-						if _, hasMuted := m["muted"]; hasMuted {
-							if conv, err := s.chat.GetConversation(r.Context(), member, activeConvID); err == nil {
-								out.WriteString(s.renderMuteControlPartial(conv))
-							}
 						}
 					}
 				}
@@ -1888,7 +1752,8 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 					banner := buildModelBannerFromEvent(m)
 					out.WriteString(s.renderModelBannerPartial(banner))
 					status, _ := m["status"].(string)
-					if activeConvID != "" && (status == "ready" || status == "failed") {
+					hasModelControls := activeConvID != "" || activeBrowserProfile == ""
+					if hasModelControls && (status == "ready" || status == "failed") {
 						if st, err := s.chat.ModelsStateForUI(r.Context(), member, activeConvID); err == nil {
 							out.WriteString(s.renderModelControlsPartial(activeConvID, st))
 						}
@@ -1900,14 +1765,9 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 
 			case events.TypeParticipantsChanged:
 				var out strings.Builder
-				if convs, err := s.chat.ListConversations(r.Context(), member, store.ConversationListOptions{}); err == nil {
-					out.WriteString(`<hx-partial hx-target="#sidebar-list" hx-swap="innerHTML">`)
-					out.WriteString(s.renderSidebarItemsHTML(convs, activeConvID))
-					out.WriteString(`</hx-partial>`)
-				}
+				out.WriteString(s.renderSidebarPartials(r.Context(), member, profile, activeConvID))
 				if evt.ConversationID == activeConvID {
 					if conv, err := s.chat.GetConversation(r.Context(), member, activeConvID); err == nil {
-						out.WriteString(s.renderParticipantsPanelPartial(s.buildParticipantsPanel(conv, member, "")))
 						out.WriteString(s.renderGroupModeControlPartial(conv))
 						out.WriteString(s.renderMentionMenuPartial(s.buildMentionTargets(conv.Participants)))
 						out.WriteString(s.renderPresenceBarPartial(s.buildPresenceBar(activeConvID, member)))
@@ -1939,13 +1799,9 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) renderResyncPartials(ctx context.Context, member, activeConvID, activeBrowserProfile string, browserCollapsible bool) string {
+func (s *Server) renderResyncPartials(ctx context.Context, member, profile, activeConvID, activeBrowserProfile string, browserCollapsible bool) string {
 	var out strings.Builder
-	if convs, err := s.chat.ListConversations(ctx, member, store.ConversationListOptions{}); err == nil {
-		out.WriteString(`<hx-partial hx-target="#sidebar-list" hx-swap="innerHTML">`)
-		out.WriteString(s.renderSidebarItemsHTML(convs, activeConvID))
-		out.WriteString(`</hx-partial>`)
-	}
+	out.WriteString(s.renderSidebarPartials(ctx, member, profile, activeConvID))
 	if activeConvID != "" {
 		if page, err := s.chat.ListMessagesPage(ctx, member, activeConvID, store.MessageListOptions{Limit: s.pageSize}); err == nil {
 			out.WriteString(`<hx-partial hx-target="#stream-finished" hx-swap="innerHTML"></hx-partial>`)
@@ -2107,7 +1963,7 @@ func (s *Server) buildMentionTargets(participants []string) []mentionTarget {
 func (s *Server) renderParticipantsPanelPartial(data participantsPanelData) string {
 	var buf bytes.Buffer
 	_ = s.tmpl.ExecuteTemplate(&buf, "participants_panel", data)
-	return `<hx-partial hx-target="#participants-panel" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
+	return `<hx-partial hx-target="#participants-panel-` + data.ConversationID + `" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
 }
 
 func (s *Server) renderPresenceBarPartial(data presenceBarData) string {
@@ -2126,12 +1982,6 @@ func (s *Server) renderGroupModeControlPartial(conv store.Conversation) string {
 	var buf bytes.Buffer
 	_ = s.tmpl.ExecuteTemplate(&buf, "group_mode_control", conv)
 	return `<hx-partial hx-target="#group-mode-control" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
-}
-
-func (s *Server) renderMuteControlPartial(conv store.Conversation) string {
-	var buf bytes.Buffer
-	_ = s.tmpl.ExecuteTemplate(&buf, "mute_control", conv)
-	return `<hx-partial hx-target="#mute-control" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
 }
 
 func (s *Server) renderMentionMenuPartial(targets []mentionTarget) string {
@@ -2157,28 +2007,10 @@ func (s *Server) renderHistoryLoaderHTML(data historyLoaderData) string {
 	return buf.String()
 }
 
-func (s *Server) renderArchiveControlPartial(conv store.Conversation) string {
-	var buf bytes.Buffer
-	_ = s.tmpl.ExecuteTemplate(&buf, "archive_control", conv)
-	return `<hx-partial hx-target="#archive-control" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
-}
-
 func (s *Server) renderArchivedBannerPartial(conv store.Conversation) string {
 	var buf bytes.Buffer
 	_ = s.tmpl.ExecuteTemplate(&buf, "archived_banner", conv)
 	return `<hx-partial hx-target="#archived-banner" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
-}
-
-func (s *Server) renderSidebarItemsHTML(convs []store.Conversation, activeID string) string {
-	var buf bytes.Buffer
-	_ = s.tmpl.ExecuteTemplate(&buf, "sidebar_items", struct {
-		Conversations []store.Conversation
-		ActiveID      string
-	}{
-		Conversations: convs,
-		ActiveID:      activeID,
-	})
-	return buf.String()
 }
 
 func (s *Server) renderSlashMenuItemsHTML(cmds []agent.SlashCommand) string {

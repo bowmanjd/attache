@@ -227,7 +227,7 @@ func TestWebPWAAssetsSettingsPushControlsMuteAndPresenceSubscription(t *testing.
 	if code != http.StatusOK {
 		t.Fatalf("GET /c/%s = %d", conv.ID, code)
 	}
-	if !strings.Contains(convHTML, `id="mute-control"`) || !strings.Contains(convHTML, ">Mute<") {
+	if !strings.Contains(convHTML, "🔕 Mute<") {
 		t.Fatalf("GET /c/%s missing Mute button: %s", conv.ID, convHTML)
 	}
 	if !strings.Contains(convHTML, `manifest.webmanifest`) {
@@ -235,12 +235,12 @@ func TestWebPWAAssetsSettingsPushControlsMuteAndPresenceSubscription(t *testing.
 	}
 
 	code, mutePartial := doAuth(aliceTok, http.MethodPost, "/ui/conversations/"+conv.ID+"/mute", url.Values{"muted": {"true"}}, true)
-	if code != http.StatusOK || !strings.Contains(mutePartial, ">Unmute<") || !strings.Contains(mutePartial, `aria-pressed="true"`) {
+	if code != http.StatusOK || !strings.Contains(mutePartial, "🔔 Unmute<") {
 		t.Fatalf("POST mute = %d body=%s", code, mutePartial)
 	}
 	// Bob's view of the same Conversation remains unmuted.
 	code, bobConvHTML := doAuth(bobTok, http.MethodGet, "/c/"+conv.ID, nil, false)
-	if code != http.StatusOK || !strings.Contains(bobConvHTML, ">Mute<") {
+	if code != http.StatusOK || !strings.Contains(bobConvHTML, "🔕 Mute<") {
 		t.Fatalf("Bob's Conversation view should remain unmuted: code=%d", code)
 	}
 

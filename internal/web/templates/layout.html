@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{if .Active}}{{.Active.Title}} — Attaché{{else}}Attaché{{end}}</title>
+  <title>{{if .Active}}{{.Active.Title}}{{else}}New chat{{end}} — Attaché</title>
   <link rel="manifest" href="/static/manifest.webmanifest">
   <link rel="icon" href="/static/icons/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/css/variables.css">
@@ -18,60 +18,56 @@
 </head>
 <body>
   <div class="shell">
-    <aside class="sidebar" aria-label="Conversations">
+    <aside class="sidebar" aria-label="Chats">
       <header>
         <h1>Attaché</h1>
-        <div class="actions">
-          <form method="post" action="/ui/conversations" hx-post="/ui/conversations">
-            <button type="submit" data-variant="primary">New</button>
-          </form>
-          <form method="post" action="/ui/conversations" hx-post="/ui/conversations">
-            <input type="hidden" name="owner" value="household">
-            <button type="submit">Household</button>
-          </form>
-        </div>
+        <button type="button" class="drawer-toggle" data-variant="ghost" data-drawer-toggle aria-label="Close chat list">✕</button>
       </header>
+      <a class="new-chat" href="{{.Sidebar.HomeURL}}">✚ New chat</a>
       <form class="sidebar-search" method="get" action="/ui/conversations" hx-get="/ui/conversations" hx-target="#sidebar-list" hx-swap="innerHTML" hx-trigger="input changed delay:200ms from:input[type=search], change from:input[type=checkbox], submit">
-        <input type="hidden" name="active_id" value="{{activeID .Active}}">
-        <input type="search" name="q" placeholder="Search Conversations…" aria-label="Search Conversations">
+        <input type="hidden" name="active_id" value="{{.Sidebar.ActiveID}}">
+        <input type="hidden" name="profile" value="{{.Sidebar.Profile}}">
+        <input type="search" name="q" placeholder="🔍 Search chats" aria-label="Search chats">
         <label>
           <input type="checkbox" name="archived" value="all">
-          <span>Include archived</span>
+          <span>Show archived</span>
         </label>
       </form>
-      <nav aria-label="Conversation list">
+      <nav aria-label="Chat list">
         <ul id="sidebar-list" class="conversation-list">
-          {{template "sidebar_items" (dict "Conversations" .Conversations "ActiveID" (activeID .Active))}}
+          {{template "sidebar_items" .Sidebar}}
         </ul>
       </nav>
-    </aside>
-
-    <main class="workspace"{{if .Active}} data-conversation-id="{{.Active.ID}}" hx-sse:connect="/ui/events?conversation_id={{.Active.ID}}&visible=1" hx-config='{"sse":{"pauseOnBackground":false}}' hx-swap="none"{{else}} hx-sse:connect="/ui/events" hx-config='{"sse":{"pauseOnBackground":false}}' hx-swap="none"{{end}}>
-      <header class="topbar">
-        <button type="button" class="drawer-toggle" data-drawer-toggle aria-label="Toggle Conversations">Menu</button>
-        <h2 id="conversation-title">{{if .Active}}{{.Active.Title}}{{else}}Welcome{{end}}</h2>
-        {{if .Active}}
-        {{template "model_controls" .ModelControls}}
-        <div class="actions">
-          {{if .BrowserPanel.Enabled}}<button type="button" data-browser-toggle aria-expanded="false" aria-controls="browser-panel">Watch browser</button>{{end}}
-          {{template "group_mode_control" .Active}}
-          {{template "mute_control" .Active}}
-          <button type="button" data-dialog-open="participants-dialog">Participants</button>
-          <button type="button" data-dialog-open="rename-dialog">Rename</button>
-          {{if .CanArchive}}{{template "archive_control" .Active}}{{end}}
-          {{if .CanDelete}}<button type="button" data-variant="danger" data-dialog-open="delete-dialog">Delete</button>{{end}}
-        </div>
-        {{end}}
-        <nav class="topbar-actions" aria-label="Account">
-          {{if .BrowserEnabled}}<a href="/browser">Browser</a>{{end}}
-          <a href="/settings">Settings</a>
-          <span>{{.Member}}</span>
+      <footer>
+        <button type="button" class="profile-switcher" popovertarget="profile-menu" title="Switch profile, settings, and more">
+          <span>{{.Sidebar.ProfileIcon}} {{.Sidebar.ProfileLabel}}</span>
+          {{template "other_unread" .Sidebar}}
+          <span aria-hidden="true">▴</span>
+        </button>
+        <nav id="profile-menu" class="menu" data-variant="above" popover aria-label="Profile and settings">
+          <h2>Switch profile</h2>
+          {{range .Sidebar.Profiles}}
+          <a href="{{.URL}}"{{if .Active}} aria-current="true"{{end}}>{{.Icon}} {{.Label}}</a>
+          {{end}}
+          <hr>
+          {{if .BrowserEnabled}}<a href="/browser?profile={{.Sidebar.Profile}}">🌐 Browser</a>{{end}}
+          <a href="/settings">⚙️ Settings</a>
           {{if .OIDCEnabled}}
           <form method="post" action="/auth/logout">
-            <button type="submit" data-variant="ghost">Sign out</button>
+            <button type="submit">🚪 Sign out {{.Member}}</button>
           </form>
           {{end}}
         </nav>
+      </footer>
+    </aside>
+
+    <main class="workspace"{{if .Active}} data-conversation-id="{{.Active.ID}}"{{end}} hx-sse:connect="{{.EventsURL}}" hx-config='{"sse":{"pauseOnBackground":false}}' hx-swap="none">
+      <header class="topbar">
+        <button type="button" class="drawer-toggle" data-variant="ghost" data-drawer-toggle aria-label="Open chat list">☰</button>
+        <h2 id="conversation-title">{{if .Active}}{{.Active.Title}}{{else}}New chat{{end}}</h2>
+        {{if .Active}}{{template "group_mode_control" .Active}}{{end}}
+        {{template "model_controls" .ModelControls}}
+        {{if .BrowserPanel.Enabled}}<button type="button" data-variant="ghost" data-browser-toggle aria-expanded="false" aria-controls="browser-panel" aria-label="Watch browser" title="Watch browser">🌐</button>{{end}}
       </header>
 
       <p id="reconnect-banner" class="banner" data-variant="warning" role="status" hidden>Reconnecting to Attaché…</p>
@@ -81,9 +77,9 @@
         {{template "archived_banner" .Active}}
       {{end}}
 
-      {{if .Active}}
       <div class="workspace-body">
       <div class="chat-pane">
+      {{if .Active}}
       <attache-scroller>
         <div class="timeline">
           <div id="message-list">
@@ -92,7 +88,7 @@
               {{template "message" .}}
             {{end}}
           </div>
-          <article class="message" data-variant="agent" aria-live="polite">
+          <article class="message" data-variant="streaming" aria-live="polite">
             <p id="stream-status" class="status-line"></p>
             <div id="stream-finished" class="markdown"></div>
             <div id="stream-trailing" class="markdown"></div>
@@ -100,35 +96,14 @@
         </div>
         <button id="jump-latest" type="button" class="jump-latest" data-variant="primary" hidden>Jump to latest</button>
       </attache-scroller>
+      {{else}}
+      <section class="empty-state">
+        <h3>What can Atty help with?</h3>
+        {{if eq .Sidebar.Profile "household"}}<p>Everyone in the household can see and join this chat.</p>{{end}}
+      </section>
+      {{end}}
 
-      <footer class="composer-bar">
-        <attache-composer>
-          <p id="composer-error" class="banner" data-variant="danger" hidden></p>
-          {{template "mention_menu" .MentionTargets}}
-          <ul id="slash-menu" class="slash-menu" role="listbox" aria-label="Slash commands" hidden>
-            {{template "slash_menu_items" .SlashCommands}}
-          </ul>
-          <ol class="sent-history" hidden>
-            {{range .SentHistory}}<li>{{.}}</li>{{end}}
-          </ol>
-          <form method="post" action="/ui/conversations/{{.Active.ID}}/messages" hx-post="/ui/conversations/{{.Active.ID}}/messages" hx-swap="none" hx-status:409="target:#confirm-dialog, swap:innerHTML">
-            <ul class="attachment-previews" aria-label="Attached images" hidden></ul>
-            <textarea name="body" placeholder="Message Atty, @mention, or type / for commands…" rows="2"></textarea>
-            <input type="file" accept="image/*" multiple hidden data-upload="files">
-            <input type="file" accept="image/*" capture="environment" hidden data-upload="camera">
-            <div class="toolbar">
-              <div class="actions">
-                <button type="button" data-action="pick-files">Attach</button>
-                <button type="button" data-action="capture-photo">Camera</button>
-              </div>
-              <div class="actions">
-                <button id="stop-button" type="button" data-variant="danger" hx-post="/ui/conversations/{{.Active.ID}}/abort" hx-swap="none"{{if not .IsStreaming}} hidden{{end}}>Stop</button>
-                <button type="submit" data-variant="primary">Send</button>
-              </div>
-            </div>
-          </form>
-        </attache-composer>
-      </footer>
+      {{template "composer" .}}
       </div>
       {{if .BrowserPanel.Enabled}}
       <aside id="browser-panel" class="browser-panel" aria-label="Live browser" hidden>
@@ -141,45 +116,41 @@
       {{end}}
       </div>
 
-      <dialog id="participants-dialog" class="modal" aria-labelledby="participants-dialog-title">
-        {{template "participants_panel" .ParticipantsPanel}}
-      </dialog>
-
-      <dialog id="rename-dialog" class="modal" aria-labelledby="rename-dialog-title">
-        <form method="post" action="/ui/conversations/{{.Active.ID}}/rename" hx-post="/ui/conversations/{{.Active.ID}}/rename" hx-swap="none" data-dialog-close-on-submit>
-          <h3 id="rename-dialog-title">Rename Conversation</h3>
-          <label>
-            <span>Title</span>
-            <input type="text" name="title" value="{{.Active.Title}}" required>
-          </label>
-          <div class="toolbar">
-            <button type="button" data-dialog-close>Cancel</button>
-            <button type="submit" data-variant="primary">Save</button>
-          </div>
-        </form>
-      </dialog>
-
-      <dialog id="delete-dialog" class="modal" aria-labelledby="delete-dialog-title">
-        <form method="post" action="/ui/conversations/{{.Active.ID}}/delete" hx-post="/ui/conversations/{{.Active.ID}}/delete" hx-swap="none">
-          <h3 id="delete-dialog-title">Delete Conversation?</h3>
-          <p>This permanently deletes this Conversation, its agent session file, attachments, and Markdown transcript for all Participants.</p>
-          <div class="toolbar">
-            <button type="button" data-dialog-close>Cancel</button>
-            <button type="submit" data-variant="danger">Delete permanently</button>
-          </div>
-        </form>
-      </dialog>
       <dialog id="confirm-dialog" class="modal" aria-live="polite"></dialog>
-      {{else}}
-      <section class="empty-state">
-        <h2>Start a Conversation with Atty</h2>
-        <p>Create a new Conversation to chat with Atty.</p>
-        <form method="post" action="/ui/conversations" hx-post="/ui/conversations">
-          <button type="submit" data-variant="primary">New Conversation</button>
-        </form>
-      </section>
-      {{end}}
     </main>
   </div>
 </body>
 </html>
+
+{{define "composer"}}
+<footer class="composer-bar">
+  <attache-composer>
+    <p id="composer-error" class="banner" data-variant="danger" hidden></p>
+    {{template "mention_menu" .MentionTargets}}
+    <ul id="slash-menu" class="slash-menu" role="listbox" aria-label="Slash commands" hidden>
+      {{template "slash_menu_items" .SlashCommands}}
+    </ul>
+    <ol class="sent-history" hidden>
+      {{range .SentHistory}}<li>{{.}}</li>{{end}}
+    </ol>
+    {{$url := "/ui/conversations"}}{{if .Active}}{{$url = printf "/ui/conversations/%s/messages" .Active.ID}}{{end}}
+    <form id="composer-form" method="post" action="{{$url}}" hx-post="{{$url}}" hx-swap="none" hx-status:409="target:#confirm-dialog, swap:innerHTML">
+      {{if not .Active}}<input type="hidden" name="owner" value="{{.Sidebar.Profile}}">{{end}}
+      <ul class="attachment-previews" aria-label="Attached images" hidden></ul>
+      <textarea name="body" placeholder="Message Atty, @mention, or type / for commands…" aria-label="Message" rows="2"{{if not .Active}} autofocus{{end}}></textarea>
+      <input type="file" accept="image/*" multiple hidden data-upload="files">
+      <input type="file" accept="image/*" capture="environment" hidden data-upload="camera">
+      <div class="toolbar">
+        <div class="actions">
+          <button type="button" data-variant="ghost" data-action="pick-files" aria-label="Attach images" title="Attach images">📎</button>
+          <button type="button" data-variant="ghost" data-action="capture-photo" aria-label="Take a photo" title="Take a photo">📷</button>
+        </div>
+        <div class="actions">
+          {{if .Active}}<button id="stop-button" type="button" data-variant="danger" aria-label="Stop" title="Stop" hx-post="/ui/conversations/{{.Active.ID}}/abort" hx-swap="none"{{if not .IsStreaming}} hidden{{end}}>■</button>{{end}}
+          <button type="submit" data-variant="primary" aria-label="Send" title="Send">➤</button>
+        </div>
+      </div>
+    </form>
+  </attache-composer>
+</footer>
+{{end}}

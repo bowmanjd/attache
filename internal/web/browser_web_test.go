@@ -267,7 +267,7 @@ func TestConversationBrowserPanelAndSSEStatusUpdates(t *testing.T) {
 	html := readBody(t, resp)
 
 	for _, want := range []string{
-		`href="/browser"`,
+		`href="/browser?profile=alice"`,
 		`src="/static/js/novnc-panel.js"`,
 		`Watch browser`,
 		`id="browser-panel"`,

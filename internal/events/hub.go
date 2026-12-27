@@ -268,6 +268,14 @@ func (h *Hub) Subscribe(ctx context.Context, memberID string, opts SubscribeOpti
 	}
 }
 
+// CurrentID returns the ID of the latest event. Subscribing with it as
+// LastEventID delivers every later event.
+func (h *Hub) CurrentID() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.currentIDLocked()
+}
+
 func (h *Hub) currentIDLocked() string {
 	return fmt.Sprintf("%s:%d", h.bootID, h.nextSeq)
 }

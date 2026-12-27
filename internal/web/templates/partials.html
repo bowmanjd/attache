@@ -1,16 +1,55 @@
 {{define "sidebar_items"}}
-{{range .Conversations}}
-<li data-conversation-id="{{.ID}}" data-unread="{{.UnreadCount}}">
+{{range .Items}}
+<li id="chat-{{.ID}}" data-conversation-id="{{.ID}}" data-unread="{{.UnreadCount}}">
   <a href="/c/{{.ID}}"{{if eq .ID $.ActiveID}} aria-current="page"{{end}}>
     <span>{{.Title}}</span>
+    {{if .Muted}}<small title="Notifications muted">🔕</small>{{end}}
+    {{if .ArchivedAt}}<small title="Archived">🗄️</small>{{end}}
     {{if gt .UnreadCount 0}}<small class="badge" data-variant="unread">{{.UnreadCount}}</small>{{end}}
-    {{if eq .Owner "household"}}<small>Household</small>{{end}}
-    {{if .ArchivedAt}}<small>Archived</small>{{end}}
   </a>
+  <button type="button" data-variant="ghost" popovertarget="chat-menu-{{.ID}}" aria-label="Actions for {{.Title}}" title="Chat actions">⋮</button>
+  <menu id="chat-menu-{{.ID}}" class="menu" popover>
+    <li><button type="button" popovertarget="chat-menu-{{.ID}}" hx-get="/ui/conversations/{{.ID}}/dialogs/rename" hx-target="#confirm-dialog" hx-swap="innerHTML">✏️ Rename</button></li>
+    <li><button type="button" popovertarget="chat-menu-{{.ID}}" hx-get="/ui/conversations/{{.ID}}/dialogs/participants" hx-target="#confirm-dialog" hx-swap="innerHTML">👥 Participants</button></li>
+    <li><button type="button" popovertarget="chat-menu-{{.ID}}" hx-post="/ui/conversations/{{.ID}}/mute" hx-swap="none" hx-vals='{"muted":"{{if .Muted}}false{{else}}true{{end}}"}'>{{if .Muted}}🔔 Unmute{{else}}🔕 Mute{{end}}</button></li>
+    {{if .CanAdmin}}
+    <li><button type="button" popovertarget="chat-menu-{{.ID}}" hx-post="/ui/conversations/{{.ID}}/archive" hx-swap="none" hx-vals='{"archived":"{{if .ArchivedAt}}false{{else}}true{{end}}"}'>🗄️ {{if .ArchivedAt}}Restore{{else}}Archive{{end}}</button></li>
+    <li><button type="button" popovertarget="chat-menu-{{.ID}}" hx-get="/ui/conversations/{{.ID}}/dialogs/delete" hx-target="#confirm-dialog" hx-swap="innerHTML">🗑️ Delete</button></li>
+    {{end}}
+  </menu>
 </li>
 {{else}}
-<li class="empty-note">No matching Conversations.</li>
+<li class="empty-note">No chats here yet.</li>
 {{end}}
+{{end}}
+
+{{define "other_unread"}}
+<small id="other-unread" class="badge" data-variant="unread" title="Unread chats in the other profile"{{if not .OtherUnread}} hidden{{end}}>{{.OtherUnread}}</small>
+{{end}}
+
+{{define "dialog_rename"}}
+<form method="post" action="/ui/conversations/{{.ID}}/rename" hx-post="/ui/conversations/{{.ID}}/rename" hx-swap="none" data-dialog-close-on-submit>
+  <h3>Rename chat</h3>
+  <label>
+    <span>Title</span>
+    <input type="text" name="title" value="{{.Title}}" required autofocus>
+  </label>
+  <div class="toolbar">
+    <button type="button" data-dialog-close>Cancel</button>
+    <button type="submit" data-variant="primary">Save</button>
+  </div>
+</form>
+{{end}}
+
+{{define "dialog_delete"}}
+<form method="post" action="/ui/conversations/{{.ID}}/delete" hx-post="/ui/conversations/{{.ID}}/delete" hx-swap="none" data-dialog-close-on-submit>
+  <h3>Delete “{{.Title}}”?</h3>
+  <p>This permanently deletes the chat, its attachments, and its transcript for all Participants.</p>
+  <div class="toolbar">
+    <button type="button" data-dialog-close>Cancel</button>
+    <button type="submit" data-variant="danger">Delete permanently</button>
+  </div>
+</form>
 {{end}}
 
 {{define "presence_bar"}}
@@ -22,10 +61,10 @@
 <form id="group-mode-control" method="post" action="/ui/conversations/{{.ID}}/group-reply-mode" hx-post="/ui/conversations/{{.ID}}/group-reply-mode" hx-swap="none">
   {{if eq .GroupReplyMode "mentions_only"}}
   <input type="hidden" name="group_reply_mode" value="auto">
-  <button type="submit" title="Atty replies only when mentioned">Mentions only</button>
+  <button type="submit" title="Atty replies only when mentioned">💬 Mentions only</button>
   {{else}}
   <input type="hidden" name="group_reply_mode" value="mentions_only">
-  <button type="submit" title="Atty joins automatically when addressed">Auto-join</button>
+  <button type="submit" title="Atty joins automatically when addressed">💬 Auto-join</button>
   {{end}}
 </form>
 {{else}}
@@ -33,17 +72,6 @@
 {{end}}
 {{end}}
 
-{{define "mute_control"}}
-<form id="mute-control" method="post" action="/ui/conversations/{{.ID}}/mute" hx-post="/ui/conversations/{{.ID}}/mute" hx-swap="none">
-  {{if .Muted}}
-  <input type="hidden" name="muted" value="false">
-  <button type="submit" aria-pressed="true" title="Notifications are muted for this Conversation">Unmute</button>
-  {{else}}
-  <input type="hidden" name="muted" value="true">
-  <button type="submit" aria-pressed="false" title="Silence notifications for this Conversation">Mute</button>
-  {{end}}
-</form>
-{{end}}
 
 {{define "mention_menu"}}
 <ul id="mention-menu" class="mention-menu" role="listbox" aria-label="Mentions" hidden>
@@ -59,8 +87,8 @@
 {{end}}
 
 {{define "participants_panel"}}
-<div id="participants-panel" class="participants-panel">
-  <h3 id="participants-dialog-title">Participants</h3>
+<div id="participants-panel-{{.ConversationID}}" class="participants-panel">
+  <h3>Participants</h3>
   {{if .Error}}
   <p class="banner" data-variant="danger" role="alert">{{.Error}}</p>
   {{end}}
@@ -131,17 +159,6 @@
 </li>
 {{end}}
 {{end}}
-{{define "archive_control"}}
-<form id="archive-control" method="post" action="/ui/conversations/{{.ID}}/archive" hx-post="/ui/conversations/{{.ID}}/archive" hx-swap="none">
-  {{if .ArchivedAt}}
-  <input type="hidden" name="archived" value="false">
-  <button type="submit">Restore</button>
-  {{else}}
-  <input type="hidden" name="archived" value="true">
-  <button type="submit">Archive</button>
-  {{end}}
-</form>
-{{end}}
 
 {{define "archived_banner"}}
 <p id="archived-banner" class="banner" data-variant="warning" role="status"{{if not .ArchivedAt}} hidden{{end}}>This Conversation is archived. Sending a new message restores it automatically.</p>
@@ -152,18 +169,30 @@
 {{end}}
 
 {{define "model_controls"}}
-{{if .ShowModelPicker}}
+{{if not .ShowModelPicker}}
+<span id="model-controls" hidden></span>
+{{else if .ConversationID}}
 <form id="model-controls" class="model-controls" method="post" action="/ui/conversations/{{.ConversationID}}/model" hx-post="/ui/conversations/{{.ConversationID}}/model" hx-swap="none" hx-trigger="change" hx-status:409="target:#confirm-dialog, swap:innerHTML">
+  {{template "model_fields" .}}
+</form>
+{{else}}
+<fieldset id="model-controls" class="model-controls">
+  {{template "model_fields" .}}
+</fieldset>
+{{end}}
+{{end}}
+
+{{define "model_fields"}}
   <label>
-    <span>Model</span>
-    <select name="model" aria-label="Active model">
+    <select name="model" aria-label="Active model"{{if not $.ConversationID}} form="composer-form"{{end}}>
       {{if or .SharedModels .UnlistedShared}}
       <optgroup label="For everyone">
         {{range .SharedModels}}
-        <option value="{{.Alias}}"{{if eq .Alias $.ActiveModel}} selected{{end}}>{{.DisplayName}}</option>
+        {{- /* In a new chat, an empty value means "keep whichever Shared Model is loaded". */ -}}
+        <option value="{{if or $.ConversationID (ne .Alias $.ActiveModel)}}{{.Alias}}{{end}}"{{if eq .Alias $.ActiveModel}} selected{{end}}>{{.DisplayName}}</option>
         {{end}}
         {{if .UnlistedShared}}
-        <option value="shared"{{if eq .UnlistedShared $.ActiveModel}} selected{{end}}>{{.UnlistedShared}}</option>
+        <option value="{{if $.ConversationID}}shared{{end}}"{{if eq .UnlistedShared $.ActiveModel}} selected{{end}}>{{.UnlistedShared}}</option>
         {{end}}
       </optgroup>
       {{end}}
@@ -185,29 +214,30 @@
   </label>
   {{if .ShowThinking}}
   <label>
-    <span>Thinking</span>
-    <select name="thinking" aria-label="Thinking level">
+    <span title="Thinking level">🧠</span>
+    <select name="thinking" aria-label="Thinking level" title="Thinking level"{{if not $.ConversationID}} form="composer-form"{{end}}>
       {{range .ThinkingOptions}}
       <option{{if eq . $.ThinkingLevel}} selected{{end}}>{{.}}</option>
       {{end}}
     </select>
   </label>
   {{end}}
-</form>
-{{else}}
-<span id="model-controls" hidden></span>
-{{end}}
 {{end}}
 
 {{define "dialog_shared_model_busy"}}
-<form method="post" action="/ui/conversations/{{.ConversationID}}/model" hx-post="/ui/conversations/{{.ConversationID}}/model" hx-swap="none" data-dialog-close-on-submit{{if or .RetryBody .RetryAttachmentIDs}} data-clear-composer{{end}}>
+{{$url := "/ui/conversations"}}{{if .ConversationID}}{{$url = printf "/ui/conversations/%s/model" .ConversationID}}{{end}}
+<form method="post" action="{{$url}}" hx-post="{{$url}}" hx-swap="none" hx-status:409="target:#confirm-dialog, swap:innerHTML" data-dialog-close-on-submit{{if or .Body .AttachmentIDs}} data-clear-composer{{end}}>
   <h3>Switch Shared Model?</h3>
   <p>The current model is busy. Switching now will interrupt it.</p>
   <input type="hidden" name="model" value="{{.Model}}">
   {{if .Thinking}}<input type="hidden" name="thinking" value="{{.Thinking}}">{{end}}
   <input type="hidden" name="force" value="true">
-  {{if .RetryBody}}<input type="hidden" name="retry_body" value="{{.RetryBody}}">{{end}}
-  {{range .RetryAttachmentIDs}}<input type="hidden" name="retry_attachment_ids" value="{{.}}">{{end}}
+  {{if .ConversationID}}
+  {{if .Body}}<input type="hidden" name="retry_body" value="{{.Body}}">{{end}}
+  {{range .AttachmentIDs}}<input type="hidden" name="retry_attachment_ids" value="{{.}}">{{end}}
+  {{else}}
+  {{template "new_chat_fields" .}}
+  {{end}}
   <div class="toolbar">
     <button type="button" data-dialog-close>Cancel</button>
     <button type="submit" data-variant="danger">Switch to {{.DisplayName}} anyway</button>
@@ -215,12 +245,19 @@
 </form>
 {{end}}
 
+{{define "new_chat_fields"}}
+<input type="hidden" name="owner" value="{{.Owner}}">
+<input type="hidden" name="body" value="{{.Body}}">
+{{range .AttachmentIDs}}<input type="hidden" name="attachment_ids" value="{{.}}">{{end}}
+{{end}}
+
 {{define "dialog_model_lacks_vision"}}
+{{$url := "/ui/conversations"}}{{if .ConversationID}}{{$url = printf "/ui/conversations/%s/messages" .ConversationID}}{{end}}
 <div class="dialog-stack">
   <h3>Current model cannot read images</h3>
   <p>{{.ActiveName}} cannot read images. Your uploaded images are still attached in the composer.</p>
   {{if .VisionModels}}
-  <form method="post" action="/ui/conversations/{{.ConversationID}}/messages" hx-post="/ui/conversations/{{.ConversationID}}/messages" hx-swap="none" hx-status:409="target:#confirm-dialog, swap:innerHTML" data-dialog-close-on-submit data-clear-composer>
+  <form method="post" action="{{$url}}" hx-post="{{$url}}" hx-swap="none" hx-status:409="target:#confirm-dialog, swap:innerHTML" data-dialog-close-on-submit data-clear-composer>
     <label>
       <span>Switch to a vision-capable model</span>
       <select name="switch_model">
@@ -229,8 +266,8 @@
         {{end}}
       </select>
     </label>
-    <input type="hidden" name="body" value="{{.Body}}">
-    {{range .AttachmentIDs}}<input type="hidden" name="attachment_ids" value="{{.}}">{{end}}
+    {{if .Thinking}}<input type="hidden" name="thinking" value="{{.Thinking}}">{{end}}
+    {{template "new_chat_fields" .}}
     <div class="toolbar">
       <button type="submit" data-variant="primary">Switch model and send</button>
     </div>
@@ -239,8 +276,11 @@
   <div class="toolbar">
     <button type="button" data-dialog-close>Cancel</button>
     {{if .Body}}
-    <form method="post" action="/ui/conversations/{{.ConversationID}}/messages" hx-post="/ui/conversations/{{.ConversationID}}/messages" hx-swap="none" data-dialog-close-on-submit data-clear-composer>
+    <form method="post" action="{{$url}}" hx-post="{{$url}}" hx-swap="none" data-dialog-close-on-submit data-clear-composer>
+      <input type="hidden" name="owner" value="{{.Owner}}">
       <input type="hidden" name="body" value="{{.Body}}">
+      {{if .Model}}<input type="hidden" name="model" value="{{.Model}}">{{end}}
+      {{if .Thinking}}<input type="hidden" name="thinking" value="{{.Thinking}}">{{end}}
       <button type="submit">Send without images</button>
     </form>
     {{end}}

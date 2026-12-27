@@ -132,9 +132,96 @@ li > code {
     gap: var(--space-sm);
   }
 
+  > nav {
+    flex: 1 1 auto;
+    min-block-size: 0;
+    overflow-y: auto;
+  }
+
   h1 {
     margin: 0;
     font-size: 1.1rem;
+  }
+}
+
+.new-chat {
+  padding-block: var(--space-sm);
+  padding-inline: var(--space-sm);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background-color: var(--color-bg);
+  color: var(--color-text);
+  font-weight: 600;
+
+  &:hover {
+    border-color: var(--color-accent);
+    text-decoration: none;
+  }
+}
+
+.profile-switcher {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  inline-size: 100%;
+  padding-block: var(--space-sm);
+  text-align: start;
+
+  > :first-child {
+    flex: 1 1 auto;
+  }
+}
+
+.menu {
+  margin: 0;
+  padding: var(--space-xs);
+  list-style: none;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background-color: var(--color-bg);
+  color: var(--color-text);
+  position-area: block-end span-inline-end;
+  position-try-fallbacks: flip-block;
+
+  &[data-variant="above"] {
+    position-area: block-start span-inline-end;
+    min-inline-size: anchor-size(inline);
+  }
+
+  h2 {
+    margin: 0;
+    padding-inline: var(--space-sm);
+    font-size: 0.75rem;
+    color: var(--color-text-muted);
+  }
+
+  hr {
+    border: 0;
+    border-block-start: 1px solid var(--color-border);
+  }
+
+  a,
+  button {
+    display: block;
+    inline-size: 100%;
+    padding-block: var(--space-sm);
+    padding-inline: var(--space-sm);
+    border: 0;
+    border-radius: var(--radius);
+    background-color: transparent;
+    color: inherit;
+    text-align: start;
+  }
+
+  a:hover,
+  button:hover,
+  a[aria-current] {
+    background-color: var(--color-surface);
+    text-decoration: none;
+  }
+
+  a[aria-current] {
+    font-weight: 600;
   }
 }
 
@@ -146,33 +233,42 @@ li > code {
   flex-direction: column;
   gap: var(--space-xs);
 
-  a {
+  > li {
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    border-radius: var(--radius);
+
+    &:hover,
+    &:has(> [aria-current]) {
+      background-color: var(--color-bg);
+    }
+  }
+
+  > li > a {
+    display: flex;
+    flex: 1 1 auto;
+    align-items: center;
     gap: var(--space-xs);
+    min-inline-size: 0;
     padding-block: var(--space-xs);
     padding-inline: var(--space-sm);
-    border-radius: var(--radius);
     color: var(--color-text);
+
+    &[aria-current] {
+      font-weight: 600;
+    }
   }
 
   span {
+    flex: 1 1 auto;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   small {
-    color: var(--color-text-muted);
     font-size: 0.75rem;
     flex-shrink: 0;
-  }
-
-  a[aria-current="page"] {
-    background-color: var(--color-bg);
-    border: 1px solid var(--color-border);
-    font-weight: 600;
   }
 }
 
@@ -235,6 +331,9 @@ li > code {
 }
 
 .model-controls {
+  margin: 0;
+  padding: 0;
+  border: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -496,6 +595,10 @@ attache-scroller {
   font-size: 0.75rem;
   font-weight: 600;
 
+  &[hidden] {
+    display: none;
+  }
+
   &[data-variant="unread"] {
     background-color: var(--color-accent);
     color: var(--color-accent-text);
@@ -580,6 +683,15 @@ attache-scroller {
 
   &[data-variant="agent"] {
     background-color: var(--color-bg);
+  }
+
+  /* The reply in progress takes up no space until it has content. */
+  &[data-variant="streaming"] {
+    background-color: var(--color-bg);
+
+    &:not(:has(> :not(:empty))) {
+      display: none;
+    }
   }
 
   &[data-variant="system"] {
@@ -780,15 +892,19 @@ attache-composer {
 }
 
 .empty-state {
-  max-inline-size: var(--measure);
-  margin-inline: auto;
-  padding-block: var(--space-xl);
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
+  align-items: center;
+  justify-content: center;
   gap: var(--space-md);
-  align-items: flex-start;
+  padding: var(--space-md);
 
-  h2,
+  h3 {
+    font-size: 1.5rem;
+  }
+
+  h3,
   p {
     margin: 0;
   }
@@ -796,6 +912,15 @@ attache-composer {
 
 .drawer-toggle {
   display: none;
+}
+
+/* Other devices show the same file picker for both buttons. */
+[data-action="capture-photo"] {
+  display: none;
+
+  @media (pointer: coarse) {
+    display: inline-block;
+  }
 }
 
 .workspace-body {

@@ -369,8 +369,8 @@ func TestWebSearchPaginationArchiveDeleteAndOnDemandToolSteps(t *testing.T) {
 	if !strings.Contains(pageHTML, `id="history-loader"`) {
 		t.Fatalf("expected #history-loader for paginated older messages:\n%s", pageHTML)
 	}
-	if !strings.Contains(pageHTML, `<dialog id="delete-dialog"`) {
-		t.Fatalf("expected native <dialog id=\"delete-dialog\"> in page HTML")
+	if !strings.Contains(pageHTML, "/ui/conversations/"+conv.ID+"/dialogs/delete") {
+		t.Fatalf("expected Delete in the chat's menu:\n%s", pageHTML)
 	}
 	if strings.Contains(pageHTML, "Echo: Parsnip soup ideas") {
 		t.Fatalf("older turn 1 message should not appear on latest page of size 2")

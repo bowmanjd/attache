@@ -279,15 +279,16 @@ func TestWebGroupChatParticipantsHouseholdAndModeToggle(t *testing.T) {
 	resp, _ = env.do(t, "alice", http.MethodPost, "/ui/conversations", url.Values{}, true)
 	convID := strings.TrimPrefix(resp.Header.Get("HX-Redirect"), "/c/")
 
-	// Page includes participants dialog with explicit history-visibility warning and pauseOnBackground:false.
+	// The participants dialog warns about history visibility, and the page keeps its stream open in the background.
 	resp, html := env.do(t, "alice", http.MethodGet, "/c/"+convID, nil, false)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /c/%s status = %d", convID, resp.StatusCode)
 	}
-	if !strings.Contains(html, `id="participants-dialog"`) {
-		t.Fatalf("missing participants-dialog in page HTML")
+	resp, dialog := env.do(t, "alice", http.MethodGet, "/ui/conversations/"+convID+"/dialogs/participants", nil, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("participants dialog status = %d", resp.StatusCode)
 	}
-	if !strings.Contains(strings.ToLower(html), "entire conversation history") {
+	if !strings.Contains(strings.ToLower(dialog), "entire conversation history") {
 		t.Fatalf("participants dialog missing history visibility warning")
 	}
 	if !strings.Contains(html, `"pauseOnBackground":false`) {
@@ -308,16 +309,19 @@ func TestWebGroupChatParticipantsHouseholdAndModeToggle(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /c/%s (alice) status = %d", convID, resp.StatusCode)
 	}
-	for _, want := range []string{`class="mention-menu"`, `data-mention="@atty"`, `data-mention="@bob"`, `id="group-mode-control"`, `/participants/bob/remove`} {
+	for _, want := range []string{`class="mention-menu"`, `data-mention="@atty"`, `data-mention="@bob"`, `id="group-mode-control"`} {
 		if !strings.Contains(aliceHTML, want) {
 			t.Fatalf("alice group HTML missing %q", want)
 		}
 	}
+	if _, dialog := env.do(t, "alice", http.MethodGet, "/ui/conversations/"+convID+"/dialogs/participants", nil, true); !strings.Contains(dialog, "/participants/bob/remove") {
+		t.Fatalf("alice's participants dialog has no way to remove bob:\n%s", dialog)
+	}
 
 	// Non-owner Bob sees Leave button and can toggle group_reply_mode.
-	resp, bobHTML := env.do(t, "bob", http.MethodGet, "/c/"+convID, nil, false)
+	resp, bobHTML := env.do(t, "bob", http.MethodGet, "/ui/conversations/"+convID+"/dialogs/participants", nil, true)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /c/%s (bob) status = %d", convID, resp.StatusCode)
+		t.Fatalf("bob's participants dialog status = %d", resp.StatusCode)
 	}
 	if !strings.Contains(bobHTML, "/ui/conversations/"+convID+"/leave") {
 		t.Fatalf("bob group HTML missing leave action")
@@ -390,7 +394,7 @@ func TestWebMentionHighlightingUnreadBadgesAndLivePresence(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("bob page status = %d", resp.StatusCode)
 	}
-	if strings.Contains(bobPage, `data-variant="unread"`) {
+	if strings.Contains(bobPage, `data-variant="unread">`) {
 		t.Fatalf("expected unread badge cleared after opening Conversation")
 	}
 
@@ -448,6 +452,6 @@ func TestWebMentionHighlightingUnreadBadgesAndLivePresence(t *testing.T) {
 		t.Fatalf("POST /ui/presence visible status = %d: %s", resp.StatusCode, raw)
 	}
 	waitUISSE(t, bobSSE, func(r uiSSERecord) bool {
-		return strings.Contains(r.Data, `hx-target="#sidebar-list"`) && !strings.Contains(r.Data, `data-variant="unread"`)
+		return strings.Contains(r.Data, `hx-target="#sidebar-list"`) && !strings.Contains(r.Data, `data-variant="unread">`)
 	}, "bob sidebar unread badge cleared on visible")
 }

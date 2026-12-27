@@ -22,7 +22,7 @@ Read `internal/web/static/css/variables.css` before editing any template, styles
 - Use semantic HTML elements (`header`, `nav`, `main`, `section` only with a heading, `article`, `aside`, `footer`, `form`, `fieldset`, `label`, `ul`/`ol`, `figure`, `table`, `dialog`, `details`, `button`) and native widgets (`<dialog>`, `<details>`, `popover`) first.
 - Use `div` only when no semantic element fits and a layout container is strictly required; never add wrapper `div` elements solely for styling.
 - Zero inline `style` attributes.
-- HTML `id` attributes exist strictly as htmx and SSE swap targets — never target an `#id` in CSS.
+- HTML `id` attributes exist strictly as htmx and SSE swap targets, or for native attributes that need one (`popovertarget`, `form`) — never target an `#id` in CSS.
 
 ## CSS Selector and Layout Rules
 
