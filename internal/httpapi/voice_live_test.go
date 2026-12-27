@@ -25,6 +25,8 @@ import (
 	"github.com/bowmanjd/attache/internal/httpapi"
 	"github.com/bowmanjd/attache/internal/models"
 	"github.com/bowmanjd/attache/internal/prompts"
+	"github.com/bowmanjd/attache/internal/push"
+	"github.com/bowmanjd/attache/internal/research"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/voice"
 )
@@ -40,6 +42,9 @@ type liveVoiceTestEnv struct {
 	hub           *events.Hub
 	agent         *agent.Manager
 	chat          *chat.Service
+	push          *push.Service
+	research      *research.Service
+	researchOpts  research.Options
 	voice         *voice.Service
 	proxy         *mockSmartProxy
 	proxySrv      *httptest.Server
@@ -136,7 +141,15 @@ func newLiveVoiceTestEnv(t *testing.T, spillTimeout time.Duration) *liveVoiceTes
 		},
 	}
 
-	roster, err := config.NewStaticMemberRoster([]string{"alice", "bob"})
+	cfg.ExternalURL = "https://attache.example"
+	rosterPath := filepath.Join(dir, "members.json")
+	if err := os.WriteFile(rosterPath, []byte(`{"members": [
+		{"name": "alice", "oidc_username": "alice", "home_assistant_notify": "notify.mobile_app_alice_phone"},
+		{"name": "bob", "oidc_username": "bob"}
+	]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	roster, err := config.LoadMemberRosterFile(rosterPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,6 +160,11 @@ func newLiveVoiceTestEnv(t *testing.T, spillTimeout time.Duration) *liveVoiceTes
 	hub := events.NewHub(512)
 	chatSvc := chat.NewService(cfg, st, nil, hub)
 	chatSvc.SetRoster(roster)
+	pushSvc, err := push.New(context.Background(), push.Options{Store: st, Hub: hub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatSvc.SetPushService(pushSvc)
 	chatSvc.SetModelsManager(models.NewManager(cfg.Models, models.Options{
 		Hub:                 hub,
 		PollInterval:        15 * time.Millisecond,
@@ -211,11 +229,23 @@ func newLiveVoiceTestEnv(t *testing.T, spillTimeout time.Duration) *liveVoiceTes
 		Hub:    hub,
 	})
 
+	env.researchOpts = research.Options{
+		Config:        cfg,
+		Roster:        roster,
+		Store:         st,
+		Chat:          chatSvc,
+		Push:          pushSvc,
+		HomeAssistant: voiceSvc.Announcer(),
+		SettleDelay:   50 * time.Millisecond,
+	}
+	env.research = research.New(env.researchOpts)
+
 	api := httpapi.New(httpapi.Options{
 		Auth:           authSvc,
 		Chat:           chatSvc,
 		Hub:            hub,
 		Voice:          voiceSvc,
+		Research:       env.research,
 		AgentCallbacks: mgr,
 	})
 	mux := http.NewServeMux()
@@ -229,9 +259,11 @@ func newLiveVoiceTestEnv(t *testing.T, spillTimeout time.Duration) *liveVoiceTes
 	env.agent = mgr
 	env.chat = chatSvc
 	env.voice = voiceSvc
+	env.push = pushSvc
 
 	t.Cleanup(func() {
 		srv.Close()
+		env.research.Close()
 		voiceSvc.Close()
 		chatSvc.Close()
 		_ = mgr.Shutdown(context.Background())
@@ -951,8 +983,10 @@ func TestLiveVoiceIdentifySpeakerStubDeletionStreamTransferAndUnknown(t *testing
 		t.Fatal("transferred stream missing [DONE]")
 	}
 	transferredText := strings.Join(transferChunks, "")
-	if !strings.Contains(transferredText, "Member alice heard: REPORT_MEMBER check my reminders") {
-		t.Fatalf("expected active SSE stream transferred seamlessly to alice's pi reply, got %q", transferredText)
+	for _, want := range []string{"Member alice heard:", "identified as alice", "REPORT_MEMBER check my reminders"} {
+		if !strings.Contains(transferredText, want) {
+			t.Fatalf("transferred reply = %q, want it to contain %q", transferredText, want)
+		}
 	}
 
 	// Verify voice_bindings rebound to Alice's new Conversation with is_stub = false.

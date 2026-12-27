@@ -27,6 +27,7 @@ import (
 	"github.com/bowmanjd/attache/internal/jail"
 	"github.com/bowmanjd/attache/internal/prompts"
 	"github.com/bowmanjd/attache/internal/push"
+	"github.com/bowmanjd/attache/internal/research"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/voice"
 	"github.com/bowmanjd/attache/internal/web"
@@ -372,6 +373,18 @@ func runServe(args []string, stderr io.Writer) error {
 		Announcer: voiceSvc.Announcer(),
 	})
 
+	researchOpts := research.Options{
+		Config: cfg,
+		Roster: roster,
+		Store:  st,
+		Chat:   chatSvc,
+		Push:   pushSvc,
+	}
+	if strings.TrimSpace(cfg.HomeAssistant.URL) != "" {
+		researchOpts.HomeAssistant = voiceSvc.Announcer()
+	}
+	researchSvc := research.New(researchOpts)
+
 	api := httpapi.New(httpapi.Options{
 		Auth:           authSvc,
 		Chat:           chatSvc,
@@ -379,6 +392,7 @@ func runServe(args []string, stderr io.Writer) error {
 		Push:           pushSvc,
 		Voice:          voiceSvc,
 		Browser:        browserSvc,
+		Research:       researchSvc,
 		AgentCallbacks: mgr,
 	})
 	ui, err := web.New(web.Options{
@@ -414,9 +428,11 @@ func runServe(args []string, stderr io.Writer) error {
 		}
 		close(errCh)
 	}()
+	researchSvc.Resume()
 
 	select {
 	case err := <-errCh:
+		researchSvc.Close()
 		browserSvc.Close()
 		voiceSvc.Close()
 		hub.Close()
@@ -427,6 +443,7 @@ func runServe(args []string, stderr io.Writer) error {
 		slog.Info("shutting down Attaché")
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		researchSvc.Close()
 		browserSvc.Close()
 		voiceSvc.Close()
 		hub.Close()

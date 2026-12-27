@@ -94,7 +94,7 @@ func (s *Service) stopLiveTurns(satelliteID, haConvID string) int {
 
 	for _, convID := range convIDs {
 		ctx, cancel := context.WithTimeout(s.bgCtx, stopWorkTimeout)
-		if err := s.chat.StopVoiceConversation(ctx, convID); err != nil {
+		if err := s.chat.StopConversation(ctx, convID); err != nil {
 			slog.Warn("could not stop voice work", "conversation_id", convID, "error", err)
 		}
 		cancel()

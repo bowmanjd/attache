@@ -219,8 +219,8 @@ func (s *Service) KnownMemberNames() []string {
 	return s.roster.Names()
 }
 
-// StopVoiceConversation aborts any active turn in a voice Conversation.
-func (s *Service) StopVoiceConversation(ctx context.Context, conversationID string) error {
+// StopConversation aborts any active turn in a Conversation, without checking who asked.
+func (s *Service) StopConversation(ctx context.Context, conversationID string) error {
 	if s.agent == nil {
 		return nil
 	}
@@ -276,9 +276,10 @@ func (s *Service) DeleteVoiceConversation(ctx context.Context, conversationID st
 	return s.hardDeleteConversation(ctx, conv)
 }
 
-// DispatchVoiceLiveMessage persists a live spoken user turn and delivers it to
-// the Conversation's agent process (steering when a turn is already running).
-func (s *Service) DispatchVoiceLiveMessage(ctx context.Context, conversationID, speaker, body, promptOverride string) (store.Message, error) {
+// DispatchWithPrompt saves body as speaker's message and delivers it to the
+// Conversation's agent process, steering a turn that is already running. When
+// promptOverride is set, the agent receives that instead. An empty body saves no message.
+func (s *Service) DispatchWithPrompt(ctx context.Context, conversationID, speaker, body, promptOverride string) (store.Message, error) {
 	conv, err := s.store.GetConversation(ctx, conversationID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {

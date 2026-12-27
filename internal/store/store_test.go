@@ -48,6 +48,7 @@ func TestOpenCreatesWALAndAllThirteenTables(t *testing.T) {
 		"push_subscriptions",
 		"gateway_state",
 		"voice_tasks",
+		"research_tasks",
 		"voice_bindings",
 		"external_accounts",
 		"conversation_links",

@@ -570,7 +570,7 @@ func (s *Service) StreamLiveChat(reqCtx context.Context, req LiveChatRequest, on
 		existing.mu.Unlock()
 		if sameConv {
 			s.liveMu.Unlock()
-			if _, err := s.chat.DispatchVoiceLiveMessage(s.bgCtx, conv.ID, conv.Owner, userText, ""); err != nil {
+			if _, err := s.chat.DispatchWithPrompt(s.bgCtx, conv.ID, conv.Owner, userText, ""); err != nil {
 				existing.mu.Lock()
 				if existing.activeClients > 0 {
 					existing.activeClients--
@@ -592,7 +592,7 @@ func (s *Service) StreamLiveChat(reqCtx context.Context, req LiveChatRequest, on
 	s.activeTurnsByConv[conv.ID] = turn
 	s.liveMu.Unlock()
 
-	if _, err := s.chat.DispatchVoiceLiveMessage(s.bgCtx, conv.ID, conv.Owner, userText, ""); err != nil {
+	if _, err := s.chat.DispatchWithPrompt(s.bgCtx, conv.ID, conv.Owner, userText, ""); err != nil {
 		sub.Close()
 		s.liveMu.Lock()
 		if s.activeTurns[haConvID] == turn {
@@ -616,7 +616,7 @@ func (s *Service) StreamLiveChat(reqCtx context.Context, req LiveChatRequest, on
 	stoppedEarly := turn.stopped
 	turn.mu.Unlock()
 	if stoppedEarly {
-		if err := s.chat.StopVoiceConversation(s.bgCtx, conv.ID); err != nil {
+		if err := s.chat.StopConversation(s.bgCtx, conv.ID); err != nil {
 			slog.Warn("could not stop voice work", "conversation_id", conv.ID, "error", err)
 		}
 	}
@@ -1259,14 +1259,15 @@ func (s *Service) IdentifySpeaker(ctx context.Context, scope agent.CallbackScope
 	// 4. Launch the Member's pi process with pending_request and optional context.
 	pending := strings.TrimSpace(req.PendingRequest)
 	ctxNote := strings.TrimSpace(req.Context)
+	identified := s.prompts.Render("voice-speaker-identified", prompts.Vars{"MemberName": entry.DisplayName})
 	var body, promptText string
 	switch {
 	case pending != "" && ctxNote != "":
 		body = pending
-		promptText = "Context from earlier household voice turn: " + ctxNote + "\n\n" + pending
+		promptText = "Context from earlier household voice turn: " + ctxNote + "\n\n" + identified + "\n\n" + pending
 	case pending != "":
 		body = pending
-		promptText = pending
+		promptText = identified + "\n\n" + pending
 	case ctxNote != "":
 		body = ctxNote
 		promptText = ctxNote
@@ -1274,7 +1275,7 @@ func (s *Service) IdentifySpeaker(ctx context.Context, scope agent.CallbackScope
 		promptText = s.prompts.Render("voice-speaker-greeting", prompts.Vars{"MemberName": entry.DisplayName})
 	}
 
-	if _, err := s.chat.DispatchVoiceLiveMessage(s.bgCtx, newConv.ID, entry.Name, body, promptText); err != nil {
+	if _, err := s.chat.DispatchWithPrompt(s.bgCtx, newConv.ID, entry.Name, body, promptText); err != nil {
 		close(cleanupDone)
 		return IdentifySpeakerResponse{}, nil, err
 	}
@@ -1285,7 +1286,7 @@ func (s *Service) IdentifySpeaker(ctx context.Context, scope agent.CallbackScope
 		go func() {
 			defer s.bgWG.Done()
 			defer close(cleanupDone)
-			_ = s.chat.StopVoiceConversation(s.bgCtx, oldConvID)
+			_ = s.chat.StopConversation(s.bgCtx, oldConvID)
 			if deleteOldStub {
 				_ = s.chat.DeleteVoiceConversation(s.bgCtx, oldConvID)
 				s.liveMu.Lock()

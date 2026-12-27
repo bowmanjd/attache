@@ -105,6 +105,8 @@ type Service struct {
 	cleanupOnce sync.Once
 	group       *groupCoordinator
 
+	turnObserver func(TurnEnd)
+
 	streamMu      sync.Mutex
 	streamStatus  map[string]string
 	turnStart     map[string]string // Conversation ID to the event ID just before its running turn
@@ -1402,7 +1404,8 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 			s.syncTranscript(ctx, conv)
 		}
 		s.publishConvEvent(ctx, events.TypeMessageCompleted, conv.ID, conv.Participants, msg)
-		if s.push != nil && !s.push.ConsumeAnswerSuppression(conv.ID) {
+		helpRequested := s.push != nil && s.push.ConsumeAnswerSuppression(conv.ID)
+		if s.push != nil && !helpRequested {
 			convCopy := conv
 			msgCopy := msg
 			s.dispatchPush(func(pctx context.Context) {
@@ -1410,6 +1413,7 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 			})
 		}
 		s.maybeStartAutoTitle(ctx, conv, evt.FinalText)
+		s.observeTurnEnd(TurnEnd{ConversationID: conv.ID, Outcome: TurnCompleted, HelpRequested: helpRequested})
 
 	case agent.EventTurnAborted:
 		s.clearStreamStatus(conv.ID)
@@ -1438,6 +1442,7 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 			"conversation_id": conv.ID,
 			"message":         persisted,
 		})
+		s.observeTurnEnd(TurnEnd{ConversationID: conv.ID, Outcome: TurnAborted})
 
 	case agent.EventTurnError:
 		s.clearStreamStatus(conv.ID)
@@ -1463,6 +1468,7 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 			}
 		}
 		s.publishConvEvent(ctx, events.TypeTurnError, conv.ID, conv.Participants, payload)
+		s.observeTurnEnd(TurnEnd{ConversationID: conv.ID, Outcome: TurnFailed})
 
 	case agent.EventCompacted:
 		msg, err := s.store.CreateMessage(ctx, store.CreateMessageParams{

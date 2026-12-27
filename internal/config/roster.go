@@ -26,6 +26,9 @@ type MemberEntry struct {
 	BrowserProfile  *BrowserProfileEntry `json:"browser_profile,omitempty"`
 	CamofoxInstance int                  `json:"camofox_instance,omitempty"`
 	CamofoxUserID   string               `json:"camofox_user_id,omitempty"`
+	// HomeAssistantNotify is the action that reaches this Member's phone,
+	// such as "notify.mobile_app_alice_phone".
+	HomeAssistantNotify string `json:"home_assistant_notify,omitempty"`
 }
 
 type HouseholdEntry struct {

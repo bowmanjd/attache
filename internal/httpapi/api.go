@@ -19,6 +19,7 @@ import (
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/models"
 	"github.com/bowmanjd/attache/internal/push"
+	"github.com/bowmanjd/attache/internal/research"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/voice"
 )
@@ -41,6 +42,7 @@ type Options struct {
 	Push           *push.Service
 	Voice          *voice.Service
 	Browser        *browser.Service
+	Research       *research.Service
 	AgentCallbacks AgentCallbackTracker
 }
 
@@ -51,6 +53,7 @@ type Server struct {
 	push           *push.Service
 	voice          *voice.Service
 	browser        *browser.Service
+	research       *research.Service
 	agentCallbacks AgentCallbackTracker
 }
 
@@ -73,6 +76,7 @@ func New(opts Options) *Server {
 		push:           pushSvc,
 		voice:          opts.Voice,
 		browser:        opts.Browser,
+		research:       opts.Research,
 		agentCallbacks: opts.AgentCallbacks,
 	}
 }

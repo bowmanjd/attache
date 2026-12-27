@@ -45,6 +45,16 @@ The default prompts are the Markdown files in `internal/prompts/defaults/`, embe
 - An invalid file is logged and its default used instead.
 - An empty file turns off `voice-live-system`, `voice-delegation-system`, `voice-to-web-notice`, or `web-system`. Every other prompt needs text.
 
+## Long Research
+
+Ask Atty, in the web chat or by voice, to research something in depth or to tell you later. Atty calls its `start_research` tool, which starts a separate Conversation for the work, so the current one stays free. When the research ends, its people are notified with a link to the answer.
+
+- Notifications go to every device on which a person turned them on in Attaché's settings.
+- They can also go through the Home Assistant app. Add `"home_assistant_notify": "notify.mobile_app_<phone>"` to the person's entry in the members file. Home Assistant names this action after the phone, so two phones with the same name share one action and only one of them receives the message. Give each phone its own name in the app first. The message leaves out the answer, because it passes through outside servers.
+- To cancel, ask Atty in any Conversation, or open the research and press stop. A voice satellite's stop button and stop phrases do not affect it.
+- One research task runs at a time, which leaves a local model free to answer other people.
+- If Attaché restarts, unfinished research continues, up to twice.
+
 ## NixOS Module
 
 The repository flake exports `packages.<system>.default`, `devShells.<system>.default`, and `nixosModules.default` (`services.attache`):

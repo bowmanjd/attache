@@ -12,13 +12,13 @@ import (
 func TestMaterializeActivatesExtensionsStrictlyFromConfig(t *testing.T) {
 	dir := t.TempDir()
 
-	// Default: secret-guard and models are always enabled.
+	// Default: secret-guard, models and research are always enabled.
 	paths, err := extensions.Materialize(dir, extensions.Options{})
 	if err != nil {
 		t.Fatalf("Materialize default: %v", err)
 	}
-	if len(paths) != 2 || filepath.Base(paths[0]) != "attache-secret-guard.ts" || filepath.Base(paths[1]) != "attache-models.ts" {
-		t.Fatalf("default extensions = %v, want [attache-secret-guard.ts, attache-models.ts]", paths)
+	if len(paths) != 3 || filepath.Base(paths[0]) != "attache-secret-guard.ts" || filepath.Base(paths[1]) != "attache-models.ts" || filepath.Base(paths[2]) != "attache-research.ts" {
+		t.Fatalf("default extensions = %v, want [attache-secret-guard.ts, attache-models.ts, attache-research.ts]", paths)
 	}
 
 	// Enable web_search, home_assistant, and browser.
@@ -30,8 +30,8 @@ func TestMaterializeActivatesExtensionsStrictlyFromConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Materialize all: %v", err)
 	}
-	if len(pathsAll) != 5 {
-		t.Fatalf("got %d extensions (%v), want 5", len(pathsAll), pathsAll)
+	if len(pathsAll) != 6 {
+		t.Fatalf("got %d extensions (%v), want 6", len(pathsAll), pathsAll)
 	}
 	if filepath.Base(pathsAll[0]) != "attache-secret-guard.ts" {
 		t.Errorf("first extension = %s, want attache-secret-guard.ts first", pathsAll[0])
@@ -40,6 +40,7 @@ func TestMaterializeActivatesExtensionsStrictlyFromConfig(t *testing.T) {
 	wantBases := map[string]bool{
 		"attache-secret-guard.ts":   false,
 		"attache-models.ts":         false,
+		"attache-research.ts":       false,
 		"attache-web-search.ts":     false,
 		"attache-home-assistant.ts": false,
 		"attache-browser.ts":        false,

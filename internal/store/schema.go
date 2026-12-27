@@ -151,6 +151,15 @@ CREATE TABLE IF NOT EXISTS voice_tasks (
 	completed_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS research_tasks (
+	conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+	requested_by TEXT NOT NULL,
+	status TEXT NOT NULL CHECK (status IN ('running', 'needs_browser', 'completed', 'failed', 'cancelled')),
+	restarts INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	completed_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS voice_bindings (
 	ha_conversation_id TEXT PRIMARY KEY,
 	satellite_id TEXT,
