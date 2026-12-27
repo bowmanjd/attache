@@ -626,8 +626,8 @@ func (m *Manager) spawnLocked(spec ConversationSpec) (*actor, error) {
 	if spec.AgentDir != "" {
 		args = append(args, "--agent-dir", spec.AgentDir)
 	}
-	if m.cfg.Tools != "" {
-		args = append(args, "--tools", m.cfg.Tools)
+	if toolsFlag := formatPiToolsFlag(m.cfg.Tools); toolsFlag != "" {
+		args = append(args, "--tools", toolsFlag)
 	}
 	provider := strings.TrimSpace(spec.Provider)
 	if provider == "" {
@@ -1346,6 +1346,23 @@ func (a *actor) closeStdinWithFallback(grace time.Duration) {
 		}
 		<-a.doneCh
 	}
+}
+
+// formatPiToolsFlag converts bare built-in tool names into pi 1.11+'s additive "+name"
+// syntax so built-in tools are enabled without disabling extension-registered tools.
+func formatPiToolsFlag(raw string) string {
+	var parts []string
+	for _, item := range strings.Split(raw, ",") {
+		name := strings.TrimSpace(item)
+		if name == "" {
+			continue
+		}
+		if !strings.HasPrefix(name, "+") && !strings.HasPrefix(name, "-") && !strings.Contains(name, "*") {
+			name = "+" + name
+		}
+		parts = append(parts, name)
+	}
+	return strings.Join(parts, ",")
 }
 
 func randomHex(n int) string {

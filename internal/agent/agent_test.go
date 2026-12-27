@@ -548,7 +548,7 @@ func TestSpawnPassesAgentDirExtensionsSkillsProxyEnvAndStripsGatewaySecrets(t *t
 	for _, wantArg := range []string{
 		"--mode rpc",
 		"--agent-dir " + aliceAgentDir,
-		"--tools read,bash,edit,write,grep,find,ls",
+		"--tools +read,+bash,+edit,+write,+grep,+find,+ls",
 		"--extension " + filepath.Join(dir, "ext1.ts"),
 		"--extension " + filepath.Join(dir, "ext2.ts"),
 		"--skill " + filepath.Join(dir, "skills"),
