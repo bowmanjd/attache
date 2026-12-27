@@ -20,7 +20,7 @@ import (
 	"github.com/bowmanjd/attache/internal/store"
 )
 
-const d12bQuestionInstructions = "Should Atty reply to the newest message? Yes if the message asks Atty for something, continues an exchange with Atty, or asks for a fact, a lookup, or a smart home action that no family member was asked for. No if family members are talking to each other, reacting, or only talking about Atty."
+const d12bQuestionInstructions = "Should Atty (the agentic assistant) reply to the newest message? *Yes* if the user is clearly hoping for a bot/agent/computer response or is giving an instruction or asking a question best suited for the agent, not another human. Examples: user addresses Atty, asks for a web-related or smart home related task, or asks something a computer would know more easily than a human. *No* if another human is being clearly addressed with no expectation of Atty's input, including if the humans are merely talking *ABOUT* Atty, not *TO* Atty. Examples: 'I wish Atty would be quiet!', 'How many letters did we get in the mail, Bob?', 'Sarah, stop making fun of Atty'"
 
 type debounceKey struct {
 	conversationID string
