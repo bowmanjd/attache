@@ -9,6 +9,7 @@ class AttacheNoVNC extends HTMLElement {
     this.zoomBtn = this.querySelector("[data-vnc-zoom]");
     this.kbBtn = this.querySelector("[data-vnc-keyboard]");
     this.pasteBtn = this.querySelector("[data-vnc-paste]");
+    this.copyBtn = this.querySelector("[data-vnc-copy]");
     this.kbInput = this.querySelector(".vnc-keyboard-input");
     this.reconnectBtn = this.querySelector("[data-vnc-reconnect]");
     if (!this.stage) return;
@@ -21,8 +22,10 @@ class AttacheNoVNC extends HTMLElement {
     this.reconnectBtn?.addEventListener("click", () => this.connect());
     this.kbBtn?.addEventListener("click", () => this.openKeyboard());
     this.pasteBtn?.addEventListener("click", () => this.pasteFromClipboard());
+    this.copyBtn?.addEventListener("click", () => this.copyFromRemote());
     this.bindKeyboardInput();
     this.bindPaste();
+    this.bindMacShortcuts();
     this.bindPinchZoom();
 
     if (this.hasAttribute("auto-connect")) {
@@ -90,6 +93,10 @@ class AttacheNoVNC extends HTMLElement {
       if (this.reconnectBtn) this.reconnectBtn.hidden = false;
     });
 
+    rfb.addEventListener("clipboard", (e) => {
+      if (!rfb.viewOnly) this.receiveRemoteText(e.detail.text);
+    });
+
     rfb.addEventListener("securityfailure", () => {
       this.showError("Browser display rejected the connection.");
     });
@@ -152,6 +159,86 @@ class AttacheNoVNC extends HTMLElement {
   pasteText(text) {
     // Drop trailing line breaks so pasting a password does not submit the form.
     this.typeText(text.replace(/\r\n?/g, "\n").replace(/\n+$/, ""));
+  }
+
+  async receiveRemoteText(text) {
+    if (!text) return;
+    if (this.resolveCopy) {
+      this.resolveCopy(text);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      this.unsavedText = "";
+      this.showCopied();
+    } catch {
+      this.unsavedText = text;
+      this.showError("Your browser blocked the copy. Click Copy to finish it.");
+    }
+  }
+
+  showCopied() {
+    this.setStatus("Copied to your clipboard");
+    setTimeout(() => {
+      if (this.rfb && !this.rfb.viewOnly) this.setStatus("Driving");
+    }, 2000);
+  }
+
+  sendCtrl(letter) {
+    this.rfb.sendKey(KeyTable.XK_Control_L, "ControlLeft", true);
+    this.rfb.sendKey(keysyms.lookup(letter.codePointAt(0)));
+    this.rfb.sendKey(KeyTable.XK_Control_L, "ControlLeft", false);
+  }
+
+  requestRemoteCopy() {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.resolveCopy = null;
+        reject(new Error("Nothing was copied. Select some text in the remote page first."));
+      }, 1500);
+      this.resolveCopy = (text) => {
+        clearTimeout(timer);
+        this.resolveCopy = null;
+        resolve(text);
+      };
+      this.sendCtrl("c");
+    });
+  }
+
+  async copyFromRemote() {
+    this.showError("");
+    if (!this.rfb || this.rfb.viewOnly) {
+      this.showError("Click Drive the browser before copying.");
+      return;
+    }
+    if (this.resolveCopy) return;
+    const pending = this.unsavedText ? Promise.resolve(this.unsavedText) : this.requestRemoteCopy();
+    let remoteError = null;
+    pending.catch((err) => { remoteError = err; });
+    try {
+      // Safari only allows the write if it starts during the click, before the text arrives.
+      const blob = pending.then((text) => new Blob([text], { type: "text/plain" }));
+      await navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
+      this.unsavedText = "";
+      this.showCopied();
+    } catch {
+      await pending.catch(() => {});
+      this.showError(remoteError?.message || "Your browser blocked clipboard access.");
+    }
+    this.rfb?.focus({ preventScroll: true });
+  }
+
+  // noVNC sends Cmd as Alt, so turn the common Mac shortcuts into Ctrl.
+  bindMacShortcuts() {
+    this.stage.addEventListener("keydown", (e) => {
+      if (!this.rfb || this.rfb.viewOnly || !e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      const letter = e.key.toLowerCase();
+      if (!["a", "c", "x"].includes(letter)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.releaseModifiers(e);
+      this.sendCtrl(letter);
+    }, { capture: true });
   }
 
   async pasteFromClipboard() {

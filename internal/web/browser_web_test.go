@@ -278,6 +278,7 @@ func TestConversationBrowserPanelAndSSEStatusUpdates(t *testing.T) {
 		`Drive the browser`,
 		`data-vnc-zoom`,
 		`data-vnc-keyboard`,
+		`data-vnc-copy`,
 		`data-vnc-paste`,
 	} {
 		if !strings.Contains(html, want) {
