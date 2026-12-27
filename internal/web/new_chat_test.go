@@ -82,14 +82,16 @@ func TestProfilesSeparateHouseholdAndPersonalChats(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for path, want := range map[string]struct {
-		shown, hidden, owner string
+	// The order matters: opening the household chat marks it as read.
+	for _, want := range []struct {
+		path, shown, hidden, owner string
 	}{
-		"/":                   {"Alice private topic", "Shared groceries", "alice"},
-		"/c/" + personal:      {"Alice private topic", "Shared groceries", ""},
-		"/?profile=household": {"Shared groceries", "Alice private topic", "household"},
-		"/c/" + house:         {"Shared groceries", "Alice private topic", ""},
+		{"/", "Alice private topic", "Shared groceries", "alice"},
+		{"/c/" + personal, "Alice private topic", "Shared groceries", ""},
+		{"/?profile=household", "Shared groceries", "Alice private topic", "household"},
+		{"/c/" + house, "Shared groceries", "Alice private topic", ""},
 	} {
+		path := want.path
 		resp, page := env.do(t, "alice", http.MethodGet, path, nil, false)
 		if resp.StatusCode != http.StatusOK || !strings.Contains(page, want.shown) || strings.Contains(page, want.hidden) {
 			t.Errorf("%s: status=%d, want chat list with %q and without %q", path, resp.StatusCode, want.shown, want.hidden)

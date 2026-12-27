@@ -534,6 +534,7 @@ func TestWebAttachmentsComposerAndSlashAutocomplete(t *testing.T) {
 		`class="attachment-previews"`,
 		`data-command="/new"`,
 		`data-command="/model"`,
+		`data-command="/thinking"`,
 		`data-command="/compact"`,
 		`data-command="/skill:recipes"`,
 		`data-command="/export"`,
@@ -631,8 +632,8 @@ func TestWebAttachmentsComposerAndSlashAutocomplete(t *testing.T) {
 		t.Fatalf("reloaded slash menu missing /skill:weather from running agent process")
 	}
 
-	// 5. /model and configured /export succeed without error alert, while unknown /bogus returns alert.
-	for _, cmd := range []string{"/model", "/export"} {
+	// 5. /model, /thinking, and configured /export succeed without error alert, while unknown /bogus returns alert.
+	for _, cmd := range []string{"/model", "/thinking", "/export"} {
 		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/ui/conversations/"+conv.ID+"/messages",
 			strings.NewReader(url.Values{"body": {cmd}}.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

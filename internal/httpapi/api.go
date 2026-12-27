@@ -577,7 +577,7 @@ func (s *Server) handleCreateMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := http.StatusCreated
-	if res.Action == "compacted" || res.Action == "model" {
+	if res.Action == "compacted" || res.Action == "model" || res.Action == "thinking" {
 		status = http.StatusOK
 	}
 	writeJSON(w, status, res)

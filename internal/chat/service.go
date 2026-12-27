@@ -1010,6 +1010,9 @@ func (s *Service) handleSlashCommand(ctx context.Context, memberID string, conv 
 	case "/model":
 		return s.handleModelSlashCommand(ctx, memberID, conv, fields)
 
+	case "/thinking":
+		return s.handleThinkingSlashCommand(ctx, memberID, conv, fields)
+
 	default:
 		if s.isAllowedAgentSlashCommand(cmd) {
 			return s.persistAndDispatch(ctx, memberID, conv, body, req.AttachmentIDs, req.Delivery, "always")
@@ -1196,6 +1199,7 @@ func (s *Service) SlashMenuCommands(ctx context.Context, memberID, conversationI
 	cmds := []agent.SlashCommand{
 		{Name: "/new", Description: "Start a new Conversation", Source: "attache"},
 		{Name: "/model", Description: "View or switch the active model", Source: "attache"},
+		{Name: "/thinking", Description: "View or change the thinking level", Source: "attache"},
 		{Name: "/compact", Description: "Compact Conversation context", Source: "attache"},
 	}
 	addUnique := func(cmd agent.SlashCommand) {

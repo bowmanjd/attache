@@ -410,54 +410,57 @@ func (s *Service) checkVisionForAttachments(ctx context.Context, conv store.Conv
 }
 
 func (s *Service) handleModelSlashCommand(ctx context.Context, memberID string, conv store.Conversation, fields []string) (SendMessageResult, error) {
-	if len(fields) == 1 {
-		notice := s.describeActiveModel(ctx, conv)
-		msg, err := s.store.CreateMessage(ctx, store.CreateMessageParams{
-			ConversationID:    conv.ID,
-			SenderKind:        "system",
-			SenderDisplayName: "System",
-			BodyMarkdown:      notice,
-			SentToAgent:       true,
-		})
-		if err != nil {
-			return SendMessageResult{}, err
-		}
-		s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
-		return SendMessageResult{
-			Action:  "model",
-			Message: &msg,
-		}, nil
-	}
-
-	var modelArg, thinkingArg string
+	var model string
 	var force bool
 	for _, tok := range fields[1:] {
-		lower := strings.ToLower(strings.TrimSpace(tok))
-		if lower == "--force" || lower == "-f" {
+		switch lower := strings.ToLower(tok); {
+		case lower == "--force" || lower == "-f":
 			force = true
-			continue
-		}
-		// A model can share its name with a thinking level, such as "medium". The model wins.
-		_, isModel := s.models.ResolveModel(tok, nil)
-		switch {
-		case modelArg == "" && isModel:
-			modelArg = tok
-		case thinking.Valid(lower):
-			if thinkingArg == "" {
-				thinkingArg = lower
-			}
-		case modelArg == "":
-			modelArg = tok
+		case model == "":
+			model = tok
+		default:
+			return SendMessageResult{}, fmt.Errorf("%w: usage: /model <name>. To change the thinking level, use /thinking <level>", ErrInvalidInput)
 		}
 	}
-
-	updated, err := s.SetConversationModel(ctx, memberID, conv.ID, modelArg, thinkingArg, force)
+	if model == "" {
+		return s.postCommandNotice(ctx, conv, "model", s.describeActiveModel(ctx, conv))
+	}
+	updated, err := s.SetConversationModel(ctx, memberID, conv.ID, model, "", force)
+	if level := strings.ToLower(model); errors.Is(err, models.ErrUnknownModel) && thinking.Valid(level) {
+		return SendMessageResult{}, fmt.Errorf("%w. To change the thinking level, use /thinking %s", err, level)
+	}
 	if err != nil {
 		return SendMessageResult{}, err
 	}
-	notice := s.describeActiveModel(ctx, updated)
+	return s.postCommandNotice(ctx, updated, "model", s.describeActiveModel(ctx, updated))
+}
+
+func (s *Service) handleThinkingSlashCommand(ctx context.Context, memberID string, conv store.Conversation, fields []string) (SendMessageResult, error) {
+	if len(fields) > 2 {
+		return SendMessageResult{}, fmt.Errorf("%w: usage: /thinking <level>", ErrInvalidInput)
+	}
+	st, err := s.modelsStateInternal(ctx, memberID, conv.ID, false)
+	if err != nil {
+		return SendMessageResult{}, err
+	}
+	available := strings.Join(st.ConversationThinkingLevels, ", ")
+	if len(fields) == 1 {
+		return s.postCommandNotice(ctx, conv, "thinking", fmt.Sprintf("Thinking level: %s. Available for %s: %s", st.ThinkingLevel, st.ConversationModelDisplayName, available))
+	}
+	level := strings.ToLower(fields[1])
+	if !slices.Contains(st.ConversationThinkingLevels, level) {
+		return SendMessageResult{}, fmt.Errorf("%w: thinking level %q is not available for %s. Available: %s", ErrInvalidInput, fields[1], st.ConversationModelDisplayName, available)
+	}
+	updated, err := s.SetConversationModel(ctx, memberID, conv.ID, "", level, false)
+	if err != nil {
+		return SendMessageResult{}, err
+	}
+	return s.postCommandNotice(ctx, updated, "thinking", "Thinking level: "+level)
+}
+
+func (s *Service) postCommandNotice(ctx context.Context, conv store.Conversation, action, notice string) (SendMessageResult, error) {
 	msg, err := s.store.CreateMessage(ctx, store.CreateMessageParams{
-		ConversationID:    updated.ID,
+		ConversationID:    conv.ID,
 		SenderKind:        "system",
 		SenderDisplayName: "System",
 		BodyMarkdown:      notice,
@@ -466,12 +469,8 @@ func (s *Service) handleModelSlashCommand(ctx context.Context, memberID string, 
 	if err != nil {
 		return SendMessageResult{}, err
 	}
-	s.publishConvEvent(ctx, events.TypeMessageCreated, updated.ID, updated.Participants, msg)
-	return SendMessageResult{
-		Action:       "model",
-		Message:      &msg,
-		Conversation: &updated,
-	}, nil
+	s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
+	return SendMessageResult{Action: action, Message: &msg, Conversation: &conv}, nil
 }
 
 func (s *Service) BootstrapForAgent(ctx context.Context, _ agent.CallbackScope) models.BootstrapPayload {

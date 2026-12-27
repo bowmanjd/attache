@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -522,14 +523,32 @@ func TestModelSlashCommandAndVoiceDelayedSwitch(t *testing.T) {
 		t.Fatalf("/model fast status = %d, want 200", resp.StatusCode)
 	}
 
-	// "/model high" sets only the thinking level, while "medium" above named the model.
-	resp, err = http.Post(srv.URL+"/api/v1/conversations/"+conv.ID+"/messages", "application/json", bytes.NewBufferString(`{"body":"/model high"}`))
-	if err != nil {
-		t.Fatalf("/model high: %v", err)
-	}
-	resp.Body.Close()
-	if got, err := chatSvc.GetConversation(context.Background(), "alice", conv.ID); err != nil || got.ThinkingLevel != "high" || got.ModelOverride == nil || *got.ModelOverride != "fast" {
-		t.Fatalf("after /model high: %+v, %v; want thinking high and model still fast", got, err)
+	// /thinking changes the level, offers only levels the model supports, and leaves the model alone.
+	// /model accepts only a model.
+	for _, tc := range []struct {
+		body, wantThinking string
+		wantStatus         int
+	}{
+		{"/model high", "medium", http.StatusBadRequest},
+		{"/model fast high", "medium", http.StatusBadRequest},
+		{"/thinking high", "medium", http.StatusBadRequest},
+		{"/thinking off", "off", http.StatusOK},
+		{"/thinking", "off", http.StatusOK},
+	} {
+		raw, _ := json.Marshal(map[string]string{"body": tc.body})
+		resp, err = http.Post(srv.URL+"/api/v1/conversations/"+conv.ID+"/messages", "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.body, err)
+		}
+		reply, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != tc.wantStatus {
+			t.Fatalf("%s status = %d, want %d: %s", tc.body, resp.StatusCode, tc.wantStatus, reply)
+		}
+		got, err := chatSvc.GetConversation(context.Background(), "alice", conv.ID)
+		if err != nil || got.ThinkingLevel != tc.wantThinking || got.ModelOverride == nil || *got.ModelOverride != "fast" {
+			t.Fatalf("after %s: %+v, %v; want thinking %s and model fast", tc.body, got, err, tc.wantThinking)
+		}
 	}
 
 	// voice_live delayed switch via SwitchModelForAgent returns delayed=true immediately.
