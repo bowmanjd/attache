@@ -315,7 +315,7 @@
 {{end}}
 
 {{define "browser_status_controls"}}
-<div id="browser-status-controls" class="browser-controls" data-profile="{{.Profile}}" data-mode="{{.Mode}}" data-self-driving="{{if .IsSelfDriving}}true{{else}}false{{end}}">
+<div id="browser-status-controls" class="browser-controls" data-profile="{{.Profile}}" data-mode="{{.Mode}}" data-self-driving="{{if .IsSelfDriving}}true{{else}}false{{end}}"{{if .NoTabs}} data-no-tabs{{end}}>
   <div class="toolbar">
     <span class="badge"{{if .Driving}} data-variant="unread"{{end}}>{{.StatusLabel}}</span>
     <div class="actions">
@@ -334,6 +334,7 @@
       {{end}}
     </div>
   </div>
+  {{if .NoTabs}}<p class="notice">No browser window is open. Choose Drive the browser to open one, or ask Atty to visit a website.</p>{{end}}
   <p class="banner" data-variant="danger" data-browser-error role="alert" hidden></p>
 </div>
 {{end}}

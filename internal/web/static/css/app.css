@@ -886,6 +886,10 @@ attache-composer {
   gap: var(--space-xs);
 }
 
+.browser-controls[data-no-tabs] + attache-novnc > .vnc-stage {
+  visibility: hidden;
+}
+
 .handback-form {
   display: flex;
   flex-wrap: wrap;

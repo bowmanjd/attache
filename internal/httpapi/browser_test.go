@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1606,6 +1607,12 @@ func TestBrowserWebSocketVNCBridgeAuthAndBinaryFraming(t *testing.T) {
 	if stCode != http.StatusOK || statusBody["mode"] != "watched" || statusBody["watchers"] != float64(1) {
 		t.Fatalf("status while watching = (%d, %+v), want watched with 1 watcher", stCode, statusBody)
 	}
+	for start := time.Now(); statusBody["no_tabs"] != true; time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("status = %+v, want no_tabs while no browser window is open", statusBody)
+		}
+		_, statusBody = env.doJSON(t, http.MethodGet, "/api/v1/browser/alice/status", env.aliceSecret, nil)
+	}
 
 	_ = conn.Close(websocket.StatusNormalClosure, "done")
 
@@ -1753,6 +1760,53 @@ func TestBrowserWebSocketDisconnectExpiryAndReconnectCancel(t *testing.T) {
 	}
 	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/snapshot", tok, map[string]any{}); st != http.StatusOK {
 		t.Fatalf("snapshot after WS disconnect expiry status = %d, want 200 (body=%v)", st, body)
+	}
+}
+
+func TestBrowserDrivingOpensMissingTab(t *testing.T) {
+	env := newBrowserTestEnv(t, browserTestOpts{})
+	_, conv := env.doJSON(t, http.MethodPost, "/api/v1/conversations", env.aliceSecret, map[string]any{"title": "Sign in"})
+	convID, _ := conv["id"].(string)
+	tabGroups := func() []string {
+		env.aliceCamofox.mu.Lock()
+		defer env.aliceCamofox.mu.Unlock()
+		var groups []string
+		for _, tab := range env.aliceCamofox.tabs {
+			groups = append(groups, tab.ListItemID)
+		}
+		return groups
+	}
+	drive := func(body map[string]any) {
+		t.Helper()
+		if st, resp := env.doJSON(t, http.MethodPost, "/api/v1/browser/alice/drive", env.aliceSecret, body); st != http.StatusOK {
+			t.Fatalf("drive status = %d, body = %v", st, resp)
+		}
+		if st, resp := env.doJSON(t, http.MethodPost, "/api/v1/browser/alice/hand-back", env.aliceSecret, body); st != http.StatusOK {
+			t.Fatalf("hand-back status = %d, body = %v", st, resp)
+		}
+	}
+
+	// Outside a Conversation, the first drive opens a tab and the second reuses it.
+	drive(map[string]any{})
+	drive(map[string]any{})
+	if got := tabGroups(); len(got) != 1 {
+		t.Fatalf("tabs after driving twice = %v, want one", got)
+	}
+
+	// In a Conversation, that Conversation gets its own tab.
+	inConv := map[string]any{"conversation_id": convID}
+	drive(inConv)
+	if got := tabGroups(); len(got) != 2 || !slices.Contains(got, convID) {
+		t.Fatalf("tab groups = %v, want one belonging to %s", got, convID)
+	}
+
+	// Camofox closes idle tabs. Driving again must replace the closed tab.
+	env.aliceCamofox.mu.Lock()
+	clear(env.aliceCamofox.tabs)
+	env.aliceCamofox.mu.Unlock()
+	drive(inConv)
+	if got := tabGroups(); len(got) != 1 || got[0] != convID {
+		t.Fatalf("tab groups after idle close = %v, want [%s]", got, convID)
 	}
 }
 

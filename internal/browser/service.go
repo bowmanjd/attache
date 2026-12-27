@@ -23,6 +23,8 @@ import (
 
 const (
 	defaultSelectorPollInterval = 200 * time.Millisecond
+	tabWatchInterval            = 5 * time.Second
+	memberTabGroup              = "attache-member"
 	maxWaitDuration             = 30 * time.Second
 	helpRequestInstruction      = "Help request posted. Briefly tell the user what you need in the browser and end your turn without calling more browser tools."
 )
@@ -113,6 +115,7 @@ type ProfileStatus struct {
 	StartedAt         string   `json:"started_at,omitempty"`
 	DriverConnected   bool     `json:"driver_connected,omitempty"`
 	Watchers          int      `json:"watchers,omitempty"`
+	NoTabs            bool     `json:"no_tabs,omitempty"` // Checked only while somebody is viewing.
 	NeedsHelp         bool     `json:"needs_help,omitempty"`
 	HelpConvIDs       []string `json:"help_conversation_ids,omitempty"`
 }
@@ -259,6 +262,8 @@ type profileState struct {
 	expiryTimer       *time.Timer
 	expirySeq         uint64
 	waitingHelp       map[string]bool
+	noTabs            bool
+	tabWatchCancel    context.CancelFunc
 }
 
 // Service manages Browser Profiles, Camofox v1.19.0 REST proxying, per-Conversation
@@ -1013,6 +1018,7 @@ func (s *Service) statusLocked(profile string) ProfileStatus {
 		return ps
 	}
 	ps.Watchers = st.watchers
+	ps.NoTabs = st.noTabs
 	if st.driving {
 		ps.Mode = "driving"
 		ps.Driving = true
@@ -1047,22 +1053,34 @@ func (s *Service) StartDriving(ctx context.Context, profile, memberID, conversat
 	convID := strings.TrimSpace(conversationID)
 	displayName := s.memberDisplayName(member)
 
-	s.mu.Lock()
-	profCfg, ok := s.profiles[key]
+	profCfg, ok := s.ProfileConfig(key)
 	if !ok {
-		s.mu.Unlock()
 		return ProfileStatus{}, fmt.Errorf("%w: %s", ErrProfileNotFound, profile)
 	}
+	s.mu.Lock()
 	st := s.states[key]
-	if st.driving && !strings.EqualFold(st.driver, member) {
-		err := AlreadyDrivingError{
-			Profile:           key,
-			Driver:            st.driver,
-			DriverDisplayName: st.driverDisplayName,
-		}
+	err := drivenByOther(key, st, member)
+	tabConvID := convID
+	if tabConvID == "" && st.driving {
+		tabConvID = st.conversationID
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return ProfileStatus{}, err
+	}
+
+	// Camofox starts its browser with the first tab, so without one the display is blank.
+	if err := s.openTabForDriving(ctx, key, profCfg, tabConvID); err != nil {
+		return ProfileStatus{}, err
+	}
+
+	s.mu.Lock()
+	// Another Member may have started driving while the browser was starting.
+	if err := drivenByOther(key, st, member); err != nil {
 		s.mu.Unlock()
 		return ProfileStatus{}, err
 	}
+	st.noTabs = false
 
 	alreadyDrivingSameMember := st.driving && strings.EqualFold(st.driver, member)
 	if st.expiryTimer != nil {
@@ -1092,18 +1110,6 @@ func (s *Service) StartDriving(ctx context.Context, profile, memberID, conversat
 	status := s.statusLocked(key)
 	s.mu.Unlock()
 
-	if targetConvID != "" {
-		if tabID, err := s.resolveTabID(ctx, profCfg, targetConvID, ""); err == nil && tabID != "" {
-			if ferr := s.client.BringSessionFront(ctx, profCfg); ferr != nil {
-				slog.Warn("bring session front on drive start failed", "profile", key, "error", ferr)
-			}
-			if aerr := s.client.ActivateTab(ctx, profCfg, tabID); aerr != nil {
-				slog.Warn("activate tab on drive start failed", "profile", key, "tab_id", tabID, "error", aerr)
-			}
-			status.ActiveTabID = tabID
-		}
-	}
-
 	if !alreadyDrivingSameMember && targetConvID != "" && s.chat != nil {
 		notice := fmt.Sprintf("%s started driving the browser.", displayName)
 		_, _ = s.chat.RecordBrowserNotice(ctx, targetConvID, "browser_drive_started", notice)
@@ -1111,6 +1117,82 @@ func (s *Service) StartDriving(ctx context.Context, profile, memberID, conversat
 
 	s.broadcastStatus(key)
 	return status, nil
+}
+
+func drivenByOther(profile string, st *profileState, member string) error {
+	if !st.driving || strings.EqualFold(st.driver, member) {
+		return nil
+	}
+	return AlreadyDrivingError{
+		Profile:           profile,
+		Driver:            st.driver,
+		DriverDisplayName: st.driverDisplayName,
+	}
+}
+
+// openTabForDriving makes sure a tab is visible. With a Conversation it raises that
+// Conversation's tab. Otherwise any open tab will do. It opens a blank tab when none fits.
+func (s *Service) openTabForDriving(ctx context.Context, profile string, profCfg config.BrowserProfileConfig, convID string) error {
+	tabs, err := s.client.ListTabs(ctx, profCfg)
+	if err != nil {
+		return err
+	}
+	if convID == "" {
+		if len(tabs) > 0 {
+			return nil
+		}
+		_, err := s.client.CreateTab(ctx, profCfg, memberTabGroup, "")
+		return err
+	}
+
+	tracked := s.activeTabForConversation(convID)
+	var tabID string
+	for _, t := range tabs {
+		if t.TabID != "" && t.groupKey() == convID && (tabID == "" || t.TabID == tracked) {
+			tabID = t.TabID
+		}
+	}
+	if tabID == "" {
+		created, err := s.client.CreateTab(ctx, profCfg, convID, "")
+		if err != nil {
+			return err
+		}
+		tabID = created.TabID
+	}
+	s.setActiveTab(convID, tabID)
+	if err := s.client.BringSessionFront(ctx, profCfg); err != nil {
+		slog.Warn("bring session front on drive start failed", "profile", profile, "error", err)
+	}
+	if err := s.client.ActivateTab(ctx, profCfg, tabID); err != nil {
+		slog.Warn("activate tab on drive start failed", "profile", profile, "tab_id", tabID, "error", err)
+	}
+	return nil
+}
+
+// watchTabs reports whether the browser has any tabs while somebody is viewing the display.
+func (s *Service) watchTabs(ctx context.Context, profile string, profCfg config.BrowserProfileConfig) {
+	ticker := time.NewTicker(tabWatchInterval)
+	defer ticker.Stop()
+	for {
+		tabs, err := s.client.ListTabs(ctx, profCfg)
+		if ctx.Err() != nil {
+			return
+		}
+		noTabs := err == nil && len(tabs) == 0
+		s.mu.Lock()
+		st := s.states[profile]
+		changed := st.noTabs != noTabs
+		st.noTabs = noTabs
+		s.mu.Unlock()
+		if changed {
+			s.broadcastStatus(profile)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func (s *Service) HandBack(ctx context.Context, profile, memberID, conversationID, note string) (ProfileStatus, error) {
@@ -1271,6 +1353,16 @@ func (s *Service) NotifyWatcherConnected(profile string) {
 		prev := st.watchers
 		st.watchers++
 		changed = prev == 0 && !st.driving
+		if prev == 0 && !s.closed {
+			ctx, cancel := context.WithCancel(s.bgCtx)
+			st.tabWatchCancel = cancel
+			profCfg := s.profiles[key]
+			s.bgWG.Add(1)
+			go func() {
+				defer s.bgWG.Done()
+				s.watchTabs(ctx, key, profCfg)
+			}()
+		}
 	}
 	s.mu.Unlock()
 	if changed {
@@ -1288,6 +1380,11 @@ func (s *Service) NotifyWatcherDisconnected(profile string) {
 	if st := s.states[key]; st != nil && st.watchers > 0 {
 		st.watchers--
 		changed = st.watchers == 0 && !st.driving
+		if st.watchers == 0 && st.tabWatchCancel != nil {
+			st.tabWatchCancel()
+			st.tabWatchCancel = nil
+			st.noTabs = false
+		}
 	}
 	s.mu.Unlock()
 	if changed {
@@ -1389,8 +1486,11 @@ func (s *Service) sendKeepAlivePing(ctx context.Context, profile string, profCfg
 				break
 			}
 		}
-		if tabID == "" && len(tabs) > 0 {
-			tabID = tabs[0].TabID
+		if tabID == "" {
+			for _, t := range tabs {
+				_ = s.client.KeepAliveTab(pingCtx, profCfg, t.TabID)
+			}
+			return
 		}
 	}
 	if tabID != "" {

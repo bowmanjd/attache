@@ -160,6 +160,7 @@ type browserPanelData struct {
 	IsSelfDriving  bool
 	DriverLabel    string
 	StatusLabel    string
+	NoTabs         bool
 	Collapsible    bool
 	AutoConnect    bool
 	VNCPassword    string
@@ -367,6 +368,7 @@ func (s *Server) browserPanelFromStatus(st browser.ProfileStatus, convID, viewer
 		IsSelfDriving:  isSelf,
 		DriverLabel:    driverLabel,
 		StatusLabel:    statusLabel,
+		NoTabs:         st.NoTabs,
 		Collapsible:    collapsible,
 		AutoConnect:    autoConnect,
 	}

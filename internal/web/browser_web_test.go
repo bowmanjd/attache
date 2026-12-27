@@ -159,9 +159,13 @@ func setupBrowserWebEnv(t *testing.T, withBrowser bool) (*httptest.Server, *chat
 	cfg.StateDir = t.TempDir()
 	cfg.Members.Names = []string{"alice", "bob"}
 	if withBrowser {
+		camofox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"tabId": "tab-1", "tabs": []}`)
+		}))
+		t.Cleanup(camofox.Close)
 		cfg.Browser.Profiles = map[string]config.BrowserProfileConfig{
 			"alice": {
-				RestURL:     "http://127.0.0.1:9401",
+				RestURL:     camofox.URL,
 				VNCSocket:   "/tmp/alice.sock",
 				VNCPassword: "secret-vnc-password",
 				UserID:      "uid-alice",
@@ -172,7 +176,7 @@ func setupBrowserWebEnv(t *testing.T, withBrowser bool) (*httptest.Server, *chat
 				UserID:    "uid-bob",
 			},
 			"household": {
-				RestURL:   "http://127.0.0.1:9405",
+				RestURL:   camofox.URL,
 				VNCSocket: "/tmp/household.sock",
 				UserID:    "uid-household",
 			},

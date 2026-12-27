@@ -77,7 +77,7 @@ class AttacheNoVNC extends HTMLElement {
     rfb.focusOnClick = true;
 
     rfb.addEventListener("connect", () => {
-      this.setStatus(rfb.viewOnly ? "Watching (view-only)" : "Driving");
+      if (!this.starting) this.setStatus(rfb.viewOnly ? "Watching (view-only)" : "Driving");
       if (!rfb.viewOnly) rfb.focus({ preventScroll: true });
     });
 
@@ -188,6 +188,8 @@ class AttacheNoVNC extends HTMLElement {
     if (!this.profile) return;
     this.showError("");
     this.connect();
+    this.starting = true;
+    this.setStatus("Opening browser…");
     try {
       const payload = this.conversationId ? { conversation_id: this.conversationId } : {};
       const resp = await fetch(`/ui/browser/${encodeURIComponent(this.profile)}/drive`, {
@@ -205,8 +207,11 @@ class AttacheNoVNC extends HTMLElement {
         }
         throw new Error(msg || "Could not start driving the browser.");
       }
+      this.starting = false;
       this.setDriving(true);
     } catch (err) {
+      this.starting = false;
+      if (this.rfb) this.setStatus("Watching (view-only)");
       this.showError(err?.message || "Could not start driving the browser.");
     }
   }
