@@ -65,6 +65,7 @@ type Config struct {
 	Listen        string              `json:"listen"`
 	ExternalURL   string              `json:"external_url,omitempty"`
 	StateDir      string              `json:"state_dir"`
+	PromptsDir    string              `json:"prompts_dir,omitempty"`
 	OIDC          OIDCConfig          `json:"oidc,omitempty"`
 	Members       MembersConfig       `json:"members,omitempty"`
 	Pi            PiConfig            `json:"pi,omitempty"`
@@ -191,17 +192,15 @@ type GroupDecisionConfig struct {
 }
 
 type VoiceConfig struct {
-	TokenEnv               string   `json:"token_env,omitempty"`
-	DefaultSatelliteID     string   `json:"default_satellite_id,omitempty"`
-	AttachePipelineName    string   `json:"attache_pipeline_name,omitempty"`
-	LiveSystemPrompt       string   `json:"live_system_prompt,omitempty"`
-	DelegationSystemPrompt string   `json:"delegation_system_prompt,omitempty"`
-	ProxyURL               string   `json:"proxy_url,omitempty"`
-	ProxyTokenFile         string   `json:"proxy_token_file,omitempty"`
-	CABundleFile           string   `json:"ca_bundle_file,omitempty"`
-	ModelSwapDelay         Duration `json:"model_swap_delay,omitempty"`
-	LiveSpillTimeout       Duration `json:"live_spill_timeout,omitempty"`
-	BusyCooldown           Duration `json:"busy_cooldown,omitempty"`
+	TokenEnv            string   `json:"token_env,omitempty"`
+	DefaultSatelliteID  string   `json:"default_satellite_id,omitempty"`
+	AttachePipelineName string   `json:"attache_pipeline_name,omitempty"`
+	ProxyURL            string   `json:"proxy_url,omitempty"`
+	ProxyTokenFile      string   `json:"proxy_token_file,omitempty"`
+	CABundleFile        string   `json:"ca_bundle_file,omitempty"`
+	ModelSwapDelay      Duration `json:"model_swap_delay,omitempty"`
+	LiveSpillTimeout    Duration `json:"live_spill_timeout,omitempty"`
+	BusyCooldown        Duration `json:"busy_cooldown,omitempty"`
 }
 
 type BrowserConfig struct {

@@ -24,6 +24,7 @@ import (
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/httpapi"
 	"github.com/bowmanjd/attache/internal/models"
+	"github.com/bowmanjd/attache/internal/prompts"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/voice"
 )
@@ -1087,7 +1088,7 @@ func TestFirstWebMessageInVoiceConversationAppendsChannelChangeNoticeOnce(t *tes
 		t.Fatal(err)
 	}
 	voiceChunks, _, _ := readOpenAISSE(t, resp)
-	if strings.Contains(strings.Join(voiceChunks, ""), chat.VoiceToWebChannelNotice) {
+	if strings.Contains(strings.Join(voiceChunks, ""), prompts.New("").Render("voice-to-web-notice", nil)) {
 		t.Fatalf("voice turn must NOT include web channel-change notice: %q", strings.Join(voiceChunks, ""))
 	}
 
@@ -1126,8 +1127,8 @@ func TestFirstWebMessageInVoiceConversationAppendsChannelChangeNoticeOnce(t *tes
 			t.Fatal("timed out waiting for first web reply")
 		}
 	}
-	if !strings.Contains(firstReply.BodyMarkdown, chat.VoiceToWebChannelNotice) {
-		t.Fatalf("expected first typed web message prompt to include channel-change notice %q, got reply %q", chat.VoiceToWebChannelNotice, firstReply.BodyMarkdown)
+	if !strings.Contains(firstReply.BodyMarkdown, prompts.New("").Render("voice-to-web-notice", nil)) {
+		t.Fatalf("expected first typed web message prompt to include channel-change notice %q, got reply %q", prompts.New("").Render("voice-to-web-notice", nil), firstReply.BodyMarkdown)
 	}
 
 	// Verify the persisted user message in SQLite does NOT contain the internal notice.
@@ -1136,7 +1137,7 @@ func TestFirstWebMessageInVoiceConversationAppendsChannelChangeNoticeOnce(t *tes
 		t.Fatal(err)
 	}
 	for _, m := range msgs {
-		if m.SenderKind == "member" && strings.Contains(m.BodyMarkdown, chat.VoiceToWebChannelNotice) {
+		if m.SenderKind == "member" && strings.Contains(m.BodyMarkdown, prompts.New("").Render("voice-to-web-notice", nil)) {
 			t.Fatalf("persisted user message should stay clean without internal notice: %q", m.BodyMarkdown)
 		}
 	}
@@ -1163,7 +1164,7 @@ func TestFirstWebMessageInVoiceConversationAppendsChannelChangeNoticeOnce(t *tes
 			t.Fatal("timed out waiting for second web reply")
 		}
 	}
-	if strings.Contains(secondReply.BodyMarkdown, chat.VoiceToWebChannelNotice) {
+	if strings.Contains(secondReply.BodyMarkdown, prompts.New("").Render("voice-to-web-notice", nil)) {
 		t.Fatalf("second typed web message must NOT repeat channel-change notice, got reply %q", secondReply.BodyMarkdown)
 	}
 
@@ -1207,7 +1208,7 @@ func TestFirstWebMessageInVoiceConversationAppendsChannelChangeNoticeOnce(t *tes
 			t.Fatal("timed out waiting for voice_delegation web reply")
 		}
 	}
-	if !strings.Contains(delegReply.BodyMarkdown, chat.VoiceToWebChannelNotice) {
+	if !strings.Contains(delegReply.BodyMarkdown, prompts.New("").Render("voice-to-web-notice", nil)) {
 		t.Fatalf("expected voice_delegation first web message to include channel-change notice, got %q", delegReply.BodyMarkdown)
 	}
 }

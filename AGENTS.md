@@ -10,6 +10,7 @@ Read @AGENTS.local.md before starting work. The file is personal, untracked, and
 
 - `cmd/attache/`: single binary entrypoint (`serve`, `jail-shell`, `check-path`, `token`, `ask`, `conversations`, `status`, `model`).
 - `internal/config/`: JSON configuration parsing, validation, `{member}` path template expansion, and `--dev-member` loopback guard.
+- `internal/prompts/`: every prompt sent to a model, as Markdown in `defaults/`, with overrides from `prompts_dir`. Put new prompt text here, not in Go strings.
 - `internal/store/`: `modernc.org/sqlite` WAL persistence, schema migrations for all 13 gateway tables, external-content FTS5 search, cursor pagination, and attachments.
 - `internal/agent/`: the SOLE package in this repository that knows `pi --mode rpc` wire framing and v3 JSONL session files. Exposes Attaché-named events and methods only.
 - `internal/events/`: typed Attaché event bus, SSE hub, boot-prefixed monotonic ring buffer, `Last-Event-ID` replay, and `resync`.

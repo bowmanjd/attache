@@ -20,6 +20,7 @@ import (
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/models"
+	"github.com/bowmanjd/attache/internal/prompts"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/thinking"
@@ -92,6 +93,7 @@ type Service struct {
 	agent      *agent.Manager
 	hub        *events.Hub
 	models     *models.Manager
+	prompts    *prompts.Library
 	push       *push.Service
 	roster     *config.MemberRoster
 	transcript *transcript.Writer
@@ -116,6 +118,7 @@ func NewService(cfg *config.Config, st *store.Store, mgr *agent.Manager, hub *ev
 		store:         st,
 		agent:         mgr,
 		hub:           hub,
+		prompts:       prompts.New(cfg.PromptsDir),
 		transcript:    transcript.New(cfg.Transcripts),
 		httpClient:    &http.Client{Timeout: 15 * time.Second},
 		bgCtx:         bgCtx,
@@ -1548,18 +1551,12 @@ func (s *Service) conversationSpec(conv store.Conversation) agent.ConversationSp
 		piThinking = models.MapThinkingLevel(models.CatalogModel{}, conv.ThinkingLevel)
 	}
 
-	var appendPrompt string
+	systemPromptName := "web-system"
 	switch conv.Origin {
 	case "voice_live":
-		appendPrompt = strings.TrimSpace(s.cfg.Voice.LiveSystemPrompt)
-		if appendPrompt == "" {
-			appendPrompt = DefaultVoiceLiveSystemPrompt
-		}
+		systemPromptName = "voice-live-system"
 	case "voice_delegation":
-		appendPrompt = strings.TrimSpace(s.cfg.Voice.DelegationSystemPrompt)
-		if appendPrompt == "" {
-			appendPrompt = DefaultVoiceDelegationSystemPrompt
-		}
+		systemPromptName = "voice-delegation-system"
 	}
 
 	return agent.ConversationSpec{
@@ -1573,7 +1570,7 @@ func (s *Service) conversationSpec(conv store.Conversation) agent.ConversationSp
 		Provider:             provider,
 		ModelID:              modelID,
 		ThinkingLevel:        piThinking,
-		AppendSystemPrompt:   appendPrompt,
+		AppendSystemPrompt:   s.prompts.Render(systemPromptName, nil),
 	}
 }
 
@@ -1649,7 +1646,7 @@ func (s *Service) requestAutoTitle(ctx context.Context, endpoint, model, userMsg
 		"messages": []map[string]string{
 			{
 				"role":    "system",
-				"content": "Write a concise 3 to 6 word title summarizing this conversation. Return only the plain title text with no quotes, markdown, or trailing punctuation.",
+				"content": s.prompts.Render("conversation-title", nil),
 			},
 			{
 				"role":    "user",

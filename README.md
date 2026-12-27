@@ -32,7 +32,18 @@ Then open `http://127.0.0.1:8085` in a browser. Data is stored in `./attache-sta
 - `attache conversations [flags]`: list Conversations accessible to the configured API token.
 - `attache status [flags]`: show identity and model status from the running gateway.
 - `attache model [flags]`: inspect or switch the active model.
+- `attache prompts list DIR`: show which prompts DIR overrides, the variables each prompt accepts, and any invalid files (nonzero exit status if there are any).
+- `attache prompts export DIR`: write the default prompts into DIR without replacing existing files.
 - `attache jail-shell` and `attache check-path`: internal sandbox helpers invoked by `attache-secret-guard.ts`.
+
+## Customizing Prompts
+
+The default prompts are the Markdown files in `internal/prompts/defaults/`, embedded in the binary. To change them, set `prompts_dir` in the JSON configuration and put files with the same names in that directory. A prompt without a file there uses its default.
+
+- Attaché reads the files each time it needs a prompt, so edits need no restart. The `*-system` prompts are the exception for a running agent process: that process keeps the text it started with until it exits after the idle timeout.
+- Files are Go `text/template` templates. `attache prompts list DIR` shows the variables each one accepts, such as `{{.DriverName}}`.
+- An invalid file is logged and its default used instead.
+- An empty file turns off `voice-live-system`, `voice-delegation-system`, `voice-to-web-notice`, or `web-system`. Every other prompt needs text.
 
 ## NixOS Module
 

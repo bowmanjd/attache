@@ -17,10 +17,9 @@ import (
 
 	"github.com/bowmanjd/attache/internal/agent"
 	"github.com/bowmanjd/attache/internal/config"
+	"github.com/bowmanjd/attache/internal/prompts"
 	"github.com/bowmanjd/attache/internal/store"
 )
-
-const d12bQuestionInstructions = "Should Atty (the agentic assistant) reply to the newest message? *Yes* if the user is clearly hoping for a bot/agent/computer response or is giving an instruction or asking a question best suited for the agent, not another human. Examples: user addresses Atty, asks for a web-related or smart home related task, or asks something a computer would know more easily than a human. *No* if another human is being clearly addressed with no expectation of Atty's input, including if the humans are merely talking *ABOUT* Atty, not *TO* Atty. Examples: 'I wish Atty would be quiet!', 'How many letters did we get in the mail, Bob?', 'Sarah, stop making fun of Atty'"
 
 type debounceKey struct {
 	conversationID string
@@ -268,7 +267,9 @@ func (s *Service) dispatchUnsentAndSend(ctx context.Context, conv store.Conversa
 
 	if fromWebOrAPI && (conv.Origin == "voice_live" || conv.Origin == "voice_delegation") {
 		if first, err := s.store.ConsumeVoiceWebNotice(ctx, conv.ID); err == nil && first {
-			promptText = promptText + "\n\n" + VoiceToWebChannelNotice
+			if notice := s.prompts.Render("voice-to-web-notice", nil); notice != "" {
+				promptText = promptText + "\n\n" + notice
+			}
 		}
 	}
 
@@ -313,11 +314,7 @@ func (s *Service) buildDecisionState(conv store.Conversation, priorMsgs []store.
 	}
 	memberList := formatNameList(names)
 	var b strings.Builder
-	if memberList != "" {
-		fmt.Fprintf(&b, "This is a family group chat. %s are family members. Atty is the family's AI assistant: it answers questions, looks things up, and controls the smart home. Atty is not a person.", memberList)
-	} else {
-		b.WriteString("This is a family group chat. Atty is the family's AI assistant: it answers questions, looks things up, and controls the smart home. Atty is not a person.")
-	}
+	b.WriteString(s.prompts.Render("group-decision-context", prompts.Vars{"MemberList": memberList}))
 
 	if len(priorMsgs) > 0 {
 		b.WriteString("\n\n")
@@ -356,7 +353,7 @@ func (s *Service) queryDecisionModel(ctx context.Context, endpoint, stateText st
 		"questions": map[string]any{
 			"q": map[string]any{
 				"type":         "noul",
-				"instructions": d12bQuestionInstructions,
+				"instructions": s.prompts.Render("group-decision-question", nil),
 			},
 		},
 	}

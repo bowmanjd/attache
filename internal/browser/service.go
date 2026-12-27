@@ -17,6 +17,7 @@ import (
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/models"
+	"github.com/bowmanjd/attache/internal/prompts"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/voice"
 )
@@ -26,7 +27,6 @@ const (
 	tabWatchInterval            = 5 * time.Second
 	memberTabGroup              = "attache-member"
 	maxWaitDuration             = 30 * time.Second
-	helpRequestInstruction      = "Help request posted. Briefly tell the user what you need in the browser and end your turn without calling more browser tools."
 )
 
 var (
@@ -275,6 +275,7 @@ type Service struct {
 	chat                  *chat.Service
 	hub                   *events.Hub
 	announcer             *voice.Announcer
+	prompts               *prompts.Library
 	client                *camofoxClient
 	driveDisconnectExpiry time.Duration
 	keepAliveInterval     time.Duration
@@ -350,6 +351,7 @@ func NewService(opts Options) *Service {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Service{
+		prompts:               prompts.New(cfg.PromptsDir),
 		cfg:                   cfg,
 		roster:                opts.Roster,
 		store:                 opts.Store,
@@ -992,7 +994,7 @@ func (s *Service) RequestHelp(ctx context.Context, scope agent.CallbackScope, re
 		OK:          true,
 		MessageID:   msgID,
 		TabID:       tabID,
-		Instruction: helpRequestInstruction,
+		Instruction: s.prompts.Render("browser-help-requested", nil),
 	}, nil
 }
 
@@ -1253,13 +1255,13 @@ func (s *Service) finishDriving(ctx context.Context, profile, memberID, conversa
 		var notice string
 		if expired {
 			notice = fmt.Sprintf("User-Driven Browsing by %s ended after disconnect timeout.", driverName)
-			resumePrompt = fmt.Sprintf("%s's browser driving session ended after a disconnect timeout and has been handed back to you. You may continue.", driverName)
+			resumePrompt = s.prompts.Render("browser-drive-expired", prompts.Vars{"DriverName": driverName})
 		} else if trimmedNote != "" {
 			notice = fmt.Sprintf("%s handed the browser back to Atty: %s", driverName, trimmedNote)
-			resumePrompt = fmt.Sprintf("%s finished in the browser and handed back to you. Note from %s: %s", driverName, driverName, trimmedNote)
+			resumePrompt = s.prompts.Render("browser-handed-back-with-note", prompts.Vars{"DriverName": driverName, "Note": trimmedNote})
 		} else {
 			notice = fmt.Sprintf("%s handed the browser back to Atty.", driverName)
-			resumePrompt = fmt.Sprintf("%s finished in the browser and handed back to you. You may continue.", driverName)
+			resumePrompt = s.prompts.Render("browser-handed-back", prompts.Vars{"DriverName": driverName})
 		}
 		_, _ = s.chat.RecordBrowserNotice(ctx, convID, "browser_drive_ended", notice)
 	}

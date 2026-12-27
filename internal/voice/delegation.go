@@ -12,6 +12,7 @@ import (
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/models"
+	"github.com/bowmanjd/attache/internal/prompts"
 	"github.com/bowmanjd/attache/internal/store"
 )
 
@@ -83,6 +84,7 @@ type Service struct {
 	store            *store.Store
 	chat             *chat.Service
 	hub              *events.Hub
+	prompts          *prompts.Library
 	announcer        *Announcer
 	ownsAnnouncer    bool
 	modelSwapDelay   time.Duration
@@ -147,6 +149,7 @@ func NewService(opts ServiceOptions) *Service {
 		store:             opts.Store,
 		chat:              opts.Chat,
 		hub:               opts.Hub,
+		prompts:           prompts.New(cfg.PromptsDir),
 		announcer:         ann,
 		ownsAnnouncer:     ownsAnn,
 		modelSwapDelay:    delay,

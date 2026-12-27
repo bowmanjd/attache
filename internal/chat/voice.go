@@ -13,26 +13,6 @@ import (
 	"github.com/bowmanjd/attache/internal/thinking"
 )
 
-const (
-	// DefaultVoiceLiveSystemPrompt is appended when spawning pi for live spoken Conversations.
-	// It stays generic (zero personal names or deployment hostnames) and can be overridden in config.
-	DefaultVoiceLiveSystemPrompt = `You are speaking live on a household voice satellite.
-Reply in two to three plain spoken sentences with no Markdown, bullet lists, headings, colons, or symbols, and offer more detail if the speaker wants it.
-Before calling tools that may take more than a moment, first speak one brief plain sentence of at least 65 characters so audio playback begins promptly while tools run.
-If a request needs a specific household Member's personal Browser Profile, personal sign-ins, personal search focus, or personal extensions and no speaker has been identified yet, ask "Who is this?" at most once per exchange. Answer general household questions directly without asking.
-If the speaker volunteers their name on any turn or answers "Who is this?", call identify_speaker with their member name, any pending_request, and optional context from earlier turns.
-If the speaker asks to switch back to the house voice agent, call return_to_home and reply with a short closing statement that does not end in a question mark.`
-
-	// DefaultVoiceDelegationSystemPrompt is appended when spawning pi for background delegated voice tasks.
-	DefaultVoiceDelegationSystemPrompt = `This task was delegated from a household voice satellite.
-Lead with a concise two-to-three sentence plain spoken summary with no Markdown so the announcement sounds natural.
-Put longer reading details after a blank line only when helpful for reading later in Attaché.`
-
-	// VoiceToWebChannelNotice is appended once to the first typed web/API message sent to pi
-	// in a voice-originated Conversation so the cached system prompt stays intact.
-	VoiceToWebChannelNotice = "The user is now replying in the web chat; you may use normal formatting and length."
-)
-
 // CreateVoiceConversation creates a Conversation owned by speaker (a configured Member
 // or "household") for voice delegation or live spoken voice.
 func (s *Service) CreateVoiceConversation(ctx context.Context, owner, origin, satelliteID, title string) (store.Conversation, error) {

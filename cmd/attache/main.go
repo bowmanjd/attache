@@ -25,6 +25,7 @@ import (
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/httpapi"
 	"github.com/bowmanjd/attache/internal/jail"
+	"github.com/bowmanjd/attache/internal/prompts"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/voice"
@@ -63,7 +64,7 @@ func run(args []string) error {
 
 func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: attache <serve|jail-shell|check-path|token|ask|conversations|status|model> [flags]")
+		return errors.New("usage: attache <serve|jail-shell|check-path|token|ask|conversations|status|model|prompts> [flags]")
 	}
 	switch args[0] {
 	case "serve":
@@ -82,6 +83,8 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return runStatus(args[1:], stdout, stderr)
 	case "model":
 		return runModel(args[1:], stdout, stderr)
+	case "prompts":
+		return runPrompts(args[1:], stdout, stderr)
 	default:
 		return fmt.Errorf("unknown subcommand %q", args[0])
 	}
@@ -235,6 +238,16 @@ func runServe(args []string, stderr io.Writer) error {
 	roster, err := cfg.LoadMemberRoster()
 	if err != nil {
 		return err
+	}
+
+	statuses, err := prompts.New(cfg.PromptsDir).Check()
+	if err != nil {
+		slog.Warn("prompts directory is unavailable; using default prompts", "error", err)
+	}
+	for _, st := range statuses {
+		if st.Err != nil {
+			slog.Warn("invalid prompt file", "prompt", st.Name, "error", st.Err)
+		}
 	}
 
 	if err := os.MkdirAll(cfg.StateDir, 0o750); err != nil {

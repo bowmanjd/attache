@@ -15,6 +15,7 @@ import (
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
+	"github.com/bowmanjd/attache/internal/prompts"
 	"github.com/bowmanjd/attache/internal/store"
 )
 
@@ -23,10 +24,6 @@ const (
 	VirtualVoiceModelID = "attache"
 	// LiveSpillMessage is spoken to close a live HTTP stream that exceeds the spill timeout.
 	LiveSpillMessage = "I'll tell you when it's done"
-	// HomeSlotReturnMessage is returned to attache-voice.ts after restoring the Home Slot pipeline.
-	HomeSlotReturnMessage = "Switched back to the house voice agent. Say a short closing sentence that is not a question."
-	// AttacheSlotNoopMessage is returned to attache-voice.ts when the turn entered via the Attaché Slot.
-	AttacheSlotNoopMessage = "This conversation is on the Attaché slot, so nothing changed. Tell the speaker they can stop speaking or use the house wake word."
 
 	recentTurnRetention = 2 * time.Minute
 )
@@ -1088,7 +1085,7 @@ func (s *Service) ReturnToHome(ctx context.Context, scope agent.CallbackScope) (
 		return ReturnToHomeResponse{
 			Switched: false,
 			Slot:     "attache",
-			Message:  AttacheSlotNoopMessage,
+			Message:  s.prompts.Render("voice-already-on-attache", nil),
 		}, nil
 	}
 
@@ -1103,7 +1100,7 @@ func (s *Service) ReturnToHome(ctx context.Context, scope agent.CallbackScope) (
 		Switched: true,
 		Slot:     "home",
 		EntityID: liveCtx.HomeSlotEntity,
-		Message:  HomeSlotReturnMessage,
+		Message:  s.prompts.Render("voice-returned-home", nil),
 	}, nil
 }
 
@@ -1254,7 +1251,7 @@ func (s *Service) IdentifySpeaker(ctx context.Context, scope agent.CallbackScope
 		body = ctxNote
 		promptText = ctxNote
 	default:
-		promptText = fmt.Sprintf("The speaker identified themselves as %s. Greet them briefly in one plain spoken sentence and ask how you can help.", entry.DisplayName)
+		promptText = s.prompts.Render("voice-speaker-greeting", prompts.Vars{"MemberName": entry.DisplayName})
 	}
 
 	if _, err := s.chat.DispatchVoiceLiveMessage(s.bgCtx, newConv.ID, entry.Name, body, promptText); err != nil {
