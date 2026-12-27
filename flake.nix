@@ -18,7 +18,7 @@
         version = "0.1.0";
         src = self;
         env.CGO_ENABLED = 0;
-        vendorHash = "sha256-qc2aOCq1dTlZHFFc8KN8EVGc/YUG0PAIP5qEjRQe3Zo=";
+        vendorHash = "sha256-Qig1ntwrDx2QdaW/evRfSWb6iECTDws9n4zpT/SJruY=";
         meta = {
           description = "Standalone Go gateway and web chat application for pi --mode rpc";
           mainProgram = "attache";
@@ -72,9 +72,9 @@
           description = "Contents of the JSON config file passed to attache serve --config.";
         };
         environmentFile = lib.mkOption {
-          type = lib.types.nullOr lib.types.path;
+          type = lib.types.nullOr (lib.types.either lib.types.path (lib.types.listOf lib.types.path));
           default = null;
-          description = "Optional systemd EnvironmentFile holding gateway secrets.";
+          description = "Optional systemd EnvironmentFile path (or list of paths) holding gateway secrets.";
         };
         extraPath = lib.mkOption {
           type = lib.types.listOf lib.types.package;

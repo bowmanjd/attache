@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Browser — Attaché</title>
+  <link rel="manifest" href="/static/manifest.webmanifest">
+  <link rel="icon" href="/static/icons/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/css/variables.css">
+  <link rel="stylesheet" href="/static/css/app.css">
+  <script src="/static/vendor/htmx.min.js" defer></script>
+  <script src="/static/vendor/hx-sse.min.js" defer></script>
+  <script type="module" src="/static/js/presence-push.js"></script>
+  <script type="module" src="/static/js/novnc-panel.js"></script>
+</head>
+<body>
+  <main class="browser-page" hx-sse:connect="/ui/events?browser_profile={{.Panel.Profile}}" hx-config='{"sse":{"pauseOnBackground":false}}' hx-swap="none">
+    <header class="topbar">
+      <h1>Browser Profiles</h1>
+      <nav class="topbar-actions" aria-label="Navigation">
+        <a href="/">Conversations</a>
+        <a href="/settings">Settings</a>
+        <span>{{.Member}}</span>
+        {{if .OIDCEnabled}}
+        <form method="post" action="/auth/logout">
+          <button type="submit" data-variant="ghost">Sign out</button>
+        </form>
+        {{end}}
+      </nav>
+    </header>
+
+    <p id="reconnect-banner" class="banner" data-variant="warning" role="status" hidden>Reconnecting to Attaché…</p>
+
+    <section class="browser-card">
+      <header class="toolbar">
+        <h2>{{.Panel.ProfileLabel}}</h2>
+        <nav class="actions" aria-label="Browser Profiles">
+          {{range .Profiles}}
+          <a href="/browser?profile={{.Name}}" class="profile-link"{{if eq .Name $.Panel.Profile}} aria-current="page"{{end}}>{{.Label}}</a>
+          {{end}}
+        </nav>
+      </header>
+      <p>Sign in to websites ahead of time or watch your Browser Profile outside any Conversation. Click Drive the browser to interact, then Hand back to Atty when finished.</p>
+      {{template "browser_status_controls" .Panel}}
+      {{template "novnc_island" .Panel}}
+    </section>
+  </main>
+</body>
+</html>

@@ -148,9 +148,37 @@ type mentionTarget struct {
 	DisplayName string
 }
 
+type browserProfileTab struct {
+	Name  string
+	Label string
+}
+
+type browserPanelData struct {
+	Enabled        bool
+	Profile        string
+	ProfileLabel   string
+	ConversationID string
+	Mode           string
+	Driving        bool
+	IsSelfDriving  bool
+	DriverLabel    string
+	StatusLabel    string
+	Collapsible    bool
+	AutoConnect    bool
+}
+
+type browserPageData struct {
+	Member      string
+	OIDCEnabled bool
+	Profiles    []browserProfileTab
+	Panel       browserPanelData
+}
+
 type pageData struct {
 	Member            string
 	OIDCEnabled       bool
+	BrowserEnabled    bool
+	BrowserPanel      browserPanelData
 	Conversations     []store.Conversation
 	Active            *store.Conversation
 	CanArchive        bool
@@ -170,6 +198,7 @@ type pageData struct {
 type settingsPageData struct {
 	Member            string
 	OIDCEnabled       bool
+	BrowserEnabled    bool
 	Tokens            []store.APIToken
 	CreatedName       string
 	CreatedSecret     string
@@ -231,6 +260,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /sw.js", s.handleServiceWorker)
 	mux.HandleFunc("GET /{$}", s.handleIndex)
 	mux.HandleFunc("GET /c/{id}", s.handleConversationPage)
+	mux.HandleFunc("GET /browser", s.handleBrowserPage)
 	mux.HandleFunc("GET /settings", s.handleSettingsPage)
 	mux.HandleFunc("POST /ui/tokens", s.handleCreateToken)
 	mux.HandleFunc("POST /ui/tokens/{id}/revoke", s.handleRevokeToken)
@@ -272,6 +302,135 @@ func (s *Server) oidcEnabled() bool {
 	return s.auth != nil && s.auth.OIDCEnabled()
 }
 
+func (s *Server) browserEnabled() bool {
+	return s.browser != nil && s.browser.Enabled()
+}
+
+func (s *Server) profileLabel(profile string) string {
+	key := strings.ToLower(strings.TrimSpace(profile))
+	if key == "household" {
+		return "Household"
+	}
+	if s.chat != nil {
+		if dn := s.chat.MemberDisplayName(key); dn != "" {
+			return dn
+		}
+	}
+	return key
+}
+
+func (s *Server) buildBrowserPanel(profile, convID, viewer string, collapsible, autoConnect bool) browserPanelData {
+	if !s.browserEnabled() {
+		return browserPanelData{}
+	}
+	key := strings.ToLower(strings.TrimSpace(profile))
+	if key == "" || !s.browser.HasProfile(key) {
+		return browserPanelData{}
+	}
+	st, err := s.browser.Status(key)
+	if err != nil {
+		return browserPanelData{}
+	}
+	return s.browserPanelFromStatus(st, convID, viewer, collapsible, autoConnect)
+}
+
+func (s *Server) browserPanelFromStatus(st browser.ProfileStatus, convID, viewer string, collapsible, autoConnect bool) browserPanelData {
+	driverLabel := strings.TrimSpace(st.DriverDisplayName)
+	if driverLabel == "" {
+		driverLabel = st.Driver
+	}
+	isSelf := st.Driving && strings.EqualFold(st.Driver, viewer)
+	statusLabel := "Idle"
+	switch {
+	case st.Driving:
+		if isSelf {
+			statusLabel = "Driving (you)"
+		} else {
+			statusLabel = fmt.Sprintf("Driving (%s)", driverLabel)
+		}
+	case st.NeedsHelp:
+		statusLabel = "Needs help"
+	case st.Watchers > 0:
+		statusLabel = "Watching"
+	}
+	return browserPanelData{
+		Enabled:        true,
+		Profile:        st.Profile,
+		ProfileLabel:   s.profileLabel(st.Profile),
+		ConversationID: convID,
+		Mode:           st.Mode,
+		Driving:        st.Driving,
+		IsSelfDriving:  isSelf,
+		DriverLabel:    driverLabel,
+		StatusLabel:    statusLabel,
+		Collapsible:    collapsible,
+		AutoConnect:    autoConnect,
+	}
+}
+
+func (s *Server) handleBrowserPage(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	if !s.browserEnabled() {
+		http.NotFound(w, r)
+		return
+	}
+
+	// Default visible tabs on /browser: signed-in Member's own Browser Profile and household.
+	var tabs []browserProfileTab
+	ownKey := strings.ToLower(strings.TrimSpace(member))
+	if s.browser.HasProfile(ownKey) {
+		tabs = append(tabs, browserProfileTab{Name: ownKey, Label: s.profileLabel(ownKey)})
+	}
+	if s.browser.HasProfile("household") {
+		tabs = append(tabs, browserProfileTab{Name: "household", Label: "Household"})
+	}
+
+	selected := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("profile")))
+	if selected == "" {
+		if len(tabs) > 0 {
+			selected = tabs[0].Name
+		} else {
+			http.NotFound(w, r)
+			return
+		}
+	} else {
+		if !s.browser.HasProfile(selected) {
+			http.NotFound(w, r)
+			return
+		}
+		allowed, err := s.chat.CanAccessBrowserProfile(r.Context(), member, selected, "")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !allowed {
+			http.Error(w, "you do not have access to this Browser Profile", http.StatusForbidden)
+			return
+		}
+		// Include the explicitly requested profile in the tab bar if authorized via shared Conversation.
+		found := false
+		for _, t := range tabs {
+			if t.Name == selected {
+				found = true
+				break
+			}
+		}
+		if !found {
+			tabs = append(tabs, browserProfileTab{Name: selected, Label: s.profileLabel(selected)})
+		}
+	}
+
+	s.renderTemplate(w, "browser.html", browserPageData{
+		Member:      member,
+		OIDCEnabled: s.oidcEnabled(),
+		Profiles:    tabs,
+		Panel:       s.buildBrowserPanel(selected, "", member, false, true),
+	})
+}
+
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	member, ok := s.requireMember(w, r)
 	if !ok {
@@ -288,11 +447,12 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	modelState, _ := s.chat.ModelsStateForUI(r.Context(), member, "")
 	s.renderPage(w, pageData{
-		Member:        member,
-		OIDCEnabled:   s.oidcEnabled(),
-		Conversations: convs,
-		SlashCommands: s.chat.SlashMenuCommands(r.Context(), member, ""),
-		ModelBanner:   buildModelBannerFromState(modelState),
+		Member:         member,
+		OIDCEnabled:    s.oidcEnabled(),
+		BrowserEnabled: s.browserEnabled(),
+		Conversations:  convs,
+		SlashCommands:  s.chat.SlashMenuCommands(r.Context(), member, ""),
+		ModelBanner:    buildModelBannerFromState(modelState),
 	})
 }
 
@@ -339,6 +499,8 @@ func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) 
 	s.renderPage(w, pageData{
 		Member:            member,
 		OIDCEnabled:       s.oidcEnabled(),
+		BrowserEnabled:    s.browserEnabled(),
+		BrowserPanel:      s.buildBrowserPanel(active.Owner, convID, member, true, false),
 		Conversations:     convs,
 		Active:            &active,
 		CanArchive:        canAdmin,
@@ -394,6 +556,7 @@ func (s *Server) handleSettingsPage(w http.ResponseWriter, r *http.Request) {
 	s.renderTemplate(w, "settings.html", settingsPageData{
 		Member:            member,
 		OIDCEnabled:       s.oidcEnabled(),
+		BrowserEnabled:    s.browserEnabled(),
 		Tokens:            tokens,
 		PushEnabled:       s.push != nil,
 		PushSubscriptions: pushSubs,
@@ -1281,10 +1444,21 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	activeConvID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
+	var activeBrowserProfile string
+	browserPanelCollapsible := false
 	if activeConvID != "" {
-		if _, err := s.chat.GetConversation(r.Context(), member, activeConvID); err != nil {
+		conv, err := s.chat.GetConversation(r.Context(), member, activeConvID)
+		if err != nil {
 			http.NotFound(w, r)
 			return
+		}
+		if s.browserEnabled() && s.browser.HasProfile(conv.Owner) {
+			activeBrowserProfile = strings.ToLower(strings.TrimSpace(conv.Owner))
+			browserPanelCollapsible = true
+		}
+	} else if reqProfile := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("browser_profile"))); reqProfile != "" && s.browserEnabled() && s.browser.HasProfile(reqProfile) {
+		if allowed, err := s.chat.CanAccessBrowserProfile(r.Context(), member, reqProfile, ""); err == nil && allowed {
+			activeBrowserProfile = reqProfile
 		}
 	}
 	visible := parseUIVisible(r.URL.Query().Get("visible"), activeConvID != "")
@@ -1382,7 +1556,7 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 			switch evt.Type {
 			case events.TypeResync:
 				resetStream()
-				html := s.renderResyncPartials(r.Context(), member, activeConvID)
+				html := s.renderResyncPartials(r.Context(), member, activeConvID, activeBrowserProfile, browserPanelCollapsible)
 				if html != "" {
 					writeSSEHTML(w, rc, evt.ID, html)
 				}
@@ -1597,12 +1771,23 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 				}
 				partial := s.renderPresenceBarPartial(s.buildPresenceBar(activeConvID, member))
 				writeSSEHTML(w, rc, evt.ID, partial)
+
+			case events.TypeBrowserStatus:
+				if activeBrowserProfile == "" {
+					continue
+				}
+				st, ok := evt.Data.(browser.ProfileStatus)
+				if !ok || !strings.EqualFold(st.Profile, activeBrowserProfile) {
+					continue
+				}
+				panel := s.browserPanelFromStatus(st, activeConvID, member, browserPanelCollapsible, !browserPanelCollapsible)
+				writeSSEHTML(w, rc, evt.ID, s.renderBrowserStatusControlsPartial(panel))
 			}
 		}
 	}
 }
 
-func (s *Server) renderResyncPartials(ctx context.Context, member, activeConvID string) string {
+func (s *Server) renderResyncPartials(ctx context.Context, member, activeConvID, activeBrowserProfile string, browserCollapsible bool) string {
 	var out strings.Builder
 	if convs, err := s.chat.ListConversations(ctx, member, store.ConversationListOptions{}); err == nil {
 		out.WriteString(`<hx-partial hx-target="#sidebar-list" hx-swap="innerHTML">`)
@@ -1633,6 +1818,12 @@ func (s *Server) renderResyncPartials(ctx context.Context, member, activeConvID 
 			}
 			out.WriteString(`</hx-partial>`)
 			out.WriteString(s.renderPresenceBarPartial(s.buildPresenceBar(activeConvID, member)))
+		}
+	}
+	if activeBrowserProfile != "" {
+		panel := s.buildBrowserPanel(activeBrowserProfile, activeConvID, member, browserCollapsible, !browserCollapsible)
+		if panel.Enabled {
+			out.WriteString(s.renderBrowserStatusControlsPartial(panel))
 		}
 	}
 	return out.String()
@@ -1771,6 +1962,12 @@ func (s *Server) renderPresenceBarPartial(data presenceBarData) string {
 	var buf bytes.Buffer
 	_ = s.tmpl.ExecuteTemplate(&buf, "presence_bar", data)
 	return `<hx-partial hx-target="#presence-bar" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
+}
+
+func (s *Server) renderBrowserStatusControlsPartial(data browserPanelData) string {
+	var buf bytes.Buffer
+	_ = s.tmpl.ExecuteTemplate(&buf, "browser_status_controls", data)
+	return `<hx-partial hx-target="#browser-status-controls" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
 }
 
 func (s *Server) renderGroupModeControlPartial(conv store.Conversation) string {

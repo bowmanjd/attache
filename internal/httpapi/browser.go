@@ -16,6 +16,7 @@ func (s *Server) registerBrowserRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/browser/{profile}/status", s.handleBrowserStatus)
 	mux.HandleFunc("POST /api/v1/browser/{profile}/drive", s.handleBrowserDrive)
 	mux.HandleFunc("POST /api/v1/browser/{profile}/hand-back", s.handleBrowserHandBack)
+	mux.HandleFunc("GET /ws/browser/{profile}", s.handleBrowserWS)
 
 	s.RegisterAgentRoute(mux, "POST /internal/agent/browser/navigate", s.handleAgentBrowserNavigate)
 	s.RegisterAgentRoute(mux, "POST /internal/agent/browser/snapshot", s.handleAgentBrowserSnapshot)
@@ -130,6 +131,24 @@ func (s *Server) handleBrowserHandBack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleBrowserWS(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireBrowserEnabled(w) {
+		return
+	}
+	profile := strings.TrimSpace(r.PathValue("profile"))
+	convID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
+	if !s.authorizeProfileAccess(w, r, member, profile, convID) {
+		return
+	}
+	if err := s.browser.ServeVNC(w, r, profile, member); err != nil {
+		writeBrowserError(w, err)
+	}
 }
 
 func (s *Server) requireAgentBrowserScope(w http.ResponseWriter, r *http.Request) (agent.CallbackScope, bool) {
@@ -403,6 +422,8 @@ func writeBrowserError(w http.ResponseWriter, err error) {
 		})
 	case errors.Is(err, browser.ErrProfileNotFound):
 		WriteError(w, http.StatusNotFound, "not_found", err.Error(), nil)
+	case errors.Is(err, browser.ErrVNCUnavailable):
+		WriteError(w, http.StatusBadGateway, "browser_vnc_unavailable", err.Error(), nil)
 	case errors.Is(err, browser.ErrTabNotInGroup):
 		WriteError(w, http.StatusForbidden, "forbidden", err.Error(), nil)
 	case errors.Is(err, browser.ErrForbidden):

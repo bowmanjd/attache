@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/bowmanjd/attache/internal/agent"
 	"github.com/bowmanjd/attache/internal/agent/fakepi"
@@ -380,6 +383,7 @@ func writeMockJSON(w http.ResponseWriter, status int, v any) {
 
 type browserTestEnv struct {
 	server        *httptest.Server
+	auth          *auth.Service
 	store         *store.Store
 	hub           *events.Hub
 	agent         *agent.Manager
@@ -413,8 +417,10 @@ type browserTestEnv struct {
 }
 
 type browserTestOpts struct {
-	driveExpiry time.Duration
-	keepAlive   time.Duration
+	driveExpiry    time.Duration
+	keepAlive      time.Duration
+	aliceVNCSocket string
+	bobVNCTCPAddr  string
 }
 
 func newBrowserTestEnv(t *testing.T, opts browserTestOpts) *browserTestEnv {
@@ -533,12 +539,14 @@ func newBrowserTestEnv(t *testing.T, opts browserTestOpts) *browserTestEnv {
 		KeepAliveInterval:     config.Duration{Duration: keepAlive},
 		Profiles: map[string]config.BrowserProfileConfig{
 			"alice": {
-				RestURL: env.aliceCamoSrv.URL,
-				UserID:  "uid-alice",
+				RestURL:   env.aliceCamoSrv.URL,
+				VNCSocket: opts.aliceVNCSocket,
+				UserID:    "uid-alice",
 			},
 			"bob": {
-				RestURL: env.bobCamoSrv.URL,
-				UserID:  "uid-bob",
+				RestURL:    env.bobCamoSrv.URL,
+				VNCTCPAddr: opts.bobVNCTCPAddr,
+				UserID:     "uid-bob",
 			},
 			"household": {
 				RestURL: env.houseCamoSrv.URL,
@@ -567,6 +575,7 @@ func newBrowserTestEnv(t *testing.T, opts browserTestOpts) *browserTestEnv {
 	if err != nil {
 		t.Fatalf("auth.New: %v", err)
 	}
+	env.auth = authSvc
 	_, env.aliceSecret, err = authSvc.CreateMemberToken(context.Background(), "alice", "alice-cli")
 	if err != nil {
 		t.Fatal(err)
@@ -1431,5 +1440,292 @@ func TestBrowserRequestHelpPushNotificationsVoiceExceptionAndSingleAnnouncement(
 	vhTask, err := env.store.GetVoiceTask(context.Background(), houseTaskID)
 	if err != nil || vhTask.Status != "needs_browser" {
 		t.Fatalf("household voice task status = %q (err=%v), want needs_browser", vhTask.Status, err)
+	}
+}
+
+func startFakeVNCListener(t *testing.T, network, addr string) net.Listener {
+	t.Helper()
+	ln, err := net.Listen(network, addr)
+	if err != nil {
+		t.Fatalf("listen %s %s: %v", network, addr, err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				// Send standard RFB protocol greeting then echo all client bytes back verbatim.
+				_, _ = c.Write([]byte("RFB 003.008\n"))
+				buf := make([]byte, 4096)
+				for {
+					n, rerr := c.Read(buf)
+					if n > 0 {
+						if _, werr := c.Write(buf[:n]); werr != nil {
+							return
+						}
+					}
+					if rerr != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+	return ln
+}
+
+func wsURLFromHTTP(base, path string) string {
+	return "ws" + strings.TrimPrefix(base, "http") + path
+}
+
+func TestBrowserWebSocketVNCBridgeAuthAndBinaryFraming(t *testing.T) {
+	// Use a short socket path so Unix-domain sun_path stays well under 104 bytes.
+	sockDir := t.TempDir()
+	aliceSock := filepath.Join(sockDir, "alice.sock")
+	startFakeVNCListener(t, "unix", aliceSock)
+	bobTCPLn := startFakeVNCListener(t, "tcp", "127.0.0.1:0")
+
+	env := newBrowserTestEnv(t, browserTestOpts{
+		aliceVNCSocket: aliceSock,
+		bobVNCTCPAddr:  bobTCPLn.Addr().String(),
+	})
+
+	// Create Alice's group Conversation with Bob so Bob is authorized via conversation_id.
+	stCode, conv := env.doJSON(t, http.MethodPost, "/api/v1/conversations", env.aliceSecret, map[string]any{
+		"title":        "Shared VNC Session",
+		"participants": []string{"bob"},
+	})
+	if stCode != http.StatusCreated {
+		t.Fatalf("create conversation status = %d, body = %v", stCode, conv)
+	}
+	convID := conv["id"].(string)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Unauthenticated WebSocket request -> 401.
+	_, resp, err := websocket.Dial(ctx, wsURLFromHTTP(env.server.URL, "/ws/browser/alice"), nil)
+	if err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated WS dial err=%v resp=%+v, want 401", err, resp)
+	}
+
+	// 2. Unauthorized Member (Charlie) -> 403.
+	_, resp, err = websocket.Dial(ctx, wsURLFromHTTP(env.server.URL, "/ws/browser/alice"), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + env.charlieSecret}},
+	})
+	if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("charlie WS dial err=%v resp=%+v, want 403", err, resp)
+	}
+
+	// 3. Unknown profile -> 404.
+	_, resp, err = websocket.Dial(ctx, wsURLFromHTTP(env.server.URL, "/ws/browser/nonexistent"), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + env.aliceSecret}},
+	})
+	if err == nil || resp == nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown profile WS dial err=%v resp=%+v, want 404", err, resp)
+	}
+
+	// 4. Cross-origin WebSocket request must be rejected.
+	_, resp, err = websocket.Dial(ctx, wsURLFromHTTP(env.server.URL, "/ws/browser/alice"), &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization": []string{"Bearer " + env.aliceSecret},
+			"Origin":        []string{"https://evil.example"},
+		},
+	})
+	if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin WS dial err=%v resp=%+v, want 403", err, resp)
+	}
+
+	// 5. Authorized Member (Alice via API token) over Unix-domain VNC socket with "binary" subprotocol.
+	conn, resp, err := websocket.Dial(ctx, wsURLFromHTTP(env.server.URL, "/ws/browser/alice"), &websocket.DialOptions{
+		Subprotocols: []string{"binary"},
+		HTTPHeader:   http.Header{"Authorization": []string{"Bearer " + env.aliceSecret}},
+	})
+	if err != nil {
+		t.Fatalf("alice WS dial failed: %v (resp=%+v)", err, resp)
+	}
+	if conn.Subprotocol() != "binary" {
+		t.Fatalf("negotiated subprotocol = %q, want binary", conn.Subprotocol())
+	}
+
+	// Receive RFB greeting as binary frame.
+	msgType, greeting, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read RFB greeting: %v", err)
+	}
+	if msgType != websocket.MessageBinary || string(greeting) != "RFB 003.008\n" {
+		t.Fatalf("greeting = (%v, %q), want (Binary, RFB 003.008\\n)", msgType, string(greeting))
+	}
+
+	// Send arbitrary binary RFB payload (including NUL and high bytes) and confirm exact echo.
+	payload := []byte{0x04, 0x01, 0x00, 0x00, 0x00, 0xff, 0xfe, 0x7f, 0x00, 'A', 'B'}
+	if err := conn.Write(ctx, websocket.MessageBinary, payload); err != nil {
+		t.Fatalf("write binary payload: %v", err)
+	}
+	msgType, echoed, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read echoed payload: %v", err)
+	}
+	if msgType != websocket.MessageBinary || !bytes.Equal(echoed, payload) {
+		t.Fatalf("echoed = (%v, %x), want (Binary, %x)", msgType, echoed, payload)
+	}
+
+	// While connected, profile status reports watched with 1 watcher.
+	stCode, statusBody := env.doJSON(t, http.MethodGet, "/api/v1/browser/alice/status", env.aliceSecret, nil)
+	if stCode != http.StatusOK || statusBody["mode"] != "watched" || statusBody["watchers"] != float64(1) {
+		t.Fatalf("status while watching = (%d, %+v), want watched with 1 watcher", stCode, statusBody)
+	}
+
+	_ = conn.Close(websocket.StatusNormalClosure, "done")
+
+	// Wait briefly for server cleanup and confirm watchers drops back to 0 / idle.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		stObj, err := env.browser.Status("alice")
+		if err == nil && stObj.Mode == "idle" && stObj.Watchers == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if stObj, err := env.browser.Status("alice"); err != nil || stObj.Mode != "idle" || stObj.Watchers != 0 {
+		t.Fatalf("status after close = %+v (err=%v), want idle with 0 watchers", stObj, err)
+	}
+
+	// 6. Auth Session cookie works for /ws/browser/alice.
+	rawSession := "sess-token-for-alice-vnc"
+	now := time.Now().UTC()
+	if err := env.store.CreateAuthSession(ctx, auth.HashSecret(rawSession), "alice", now, now, now.Add(time.Hour)); err != nil {
+		t.Fatalf("CreateAuthSession: %v", err)
+	}
+	cookieConn, _, err := websocket.Dial(ctx, wsURLFromHTTP(env.server.URL, "/ws/browser/alice"), &websocket.DialOptions{
+		Subprotocols: []string{"binary"},
+		HTTPHeader:   http.Header{"Cookie": []string{auth.SessionCookieName + "=" + rawSession}},
+	})
+	if err != nil {
+		t.Fatalf("cookie auth WS dial failed: %v", err)
+	}
+	_, greet2, err := cookieConn.Read(ctx)
+	if err != nil || string(greet2) != "RFB 003.008\n" {
+		t.Fatalf("cookie auth greeting = %q (err=%v)", string(greet2), err)
+	}
+	_ = cookieConn.Close(websocket.StatusNormalClosure, "done")
+
+	// 7. Participant (Bob) connects to Alice's profile with ?conversation_id=<convID>.
+	bobConn, _, err := websocket.Dial(ctx, wsURLFromHTTP(env.server.URL, "/ws/browser/alice?conversation_id="+convID), &websocket.DialOptions{
+		Subprotocols: []string{"binary"},
+		HTTPHeader:   http.Header{"Authorization": []string{"Bearer " + env.bobSecret}},
+	})
+	if err != nil {
+		t.Fatalf("bob participant WS dial failed: %v", err)
+	}
+	_, greetBob, err := bobConn.Read(ctx)
+	if err != nil || string(greetBob) != "RFB 003.008\n" {
+		t.Fatalf("bob participant greeting = %q (err=%v)", string(greetBob), err)
+	}
+	_ = bobConn.Close(websocket.StatusNormalClosure, "done")
+
+	// 8. TCP fallback works when VNCSocket is empty and VNCTCPAddr is configured (Bob's profile).
+	tcpConn, _, err := websocket.Dial(ctx, wsURLFromHTTP(env.server.URL, "/ws/browser/bob"), &websocket.DialOptions{
+		Subprotocols: []string{"binary"},
+		HTTPHeader:   http.Header{"Authorization": []string{"Bearer " + env.bobSecret}},
+	})
+	if err != nil {
+		t.Fatalf("bob TCP fallback WS dial failed: %v", err)
+	}
+	_, greetTCP, err := tcpConn.Read(ctx)
+	if err != nil || string(greetTCP) != "RFB 003.008\n" {
+		t.Fatalf("tcp fallback greeting = %q (err=%v)", string(greetTCP), err)
+	}
+	_ = tcpConn.Close(websocket.StatusNormalClosure, "done")
+}
+
+func TestBrowserWebSocketDisconnectExpiryAndReconnectCancel(t *testing.T) {
+	sockDir := t.TempDir()
+	aliceSock := filepath.Join(sockDir, "alice.sock")
+	startFakeVNCListener(t, "unix", aliceSock)
+
+	env := newBrowserTestEnv(t, browserTestOpts{
+		driveExpiry:    150 * time.Millisecond,
+		keepAlive:      500 * time.Millisecond,
+		aliceVNCSocket: aliceSock,
+	})
+
+	convID, tok := env.startConvAndGetAgentToken(t, env.aliceSecret, "WS disconnect expiry test")
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", tok, map[string]any{"url": "https://ws-expiry.test"}); st != http.StatusOK {
+		t.Fatalf("navigate status = %d, body = %v", st, body)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Connect VNC WebSocket and start driving.
+	ws1, _, err := websocket.Dial(ctx, wsURLFromHTTP(env.server.URL, "/ws/browser/alice?conversation_id="+convID), &websocket.DialOptions{
+		Subprotocols: []string{"binary"},
+		HTTPHeader:   http.Header{"Authorization": []string{"Bearer " + env.aliceSecret}},
+	})
+	if err != nil {
+		t.Fatalf("ws1 dial: %v", err)
+	}
+	if _, _, err := ws1.Read(ctx); err != nil {
+		t.Fatalf("ws1 read greeting: %v", err)
+	}
+
+	if st, body := env.doJSON(t, http.MethodPost, "/api/v1/browser/alice/drive", env.aliceSecret, map[string]any{
+		"conversation_id": convID,
+	}); st != http.StatusOK {
+		t.Fatalf("drive status = %d, body = %v", st, body)
+	}
+
+	// Disconnect ws1, then reconnect ws2 BEFORE the 150ms expiry elapses -> timer must cancel!
+	_ = ws1.Close(websocket.StatusNormalClosure, "drop")
+	time.Sleep(40 * time.Millisecond)
+
+	ws2, _, err := websocket.Dial(ctx, wsURLFromHTTP(env.server.URL, "/ws/browser/alice?conversation_id="+convID), &websocket.DialOptions{
+		Subprotocols: []string{"binary"},
+		HTTPHeader:   http.Header{"Authorization": []string{"Bearer " + env.aliceSecret}},
+	})
+	if err != nil {
+		t.Fatalf("ws2 reconnect dial: %v", err)
+	}
+	if _, _, err := ws2.Read(ctx); err != nil {
+		t.Fatalf("ws2 read greeting: %v", err)
+	}
+
+	// Wait past the original 150ms expiry window: lock must STILL be held.
+	time.Sleep(220 * time.Millisecond)
+	stObj, err := env.browser.Status("alice")
+	if err != nil || !stObj.Driving || !stObj.DriverConnected {
+		t.Fatalf("expected driving lock to stay active after WS reconnect, got %+v (err=%v)", stObj, err)
+	}
+
+	// Now disconnect ws2 and do NOT reconnect -> auto-hand-back must run after expiry!
+	_ = ws2.Close(websocket.StatusNormalClosure, "leave")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		stObj, _ = env.browser.Status("alice")
+		if !stObj.Driving {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if stObj.Driving {
+		t.Fatalf("expected driving lock to expire automatically after WS disconnect, still %+v", stObj)
+	}
+
+	// Verify storage_state saved, notice recorded, and agent tools unlocked.
+	env.aliceCamofox.mu.Lock()
+	saved := append([]string(nil), env.aliceCamofox.storageStateCalls...)
+	env.aliceCamofox.mu.Unlock()
+	if len(saved) != 1 || saved[0] != "uid-alice" {
+		t.Fatalf("expected storage_state save on WS disconnect expiry, got %v", saved)
+	}
+	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/snapshot", tok, map[string]any{}); st != http.StatusOK {
+		t.Fatalf("snapshot after WS disconnect expiry status = %d, want 200 (body=%v)", st, body)
 	}
 }
