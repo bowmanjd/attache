@@ -4,6 +4,8 @@ Attaché (`github.com/bowmanjd/attache`) is a standalone Go gateway, HTTP API wi
 
 Before editing any HTML template, CSS, or browser JavaScript under `internal/web/`, read `internal/web/AGENTS.md` and `internal/web/static/css/variables.css`.
 
+Read @AGENTS.local.md before starting work. The file is personal, untracked, and may not exist; skip it silently when absent.
+
 ## Repository Layout
 
 - `cmd/attache/`: single binary entrypoint (`serve`, `jail-shell`, `check-path`, `token`, `ask`, `conversations`, `status`, `model`).

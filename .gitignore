@@ -1,8 +1,8 @@
+# Keep local agent instructions untracked
+AGENTS.local.md
+.pi/
+
+# build artifacts
 /attache
 /result
-/result-*
-*.db
-*.db-wal
-*.db-shm
-.env
-.direnv/
+/attache-state/
