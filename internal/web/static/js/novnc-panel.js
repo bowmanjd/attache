@@ -8,6 +8,7 @@ class AttacheNoVNC extends HTMLElement {
     this.stateEl = this.querySelector("[data-vnc-state]");
     this.zoomBtn = this.querySelector("[data-vnc-zoom]");
     this.kbBtn = this.querySelector("[data-vnc-keyboard]");
+    this.pasteBtn = this.querySelector("[data-vnc-paste]");
     this.kbInput = this.querySelector(".vnc-keyboard-input");
     this.reconnectBtn = this.querySelector("[data-vnc-reconnect]");
     if (!this.stage) return;
@@ -19,7 +20,9 @@ class AttacheNoVNC extends HTMLElement {
     this.zoomBtn?.addEventListener("click", () => this.setZoomed(!this.zoomed));
     this.reconnectBtn?.addEventListener("click", () => this.connect());
     this.kbBtn?.addEventListener("click", () => this.openKeyboard());
+    this.pasteBtn?.addEventListener("click", () => this.pasteFromClipboard());
     this.bindKeyboardInput();
+    this.bindPaste();
     this.bindPinchZoom();
 
     if (this.hasAttribute("auto-connect")) {
@@ -137,16 +140,90 @@ class AttacheNoVNC extends HTMLElement {
     }
   }
 
+  typeText(text) {
+    if (!text || !this.rfb || this.rfb.viewOnly) return;
+    const control = { "\n": KeyTable.XK_Return, "\t": KeyTable.XK_Tab };
+    for (const ch of text) {
+      const ks = control[ch] || keysyms.lookup(ch.codePointAt(0));
+      if (ks) this.rfb.sendKey(ks);
+    }
+  }
+
+  pasteText(text) {
+    // Drop trailing line breaks so pasting a password does not submit the form.
+    this.typeText(text.replace(/\r\n?/g, "\n").replace(/\n+$/, ""));
+  }
+
+  async pasteFromClipboard() {
+    this.showError("");
+    if (!this.rfb || this.rfb.viewOnly) {
+      this.showError("Click Drive the browser before pasting.");
+      return;
+    }
+    try {
+      this.pasteText(await navigator.clipboard.readText());
+    } catch {
+      this.showError("Your browser blocked clipboard access. Click the remote page, then press Ctrl+V or Cmd+V.");
+    }
+    this.rfb?.focus({ preventScroll: true });
+  }
+
+  // Keys still held down would turn typed text into shortcuts such as Ctrl+A.
+  releaseModifiers(e) {
+    const release = (keysym, ...codes) => {
+      for (const code of codes) this.rfb.sendKey(keysym, code, false);
+    };
+    if (e.ctrlKey) {
+      release(KeyTable.XK_Control_L, "ControlLeft");
+      release(KeyTable.XK_Control_R, "ControlRight");
+    }
+    if (e.shiftKey) {
+      release(KeyTable.XK_Shift_L, "ShiftLeft");
+      release(KeyTable.XK_Shift_R, "ShiftRight");
+    }
+    if (e.metaKey) {
+      // noVNC sends Cmd as Alt. Tapping Shift first stops Firefox opening its menu bar.
+      this.rfb.sendKey(KeyTable.XK_Shift_L, "ShiftLeft");
+      release(KeyTable.XK_Alt_L, "MetaLeft");
+      release(KeyTable.XK_Super_L, "MetaRight");
+    }
+  }
+
+  bindPaste() {
+    if (!this.kbInput) return;
+    let returnFocus = false;
+    const restoreFocus = () => {
+      if (returnFocus) this.rfb?.focus({ preventScroll: true });
+      returnFocus = false;
+    };
+
+    // noVNC cancels every key press, which stops the paste event. Catch the
+    // shortcut first and move focus to a real input so the browser will paste.
+    this.stage.addEventListener("keydown", (e) => {
+      if (!this.rfb || this.rfb.viewOnly || e.altKey) return;
+      const isV = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v";
+      const isShiftInsert = e.shiftKey && !e.ctrlKey && !e.metaKey && e.key === "Insert";
+      if (!isV && !isShiftInsert) return;
+      e.stopPropagation();
+      this.releaseModifiers(e);
+      returnFocus = true;
+      this.kbInput.focus({ preventScroll: true });
+    }, { capture: true });
+
+    this.addEventListener("paste", (e) => {
+      e.preventDefault();
+      this.pasteText(e.clipboardData?.getData("text/plain") || "");
+      restoreFocus();
+    });
+    this.kbInput.addEventListener("keyup", restoreFocus);
+  }
+
   bindKeyboardInput() {
     if (!this.kbInput) return;
     this.kbInput.addEventListener("input", () => {
       const text = this.kbInput.value;
       this.kbInput.value = "";
-      if (!text || !this.rfb || this.rfb.viewOnly) return;
-      for (const ch of text) {
-        const ks = keysyms.lookup(ch.codePointAt(0));
-        if (ks) this.rfb.sendKey(ks);
-      }
+      this.typeText(text);
     });
     this.kbInput.addEventListener("keydown", (e) => {
       if (!this.rfb || this.rfb.viewOnly) return;

@@ -278,6 +278,7 @@ func TestConversationBrowserPanelAndSSEStatusUpdates(t *testing.T) {
 		`Drive the browser`,
 		`data-vnc-zoom`,
 		`data-vnc-keyboard`,
+		`data-vnc-paste`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("expected Conversation HTML to contain %q", want)

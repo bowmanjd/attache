@@ -13,7 +13,7 @@ Read `internal/web/static/css/variables.css` before editing any template, styles
 - Browser JavaScript lives solely in four small vanilla ES modules under `internal/web/static/js/`, targeting roughly 250 to 350 lines total:
   - `composer.js` (`<attache-composer>`): `@` and `/` autocomplete, desktop up-arrow recall, attachment upload preview chips.
   - `scroller.js` (`<attache-scroller>`): scroll-at-bottom pinning, `MutationObserver`, "Jump to latest" button.
-  - `novnc-panel.js` (`<attache-novnc>`): `vendor/novnc/core/rfb.js` canvas mount, `viewOnly` toggle, mobile zoom/keyboard.
+  - `novnc-panel.js` (`<attache-novnc>`): `vendor/novnc/core/rfb.js` canvas mount, `viewOnly` toggle, mobile zoom/keyboard, clipboard paste typed as key presses.
   - `presence-push.js`: `visibilitychange` -> `POST /ui/presence`, Web Push subscription CRUD, SSE reconnect banner, delegated copy-code button handler.
 - No Alpine.js, no Node/TypeScript build step, no CDN scripts, no client state store, no `renderApp()` loop, no base `Component` class, and no custom DOM-diffing helper.
 
