@@ -1,0 +1,251 @@
+# Merge into Home Assistant scripts.yaml and expose all five scripts to Assist.
+# Replace the default entity IDs below with your primary satellite's entities.
+talk_to_atty:
+  alias: Talk to Atty
+  description: Switch the current voice satellite's Home Slot to Attaché Pipeline for live spoken conversation with Atty.
+  mode: parallel
+  fields:
+    area:
+      name: Area
+      description: Current room or area name, if known, used to locate the satellite's Home Slot entity.
+      selector:
+        text: {}
+  sequence:
+    - variables:
+        target_select: >-
+          {{ area_entities(area | default(''))
+             | select('match', '^select\\..*_assistant$')
+             | first
+             | default('select.kitchen_voice_satellite_assistant') }}
+    - action: select.select_option
+      target:
+        entity_id: "{{ target_select }}"
+      data:
+        option: "Attaché Pipeline"
+    - variables:
+        tool_out: >-
+          {{ {"ok": true, "pipeline": "Attaché Pipeline", "entity_id": target_select} }}
+    - stop: ""
+      response_variable: tool_out
+
+ask_agent:
+  alias: Ask Atty (Background Task)
+  description: Delegate a background task or follow-up instruction to Atty in Attaché and announce the result when finished.
+  mode: parallel
+  fields:
+    task:
+      name: Task
+      description: Instruction for Atty to carry out in the background.
+      required: true
+      selector:
+        text: {}
+    model:
+      name: Model
+      description: Optional model alias requested by the speaker (for example medium, smart, or fast).
+      selector:
+        text: {}
+    context:
+      name: Context
+      description: Optional one- or two-sentence recap of earlier spoken turns relevant to the task.
+      selector:
+        text: {}
+    conversation_id:
+      name: Conversation ID
+      description: Optional Attaché conversation_id to continue an earlier background task from this exchange.
+      selector:
+        text: {}
+    speaker:
+      name: Speaker
+      description: Optional Member name when the speaker identified themselves for a personal task.
+      selector:
+        text: {}
+    force:
+      name: Force
+      description: Set true only after the speaker confirms interrupting a busy shared model.
+      default: false
+      selector:
+        boolean: {}
+    area:
+      name: Area
+      description: Optional room or area name used to route announcements back to the originating satellite.
+      selector:
+        text: {}
+  sequence:
+    - variables:
+        target_satellite: >-
+          {{ area_entities(area | default(''))
+             | select('match', '^assist_satellite\\.')
+             | first
+             | default('assist_satellite.kitchen_voice_satellite') }}
+    - action: rest_command.attache_ask_agent
+      data:
+        task: "{{ task }}"
+        model: "{{ model | default(none) }}"
+        context: "{{ context | default('') }}"
+        conversation_id: "{{ conversation_id | default('') }}"
+        satellite_id: "{{ target_satellite }}"
+        speaker: "{{ speaker | default('') }}"
+        force: "{{ force | default(false) }}"
+      response_variable: api_resp
+    - variables:
+        tool_out: >-
+          {% set status = api_resp.status | default(500) | int %}
+          {% set content = api_resp.content | default({}) %}
+          {% if status >= 400 %}
+            {% if content is mapping and content.error is defined %}
+              {% if content.error is mapping and content.error.message is defined %}
+                {% set err_msg = content.error.message %}
+              {% else %}
+                {% set err_msg = content.error | string %}
+              {% endif %}
+            {% else %}
+              {% set err_msg = content | string %}
+            {% endif %}
+            {{ {"ok": false, "status": status, "error": err_msg} }}
+          {% elif content is mapping %}
+            {{ content }}
+          {% else %}
+            {{ {"ok": true, "result": content} }}
+          {% endif %}
+    - stop: ""
+      response_variable: tool_out
+
+check_task:
+  alias: Check Atty Task
+  description: Check the status of one background Attaché task or summarize active and recent tasks.
+  mode: parallel
+  fields:
+    id:
+      name: Task or Conversation ID
+      description: Optional task_id or conversation_id; omit to list active and recent tasks.
+      selector:
+        text: {}
+    speaker:
+      name: Speaker
+      description: Optional Member name to include that Member's tasks alongside household tasks.
+      selector:
+        text: {}
+  sequence:
+    - action: rest_command.attache_check_task
+      data:
+        id: "{{ id | default('') }}"
+        speaker: "{{ speaker | default('') }}"
+      response_variable: api_resp
+    - variables:
+        tool_out: >-
+          {% set status = api_resp.status | default(500) | int %}
+          {% set content = api_resp.content | default({}) %}
+          {% if status >= 400 %}
+            {% if content is mapping and content.error is defined %}
+              {% if content.error is mapping and content.error.message is defined %}
+                {% set err_msg = content.error.message %}
+              {% else %}
+                {% set err_msg = content.error | string %}
+              {% endif %}
+            {% else %}
+              {% set err_msg = content | string %}
+            {% endif %}
+            {{ {"ok": false, "status": status, "error": err_msg} }}
+          {% elif content is mapping %}
+            {{ content }}
+          {% else %}
+            {{ {"ok": true, "result": content} }}
+          {% endif %}
+    - stop: ""
+      response_variable: tool_out
+
+set_agent_model:
+  alias: Set Atty Shared Model
+  description: Switch the shared local model used by Attaché and announce when the new model is ready.
+  mode: parallel
+  fields:
+    model:
+      name: Model
+      description: Model alias or display name to load (for example medium or smart).
+      required: true
+      selector:
+        text: {}
+    force:
+      name: Force
+      description: Set true only after the speaker confirms interrupting a busy shared model.
+      default: false
+      selector:
+        boolean: {}
+    area:
+      name: Area
+      description: Optional room or area name used to route the readiness announcement.
+      selector:
+        text: {}
+  sequence:
+    - variables:
+        target_satellite: >-
+          {{ area_entities(area | default(''))
+             | select('match', '^assist_satellite\\.')
+             | first
+             | default('assist_satellite.kitchen_voice_satellite') }}
+    - action: rest_command.attache_set_agent_model
+      data:
+        model: "{{ model }}"
+        satellite_id: "{{ target_satellite }}"
+        force: "{{ force | default(false) }}"
+      response_variable: api_resp
+    - variables:
+        tool_out: >-
+          {% set status = api_resp.status | default(500) | int %}
+          {% set content = api_resp.content | default({}) %}
+          {% if status >= 400 %}
+            {% if content is mapping and content.error is defined %}
+              {% if content.error is mapping and content.error.message is defined %}
+                {% set err_msg = content.error.message %}
+              {% else %}
+                {% set err_msg = content.error | string %}
+              {% endif %}
+            {% else %}
+              {% set err_msg = content | string %}
+            {% endif %}
+            {{ {"ok": false, "status": status, "error": err_msg} }}
+          {% elif content is mapping %}
+            {{ content }}
+          {% else %}
+            {{ {"ok": true, "result": content} }}
+          {% endif %}
+    - stop: ""
+      response_variable: tool_out
+
+agent_status:
+  alias: Check Atty Status
+  description: Report the currently loaded shared model, switch status, and active voice tasks in Attaché.
+  mode: parallel
+  fields:
+    speaker:
+      name: Speaker
+      description: Optional Member name to include that Member's active tasks alongside household tasks.
+      selector:
+        text: {}
+  sequence:
+    - action: rest_command.attache_agent_status
+      data:
+        speaker: "{{ speaker | default('') }}"
+      response_variable: api_resp
+    - variables:
+        tool_out: >-
+          {% set status = api_resp.status | default(500) | int %}
+          {% set content = api_resp.content | default({}) %}
+          {% if status >= 400 %}
+            {% if content is mapping and content.error is defined %}
+              {% if content.error is mapping and content.error.message is defined %}
+                {% set err_msg = content.error.message %}
+              {% else %}
+                {% set err_msg = content.error | string %}
+              {% endif %}
+            {% else %}
+              {% set err_msg = content | string %}
+            {% endif %}
+            {{ {"ok": false, "status": status, "error": err_msg} }}
+          {% elif content is mapping %}
+            {{ content }}
+          {% else %}
+            {{ {"ok": true, "result": content} }}
+          {% endif %}
+    - stop: ""
+      response_variable: tool_out

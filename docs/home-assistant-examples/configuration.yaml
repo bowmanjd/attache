@@ -1,0 +1,50 @@
+# Merge into Home Assistant configuration.yaml.
+# Define attache_voice_auth: "Bearer <ATTACHE_HA_VOICE_TOKEN>" in secrets.yaml.
+rest_command:
+  attache_ask_agent:
+    url: "http://127.0.0.1:8085/api/v1/voice/ask"
+    method: POST
+    timeout: 15
+    headers:
+      Authorization: !secret attache_voice_auth
+      Content-Type: application/json
+      X-Attache-Speaker: "{{ speaker | default('') }}"
+    payload: >-
+      {{ {
+        "task": task,
+        "model": model | default(none),
+        "context": context | default(""),
+        "conversation_id": conversation_id | default(""),
+        "satellite_id": satellite_id | default(""),
+        "force": force | default(false)
+      } | tojson }}
+
+  attache_check_task:
+    url: "http://127.0.0.1:8085/api/v1/voice/tasks{% if id | default('') %}/{{ id | urlencode }}{% endif %}"
+    method: GET
+    timeout: 5
+    headers:
+      Authorization: !secret attache_voice_auth
+      X-Attache-Speaker: "{{ speaker | default('') }}"
+
+  attache_set_agent_model:
+    url: "http://127.0.0.1:8085/api/v1/voice/model"
+    method: POST
+    timeout: 10
+    headers:
+      Authorization: !secret attache_voice_auth
+      Content-Type: application/json
+    payload: >-
+      {{ {
+        "model": model,
+        "satellite_id": satellite_id | default(""),
+        "force": force | default(false)
+      } | tojson }}
+
+  attache_agent_status:
+    url: "http://127.0.0.1:8085/api/v1/voice/status"
+    method: GET
+    timeout: 5
+    headers:
+      Authorization: !secret attache_voice_auth
+      X-Attache-Speaker: "{{ speaker | default('') }}"

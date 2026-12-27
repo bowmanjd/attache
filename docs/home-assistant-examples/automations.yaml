@@ -1,0 +1,64 @@
+# Merge into Home Assistant automations.yaml.
+# Add each Assist satellite entity ID to both the state trigger list and the startup repeat list.
+- id: attache_return_home_slot_on_idle
+  alias: Return Home Slot from Attaché Pipeline on idle or startup
+  description: >-
+    Resets any satellite Home Slot left on Attaché Pipeline back to preferred
+    after 30 seconds of idle time or when Home Assistant starts.
+  mode: parallel
+  triggers:
+    - id: satellite_idle
+      trigger: state
+      entity_id:
+        - assist_satellite.kitchen_voice_satellite
+      to: "idle"
+      for: "00:00:30"
+    - id: ha_startup
+      trigger: homeassistant
+      event: start
+  actions:
+    - choose:
+        - conditions:
+            - condition: trigger
+              id: satellite_idle
+          sequence:
+            - variables:
+                home_slot_select: >-
+                  {{ device_entities(device_id(trigger.entity_id))
+                     | select('match', '^select\\..*_assistant$')
+                     | first
+                     | default('') }}
+            - if:
+                - condition: template
+                  value_template: >-
+                    {{ home_slot_select != '' and states(home_slot_select) == 'Attaché Pipeline' }}
+              then:
+                - action: select.select_option
+                  target:
+                    entity_id: "{{ home_slot_select }}"
+                  data:
+                    option: "preferred"
+        - conditions:
+            - condition: trigger
+              id: ha_startup
+          sequence:
+            - repeat:
+                for_each:
+                  - assist_satellite.kitchen_voice_satellite
+                sequence:
+                  - variables:
+                      home_slot_select: >-
+                        {{ device_entities(device_id(repeat.item))
+                           | select('match', '^select\\..*_assistant$')
+                           | first
+                           | default('') }}
+                  - if:
+                      - condition: template
+                        value_template: >-
+                          {{ home_slot_select != '' and states(home_slot_select) == 'Attaché Pipeline' }}
+                    then:
+                      - action: select.select_option
+                        target:
+                          entity_id: "{{ home_slot_select }}"
+                        data:
+                          option: "preferred"
