@@ -19,14 +19,14 @@ Build and run Attaché locally on loopback with `--dev-member` (loopback only, r
 
 ```sh
 go build ./cmd/attache
-./attache serve --dev-member alice --listen 127.0.0.1:8085 --state-dir ./attache-state
+./attache serve --dev-member alice
 ```
 
-Then open `http://127.0.0.1:8085` in a browser. Pass `--config /path/to/attache.json` to load a full JSON configuration file.
+Then open `http://127.0.0.1:8085` in a browser. Data is stored in `./attache-state`. To change the address or the data directory, set `listen` or `state_dir` in a JSON configuration file and pass it with `--config /path/to/attache.json`.
 
 ## CLI Subcommands
 
-- `attache serve [--config path] [--dev-member name] [--listen addr] [--state-dir dir]`: start the gateway and web UI.
+- `attache serve [--config path] [--dev-member name]`: start the gateway and web UI.
 - `attache token <create-bridge|list|revoke> [flags]`: manage API tokens directly against the SQLite database.
 - `attache ask [flags] [prompt]`: send a prompt via the HTTP API (`ATTACHE_URL`, `ATTACHE_TOKEN`) and stream the response.
 - `attache conversations [flags]`: list Conversations accessible to the configured API token.
