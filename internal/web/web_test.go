@@ -616,7 +616,7 @@ func TestWebAttachmentsComposerAndSlashAutocomplete(t *testing.T) {
 		t.Fatalf("did not receive assistant reply on SSE")
 	}
 
-	// 4. Reload /c/{id}: history renders thumbnail AND slash menu includes /skill:weather from running fake-pi get_commands.
+	// 4. Reload /c/{id}: history renders thumbnail AND slash menu includes /skill:weather from running agent process.
 	reloadResp, err := http.Get(srv.URL + "/c/" + conv.ID)
 	if err != nil {
 		t.Fatalf("reload GET /c/{id}: %v", err)
@@ -628,7 +628,7 @@ func TestWebAttachmentsComposerAndSlashAutocomplete(t *testing.T) {
 		t.Fatalf("reloaded Conversation history missing attachment thumbnail %s", wantImgURL)
 	}
 	if !strings.Contains(reloadHTML, `data-command="/skill:weather"`) {
-		t.Fatalf("reloaded slash menu missing /skill:weather from running pi get_commands")
+		t.Fatalf("reloaded slash menu missing /skill:weather from running agent process")
 	}
 
 	// 5. /model and configured /export succeed without error alert, while unknown /bogus returns alert.

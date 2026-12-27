@@ -419,7 +419,7 @@ func TestInternalAgentBootstrapAndSwitchModelRoutes(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&conv)
 	resp.Body.Close()
 
-	// Trigger get_available_models so fake-pi spawns and holds an active token.
+	// Trigger model listing so fake agent spawns and holds an active token.
 	resp, err = http.Get(srv.URL + "/api/v1/models?conversation_id=" + conv.ID)
 	if err != nil {
 		t.Fatalf("GET /api/v1/models: %v", err)
@@ -544,4 +544,102 @@ func TestModelSlashCommandAndVoiceDelayedSwitch(t *testing.T) {
 	if !swRes.Delayed {
 		t.Fatalf("expected delayed=true for voice_live Shared Model switch, got %+v", swRes)
 	}
+}
+
+func TestSwitchModelDoesNotSelfBlockCallingConversation(t *testing.T) {
+	proxy := newMockSmartProxy() // Starts on smart-pi, slots idle.
+	srv, _, mgr, _, cleanup := newModelTestEnv(t, proxy)
+	defer cleanup()
+
+	createConv := func(title string) store.Conversation {
+		t.Helper()
+		resp, err := http.Post(srv.URL+"/api/v1/conversations", "application/json", bytes.NewBufferString(`{"title":"`+title+`"}`))
+		if err != nil {
+			t.Fatalf("create conv %s: %v", title, err)
+		}
+		var c store.Conversation
+		_ = json.NewDecoder(resp.Body).Decode(&c)
+		resp.Body.Close()
+		return c
+	}
+
+	conv1 := createConv("Calling Conv")
+	conv2 := createConv("Other Active Conv")
+
+	// Start a SLOW turn in conv1 so conv1 itself is actively streaming.
+	resp, err := http.Post(srv.URL+"/api/v1/conversations/"+conv1.ID+"/messages", "application/json", bytes.NewBufferString(`{"body":"SLOW turn in conv1"}`))
+	if err != nil {
+		t.Fatalf("post conv1 SLOW: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("post conv1 SLOW status = %d, want 201", resp.StatusCode)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !mgr.IsStreaming(conv1.ID) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !mgr.IsStreaming(conv1.ID) {
+		t.Fatal("timed out waiting for conv1 to enter streaming state")
+	}
+
+	tok1, ok := mgr.ActiveTokenForTest(conv1.ID)
+	if !ok || tok1 == "" {
+		t.Fatal("expected active agent token for conv1")
+	}
+
+	// Calling POST /internal/agent/switch-model with force=false from conv1 while ONLY conv1 is active must succeed!
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/internal/agent/switch-model", bytes.NewBufferString(`{"model":"medium","force":false}`))
+	req.Header.Set("Authorization", "Bearer "+tok1)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST switch-model (only caller active): %v", err)
+	}
+	var okBody map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&okBody)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("switch-model with only calling conv active status = %d, want 200 (body=%+v)", resp.StatusCode, okBody)
+	}
+
+	// Now start a second active Conversation (conv2) and attempt another Shared Model switch with force=false from conv1.
+	resp, err = http.Post(srv.URL+"/api/v1/conversations/"+conv2.ID+"/messages", "application/json", bytes.NewBufferString(`{"body":"SLOW turn in conv2"}`))
+	if err != nil {
+		t.Fatalf("post conv2 SLOW: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("post conv2 SLOW status = %d, want 201", resp.StatusCode)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !mgr.IsStreaming(conv2.ID) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !mgr.IsStreaming(conv2.ID) {
+		t.Fatal("timed out waiting for conv2 to enter streaming state")
+	}
+
+	req, _ = http.NewRequest(http.MethodPost, srv.URL+"/internal/agent/switch-model", bytes.NewBufferString(`{"model":"smart-pi-think","force":false}`))
+	req.Header.Set("Authorization", "Bearer "+tok1)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST switch-model (second conv active): %v", err)
+	}
+	var errEnv struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&errEnv)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || errEnv.Error.Code != "shared_model_busy" {
+		t.Fatalf("switch-model with second active conv = HTTP %d (%+v), want 409 shared_model_busy", resp.StatusCode, errEnv)
+	}
+
+	_ = mgr.Stop(context.Background(), conv1.ID)
+	_ = mgr.Stop(context.Background(), conv2.ID)
 }

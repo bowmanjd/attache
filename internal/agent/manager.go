@@ -193,9 +193,18 @@ func (m *Manager) IsStreaming(conversationID string) bool {
 // HasActiveTurns reports whether any managed Conversation process is currently
 // running an active turn (including tool execution when GPU slots may be idle).
 func (m *Manager) HasActiveTurns() bool {
+	return m.HasActiveTurnsExcluding("")
+}
+
+// HasActiveTurnsExcluding reports whether any managed Conversation process other
+// than excludeConvID is currently running an active turn.
+func (m *Manager) HasActiveTurnsExcluding(excludeConvID string) bool {
 	m.mu.Lock()
 	actors := make([]*actor, 0, len(m.actors))
-	for _, a := range m.actors {
+	for convID, a := range m.actors {
+		if excludeConvID != "" && convID == excludeConvID {
+			continue
+		}
 		actors = append(actors, a)
 	}
 	m.mu.Unlock()

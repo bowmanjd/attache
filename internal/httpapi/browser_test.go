@@ -48,6 +48,9 @@ type mockCamofox struct {
 	evaluateCalls           int
 
 	screenshotCalls     int
+	frontCalls          []string
+	frontStatus         int
+	frontActivateOrder  []string
 	activateCalls       []string
 	keepAliveCalls      []string
 	storageStateCalls   []string
@@ -153,6 +156,20 @@ func (m *mockCamofox) handler() http.Handler {
 				"running": true,
 				"tabs":    list,
 			})
+			return
+
+		case strings.HasPrefix(path, "/sessions/") && strings.HasSuffix(path, "/front") && r.Method == http.MethodPost:
+			userID := strings.TrimSuffix(strings.TrimPrefix(path, "/sessions/"), "/front")
+			m.mu.Lock()
+			m.frontCalls = append(m.frontCalls, userID)
+			m.frontActivateOrder = append(m.frontActivateOrder, "front:"+userID)
+			status := m.frontStatus
+			m.mu.Unlock()
+			if status != 0 {
+				writeMockJSON(w, status, map[string]any{"error": "front unsupported"})
+				return
+			}
+			writeMockJSON(w, http.StatusOK, map[string]any{"ok": true})
 			return
 
 		case strings.HasPrefix(path, "/sessions/") && strings.HasSuffix(path, "/storage_state") && r.Method == http.MethodGet:
@@ -354,6 +371,7 @@ func (m *mockCamofox) handler() http.Handler {
 			case "activate":
 				m.mu.Lock()
 				m.activateCalls = append(m.activateCalls, tabID)
+				m.frontActivateOrder = append(m.frontActivateOrder, "activate:"+tabID)
 				m.mu.Unlock()
 				writeMockJSON(w, http.StatusOK, map[string]any{"ok": true, "tabId": tabID})
 				return
@@ -1012,12 +1030,16 @@ func TestBrowserDrivingLockKeepAliveStorageStateAndResume(t *testing.T) {
 		t.Fatalf("unexpected drive status: %+v", driveResp)
 	}
 
-	// Verify active tab was raised via POST /tabs/:tabId/activate.
+	// Verify POST /sessions/uid-alice/front ran right before POST /tabs/:tabId/activate on drive start.
 	env.aliceCamofox.mu.Lock()
 	activated := append([]string(nil), env.aliceCamofox.activateCalls...)
+	frontOrder := append([]string(nil), env.aliceCamofox.frontActivateOrder...)
 	env.aliceCamofox.mu.Unlock()
 	if len(activated) == 0 || activated[len(activated)-1] != tab1 {
 		t.Fatalf("expected POST /tabs/%s/activate on drive start, got %v", tab1, activated)
+	}
+	if len(frontOrder) < 2 || frontOrder[len(frontOrder)-2] != "front:uid-alice" || frontOrder[len(frontOrder)-1] != "activate:"+tab1 {
+		t.Fatalf("expected front:uid-alice immediately before activate:%s, got %v", tab1, frontOrder)
 	}
 
 	// Verify browser_status SSE event was broadcast.
@@ -1307,12 +1329,16 @@ func TestBrowserRequestHelpPushNotificationsVoiceExceptionAndSingleAnnouncement(
 	default:
 	}
 
-	// Confirm active tab was raised and browser_help_request system message was persisted.
+	// Confirm /sessions/uid-alice/front ran right before /tabs/:tabId/activate and browser_help_request system message was persisted.
 	env.aliceCamofox.mu.Lock()
 	acts := append([]string(nil), env.aliceCamofox.activateCalls...)
+	helpOrder := append([]string(nil), env.aliceCamofox.frontActivateOrder...)
 	env.aliceCamofox.mu.Unlock()
 	if len(acts) == 0 || acts[len(acts)-1] != tabID {
 		t.Fatalf("expected tab %s to be raised on request-help, got %v", tabID, acts)
+	}
+	if len(helpOrder) < 2 || helpOrder[len(helpOrder)-2] != "front:uid-alice" || helpOrder[len(helpOrder)-1] != "activate:"+tabID {
+		t.Fatalf("expected front:uid-alice immediately before activate:%s on request-help, got %v", tabID, helpOrder)
 	}
 	msgs, err := env.store.ListAllMessages(context.Background(), convID)
 	if err != nil {
@@ -1727,5 +1753,123 @@ func TestBrowserWebSocketDisconnectExpiryAndReconnectCancel(t *testing.T) {
 	}
 	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/snapshot", tok, map[string]any{}); st != http.StatusOK {
 		t.Fatalf("snapshot after WS disconnect expiry status = %d, want 200 (body=%v)", st, body)
+	}
+}
+
+func TestBrowserFrontUnsupportedIgnoredGracefully(t *testing.T) {
+	env := newBrowserTestEnv(t, browserTestOpts{})
+	env.aliceCamofox.mu.Lock()
+	env.aliceCamofox.frontStatus = http.StatusNotFound
+	env.aliceCamofox.mu.Unlock()
+
+	convID, tok := env.startConvAndGetAgentToken(t, env.aliceSecret, "Front 404 test")
+	st, nav := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", tok, map[string]any{"url": "https://legacy.test"})
+	if st != http.StatusOK {
+		t.Fatalf("navigate status = %d, body = %v", st, nav)
+	}
+	tabID := nav["tab_id"].(string)
+
+	if st, body := env.doJSON(t, http.MethodPost, "/api/v1/browser/alice/drive", env.aliceSecret, map[string]any{
+		"conversation_id": convID,
+	}); st != http.StatusOK {
+		t.Fatalf("drive with 404 /front status = %d, want 200 (body=%v)", st, body)
+	}
+
+	env.aliceCamofox.mu.Lock()
+	order := append([]string(nil), env.aliceCamofox.frontActivateOrder...)
+	env.aliceCamofox.mu.Unlock()
+	if len(order) < 2 || order[len(order)-2] != "front:uid-alice" || order[len(order)-1] != "activate:"+tabID {
+		t.Fatalf("expected front then activate even when /front returns 404, got %v", order)
+	}
+}
+
+func TestDelegatedVoiceTaskCompletesAndAnnouncesAfterBrowserHandBack(t *testing.T) {
+	env := newBrowserTestEnv(t, browserTestOpts{})
+
+	reqVoice, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/voice/ask", bytes.NewBufferString(`{
+		"task": "BROWSER_HELP:Sign into Alice's utility portal",
+		"satellite_id": "assist_satellite.office_dot"
+	}`))
+	reqVoice.Header.Set("Authorization", "Bearer "+env.haSecret)
+	reqVoice.Header.Set("Content-Type", "application/json")
+	reqVoice.Header.Set("X-Attache-Speaker", "alice")
+	resp, err := http.DefaultClient.Do(reqVoice)
+	if err != nil {
+		t.Fatalf("POST /api/v1/voice/ask: %v", err)
+	}
+	var askBody map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&askBody)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("voice ask status = %d, body = %v", resp.StatusCode, askBody)
+	}
+	taskID := askBody["task_id"].(string)
+	convID := askBody["conversation_id"].(string)
+
+	// 1. Wait for initial browser-help announcement and needs_browser status.
+	select {
+	case ann := <-env.announceCh:
+		if ann.EntityID != "assist_satellite.office_dot" || !strings.Contains(ann.Message, "utility portal") {
+			t.Fatalf("unexpected help announcement: %+v", ann)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for browser help announcement")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		vt, err := env.store.GetVoiceTask(context.Background(), taskID)
+		if err == nil && vt.Status == "needs_browser" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	vt, err := env.store.GetVoiceTask(context.Background(), taskID)
+	if err != nil || vt.Status != "needs_browser" {
+		t.Fatalf("voice task after help request = %+v (err=%v), want needs_browser", vt, err)
+	}
+
+	// Wait briefly for turn 1 to finish before driving & handing back.
+	turn1Deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(turn1Deadline) && env.agent.IsStreaming(convID) {
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// 2. Alice drives and then hands back with a note; Atty resumes and finishes the delegated task.
+	if st, body := env.doJSON(t, http.MethodPost, "/api/v1/browser/alice/drive", env.aliceSecret, map[string]any{
+		"conversation_id": convID,
+	}); st != http.StatusOK {
+		t.Fatalf("drive status = %d, body = %v", st, body)
+	}
+	if st, body := env.doJSON(t, http.MethodPost, "/api/v1/browser/alice/hand-back", env.aliceSecret, map[string]any{
+		"conversation_id": convID,
+		"note":            "Signed in to utility portal",
+	}); st != http.StatusOK {
+		t.Fatalf("hand-back status = %d, body = %v", st, body)
+	}
+
+	// 3. Delegated task must announce final answer on the originating satellite and mark completed.
+	select {
+	case finalAnn := <-env.announceCh:
+		if finalAnn.EntityID != "assist_satellite.office_dot" {
+			t.Fatalf("final announcement satellite = %q, want assist_satellite.office_dot", finalAnn.EntityID)
+		}
+		if !strings.Contains(finalAnn.Message, "Signed in to utility portal") {
+			t.Fatalf("final announcement = %q, expected reference to resumed task output", finalAnn.Message)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for final completion announcement after browser hand-back")
+	}
+
+	compDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(compDeadline) {
+		vt, err = env.store.GetVoiceTask(context.Background(), taskID)
+		if err == nil && vt.Status == "completed" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err != nil || vt.Status != "completed" || vt.CompletedAt == nil || *vt.CompletedAt == "" {
+		t.Fatalf("voice task after hand-back = %+v (err=%v), want status=completed with completed_at", vt, err)
 	}
 }

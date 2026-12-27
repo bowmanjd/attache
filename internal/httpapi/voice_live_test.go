@@ -200,6 +200,7 @@ func newLiveVoiceTestEnv(t *testing.T, spillTimeout time.Duration) *liveVoiceTes
 	})
 	chatSvc.SetAgentManager(mgr)
 	chatSvc.ModelsManager().SetActiveConversationsFunc(mgr.HasActiveTurns)
+	chatSvc.ModelsManager().SetActiveConversationsExcludingFunc(mgr.HasActiveTurnsExcluding)
 
 	voiceSvc := voice.NewService(voice.ServiceOptions{
 		Config: cfg,
@@ -968,13 +969,13 @@ func TestLiveVoiceIdentifySpeakerStubDeletionStreamTransferAndUnknown(t *testing
 		t.Fatalf("unexpected rebound alice conversation: %+v", aliceConv)
 	}
 
-	// Verify old household stub Conversation was hard-deleted (SQLite, JSONL, transcript).
+	// Verify old household stub Conversation was hard-deleted (SQLite, session file, transcript).
 	if _, err := env.store.GetConversation(context.Background(), oldStubID); err == nil {
 		t.Fatalf("expected old stub Conversation %s to be hard-deleted from SQLite", oldStubID)
 	}
 	if oldStubConv.AgentFilePath != nil && *oldStubConv.AgentFilePath != "" {
 		if _, err := os.Stat(*oldStubConv.AgentFilePath); !os.IsNotExist(err) {
-			t.Fatalf("expected old stub JSONL file %s to be deleted", *oldStubConv.AgentFilePath)
+			t.Fatalf("expected old stub session file %s to be deleted", *oldStubConv.AgentFilePath)
 		}
 	}
 	if _, err := os.Stat(oldStubTranscripts[0]); !os.IsNotExist(err) {

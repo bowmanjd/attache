@@ -339,7 +339,7 @@
 {{end}}
 
 {{define "novnc_island"}}
-<attache-novnc profile="{{.Profile}}"{{if .ConversationID}} conversation-id="{{.ConversationID}}"{{end}}{{if .AutoConnect}} auto-connect{{end}}{{if .IsSelfDriving}} driving{{end}}>
+<attache-novnc profile="{{.Profile}}"{{if .ConversationID}} conversation-id="{{.ConversationID}}"{{end}}{{if .AutoConnect}} auto-connect{{end}}{{if .IsSelfDriving}} driving{{end}}{{if .VNCPassword}} data-vnc-password="{{.VNCPassword}}"{{end}}>
   <div class="toolbar">
     <small data-vnc-state>Disconnected</small>
     <div class="actions">

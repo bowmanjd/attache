@@ -375,13 +375,21 @@ func (s *Service) runDelegatedTask(
 			}
 			switch evt.Type {
 			case events.TypeMessageCreated:
-				if msg, ok := extractStoreMessage(evt.Data); ok && msg.EventKind != nil && *msg.EventKind == "browser_help_request" {
-					needsBrowser = true
-					spoken := CapAnnouncement(msg.BodyMarkdown)
-					_, _ = s.store.UpdateVoiceTask(s.bgCtx, taskID, store.UpdateVoiceTaskParams{
-						Status:  "needs_browser",
-						Summary: &spoken,
-					})
+				if msg, ok := extractStoreMessage(evt.Data); ok && msg.EventKind != nil {
+					switch *msg.EventKind {
+					case "browser_help_request":
+						needsBrowser = true
+						spoken := CapAnnouncement(msg.BodyMarkdown)
+						_, _ = s.store.UpdateVoiceTask(s.bgCtx, taskID, store.UpdateVoiceTaskParams{
+							Status:  "needs_browser",
+							Summary: &spoken,
+						})
+					case "browser_drive_ended":
+						needsBrowser = false
+						_, _ = s.store.UpdateVoiceTask(s.bgCtx, taskID, store.UpdateVoiceTaskParams{
+							Status: "running",
+						})
+					}
 				}
 
 			case events.TypeMessageCompleted:
@@ -394,12 +402,14 @@ func (s *Service) runDelegatedTask(
 					spoken = "Your task is finished."
 				}
 				if needsBrowser {
+					// Browser help request already announced once on the originating satellite;
+					// keep watching so resuming after browser hand-back completes and announces.
+					needsBrowser = false
 					_, _ = s.store.UpdateVoiceTask(s.bgCtx, taskID, store.UpdateVoiceTaskParams{
 						Status:  "needs_browser",
 						Summary: &spoken,
 					})
-					// Browser help request already announced once on the originating satellite.
-					return
+					continue
 				}
 				completedAt := store.NowRFC3339()
 				_, _ = s.store.UpdateVoiceTask(s.bgCtx, taskID, store.UpdateVoiceTaskParams{

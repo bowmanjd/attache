@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
 	"net/http"
 	"slices"
@@ -165,6 +166,7 @@ type browserPanelData struct {
 	StatusLabel    string
 	Collapsible    bool
 	AutoConnect    bool
+	VNCPassword    string
 }
 
 type browserPageData struct {
@@ -282,6 +284,8 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /ui/conversations/{id}/messages", s.handlePostMessage)
 	mux.HandleFunc("POST /ui/conversations/{id}/model", s.handleSetConversationModel)
 	mux.HandleFunc("POST /ui/conversations/{id}/abort", s.handleAbort)
+	mux.HandleFunc("POST /ui/browser/{profile}/drive", s.handleBrowserDriveUI)
+	mux.HandleFunc("POST /ui/browser/{profile}/hand-back", s.handleBrowserHandBackUI)
 	mux.HandleFunc("GET /ui/events", s.handleUIEvents)
 }
 
@@ -331,7 +335,11 @@ func (s *Server) buildBrowserPanel(profile, convID, viewer string, collapsible, 
 	if err != nil {
 		return browserPanelData{}
 	}
-	return s.browserPanelFromStatus(st, convID, viewer, collapsible, autoConnect)
+	panel := s.browserPanelFromStatus(st, convID, viewer, collapsible, autoConnect)
+	if profCfg, ok := s.browser.ProfileConfig(key); ok {
+		panel.VNCPassword = profCfg.VNCPassword
+	}
+	return panel
 }
 
 func (s *Server) browserPanelFromStatus(st browser.ProfileStatus, convID, viewer string, collapsible, autoConnect bool) browserPanelData {
@@ -429,6 +437,152 @@ func (s *Server) handleBrowserPage(w http.ResponseWriter, r *http.Request) {
 		Profiles:    tabs,
 		Panel:       s.buildBrowserPanel(selected, "", member, false, true),
 	})
+}
+
+func (s *Server) writeBrowserUIError(w http.ResponseWriter, r *http.Request, status int, code, message string) {
+	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") ||
+		strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{
+				"code":    code,
+				"message": message,
+			},
+		})
+		return
+	}
+	http.Error(w, message, status)
+}
+
+func (s *Server) authorizeBrowserProfileUI(w http.ResponseWriter, r *http.Request, member, profile, conversationID string) bool {
+	if !s.browserEnabled() {
+		s.writeBrowserUIError(w, r, http.StatusNotFound, "browser_not_configured", "Browser Profiles are not configured.")
+		return false
+	}
+	if !s.browser.HasProfile(profile) {
+		s.writeBrowserUIError(w, r, http.StatusNotFound, "not_found", "browser profile not found")
+		return false
+	}
+	allowed, err := s.chat.CanAccessBrowserProfile(r.Context(), member, profile, conversationID)
+	if err != nil {
+		switch {
+		case errors.Is(err, chat.ErrNotFound):
+			s.writeBrowserUIError(w, r, http.StatusNotFound, "not_found", err.Error())
+		case errors.Is(err, chat.ErrForbidden):
+			s.writeBrowserUIError(w, r, http.StatusForbidden, "forbidden", err.Error())
+		case errors.Is(err, chat.ErrInvalidInput):
+			s.writeBrowserUIError(w, r, http.StatusBadRequest, "invalid_input", err.Error())
+		default:
+			s.writeBrowserUIError(w, r, http.StatusInternalServerError, "internal_error", err.Error())
+		}
+		return false
+	}
+	if !allowed {
+		s.writeBrowserUIError(w, r, http.StatusForbidden, "forbidden", "you do not have access to this Browser Profile")
+		return false
+	}
+	return true
+}
+
+func (s *Server) writeBrowserServiceUIError(w http.ResponseWriter, r *http.Request, err error) {
+	var alreadyErr browser.AlreadyDrivingError
+	var camoErr *browser.CamofoxHTTPError
+	switch {
+	case errors.As(err, &alreadyErr):
+		s.writeBrowserUIError(w, r, http.StatusConflict, "browser_already_driven", alreadyErr.Error())
+	case errors.Is(err, browser.ErrProfileNotFound):
+		s.writeBrowserUIError(w, r, http.StatusNotFound, "not_found", err.Error())
+	case errors.Is(err, browser.ErrForbidden), errors.Is(err, chat.ErrForbidden):
+		s.writeBrowserUIError(w, r, http.StatusForbidden, "forbidden", err.Error())
+	case errors.Is(err, browser.ErrInvalidInput), errors.Is(err, chat.ErrInvalidInput):
+		s.writeBrowserUIError(w, r, http.StatusBadRequest, "invalid_input", err.Error())
+	case errors.Is(err, chat.ErrNotFound):
+		s.writeBrowserUIError(w, r, http.StatusNotFound, "not_found", err.Error())
+	case errors.As(err, &camoErr):
+		status := http.StatusBadGateway
+		if camoErr.StatusCode == http.StatusNotFound || camoErr.StatusCode == http.StatusBadRequest {
+			status = camoErr.StatusCode
+		}
+		s.writeBrowserUIError(w, r, status, "browser_upstream_error", camoErr.Error())
+	default:
+		s.writeBrowserUIError(w, r, http.StatusBadGateway, "browser_error", err.Error())
+	}
+}
+
+func (s *Server) handleBrowserDriveUI(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	profile := strings.TrimSpace(r.PathValue("profile"))
+	var convID string
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.Contains(ct, "application/json") {
+		var req struct {
+			ConversationID string `json:"conversation_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			s.writeBrowserUIError(w, r, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+			return
+		}
+		convID = strings.TrimSpace(req.ConversationID)
+	} else {
+		if err := r.ParseForm(); err != nil {
+			s.writeBrowserUIError(w, r, http.StatusBadRequest, "invalid_form", "invalid form data")
+			return
+		}
+		convID = strings.TrimSpace(r.FormValue("conversation_id"))
+	}
+	if !s.authorizeBrowserProfileUI(w, r, member, profile, convID) {
+		return
+	}
+	st, err := s.browser.StartDriving(r.Context(), profile, member, convID)
+	if err != nil {
+		s.writeBrowserServiceUIError(w, r, err)
+		return
+	}
+	collapsible := convID != ""
+	s.renderTemplate(w, "browser_status_controls", s.browserPanelFromStatus(st, convID, member, collapsible, !collapsible))
+}
+
+func (s *Server) handleBrowserHandBackUI(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	profile := strings.TrimSpace(r.PathValue("profile"))
+	var convID, note string
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.Contains(ct, "application/json") {
+		var req struct {
+			ConversationID string `json:"conversation_id"`
+			Note           string `json:"note"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			s.writeBrowserUIError(w, r, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+			return
+		}
+		convID = strings.TrimSpace(req.ConversationID)
+		note = req.Note
+	} else {
+		if err := r.ParseForm(); err != nil {
+			s.writeBrowserUIError(w, r, http.StatusBadRequest, "invalid_form", "invalid form data")
+			return
+		}
+		convID = strings.TrimSpace(r.FormValue("conversation_id"))
+		note = r.FormValue("note")
+	}
+	if !s.authorizeBrowserProfileUI(w, r, member, profile, convID) {
+		return
+	}
+	st, err := s.browser.HandBack(r.Context(), profile, member, convID, note)
+	if err != nil {
+		s.writeBrowserServiceUIError(w, r, err)
+		return
+	}
+	collapsible := convID != ""
+	s.renderTemplate(w, "browser_status_controls", s.browserPanelFromStatus(st, convID, member, collapsible, !collapsible))
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {

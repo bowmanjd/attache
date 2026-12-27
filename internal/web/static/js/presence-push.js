@@ -120,18 +120,9 @@ function defaultDeviceLabel() {
   return "Browser";
 }
 
-function showIOSInstallHintIfNeeded() {
-  const hint = document.querySelector("[data-ios-install-hint]");
-  if (!hint) return;
-  const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent || "");
-  const isStandalone = window.matchMedia?.("(display-mode: standalone)")?.matches || window.navigator.standalone === true;
-  if (isIOS && !isStandalone) hint.hidden = false;
-}
-
 async function refreshPushSection() {
   if (window.htmx && typeof window.htmx.ajax === "function") {
     await window.htmx.ajax("GET", "/ui/push/subscriptions", { target: "#push-section", swap: "outerHTML" });
-    showIOSInstallHintIfNeeded();
     return;
   }
   window.location.reload();
@@ -211,7 +202,6 @@ async function removeWebPush(subId, btn) {
 
 attachPushSubToSSE();
 registerServiceWorker();
-showIOSInstallHintIfNeeded();
 clearReadNotifications();
 
 document.addEventListener("connected", (e) => handleConnectedPayload(e.detail?.data));

@@ -580,6 +580,126 @@ func TestBootstrapPayloadProvidesSharedProvidersAndVisionFlag(t *testing.T) {
 	}
 }
 
+func TestBootstrapReflectsActiveSharedModelCompatAndThinkingMap(t *testing.T) {
+	proxy := newFakeSmartProxy()
+	srv := httptest.NewServer(proxy.handler())
+	defer srv.Close()
+
+	catalog := []config.ModelCatalogEntry{
+		{
+			Alias:               "medium",
+			DisplayName:         "Medium",
+			Provider:            "local",
+			ModelID:             "smart",
+			Preset:              "medium",
+			Kind:                "shared",
+			Reasoning:           boolPtr(true),
+			ContextWindow:       65536,
+			MaxTokens:           8192,
+			ProviderThinkingMap: map[string]string{"low": "low", "medium": "medium", "high": "high"},
+			Compat:              map[string]any{"thinkingFormat": "qwen"},
+		},
+		{
+			Alias:               "smart-pi-think",
+			DisplayName:         "Smart",
+			Provider:            "local",
+			ModelID:             "smart",
+			Preset:              "smart-pi-think",
+			Kind:                "shared",
+			Reasoning:           boolPtr(true),
+			ContextWindow:       131072,
+			MaxTokens:           32768,
+			ProviderThinkingMap: map[string]string{"low": "minimal", "medium": "medium", "high": "xhigh"},
+			Compat:              map[string]any{"thinkingFormat": "openai", "supportsDeveloperRole": false},
+		},
+		{
+			Alias:         "smart-pi",
+			DisplayName:   "Smart-no-think",
+			Provider:      "local",
+			ModelID:       "smart",
+			Preset:        "smart-pi",
+			Kind:          "shared",
+			Reasoning:     boolPtr(false),
+			ContextWindow: 98304,
+			MaxTokens:     12000,
+			ThinkingMap:   map[string]string{"normal": "off"},
+		},
+	}
+
+	mgr := models.NewManager(config.ModelsConfig{
+		SmartProxyURL: srv.URL,
+		DefaultShared: "medium",
+		Catalog:       catalog,
+	}, models.Options{
+		Hub: events.NewHub(16),
+	})
+	defer mgr.Close()
+
+	findSmart := func(boot models.BootstrapPayload) models.BootstrapModel {
+		t.Helper()
+		for _, p := range boot.Providers {
+			for _, m := range p.Models {
+				if m.ID == "smart" {
+					return m
+				}
+			}
+		}
+		t.Fatalf("missing 'smart' model in bootstrap providers: %+v", boot.Providers)
+		return models.BootstrapModel{}
+	}
+
+	// 1. When medium is loaded, smart gets medium's compat, provider_thinking_map, context_window, max_tokens, reasoning.
+	bootMed := mgr.Bootstrap(context.Background())
+	if bootMed.SharedModelAlias != "medium" {
+		t.Fatalf("SharedModelAlias = %q, want medium", bootMed.SharedModelAlias)
+	}
+	smartMed := findSmart(bootMed)
+	if smartMed.ContextWindow != 65536 || smartMed.MaxTokens != 8192 || !smartMed.Reasoning {
+		t.Fatalf("medium smart model metadata mismatch: %+v", smartMed)
+	}
+	if smartMed.Compat["thinkingFormat"] != "qwen" {
+		t.Fatalf("medium compat = %+v, want thinkingFormat=qwen", smartMed.Compat)
+	}
+	if smartMed.ProviderThinkingMap["high"] != "high" {
+		t.Fatalf("medium provider_thinking_map = %+v, want high->high", smartMed.ProviderThinkingMap)
+	}
+
+	// 2. When smart-pi-think is loaded, smart gets smart-pi-think's values.
+	proxy.mu.Lock()
+	proxy.target = "smart-pi-think"
+	proxy.candidates["medium"] = "unloaded"
+	proxy.candidates["smart-pi-think"] = "loaded"
+	proxy.mu.Unlock()
+
+	bootThink := mgr.Bootstrap(context.Background())
+	if bootThink.SharedModelAlias != "smart-pi-think" {
+		t.Fatalf("SharedModelAlias = %q, want smart-pi-think", bootThink.SharedModelAlias)
+	}
+	smartThink := findSmart(bootThink)
+	if smartThink.ContextWindow != 131072 || smartThink.MaxTokens != 32768 || !smartThink.Reasoning {
+		t.Fatalf("smart-pi-think smart model metadata mismatch: %+v", smartThink)
+	}
+	if smartThink.Compat["thinkingFormat"] != "openai" || smartThink.Compat["supportsDeveloperRole"] != false {
+		t.Fatalf("smart-pi-think compat = %+v", smartThink.Compat)
+	}
+	if smartThink.ProviderThinkingMap["low"] != "minimal" || smartThink.ProviderThinkingMap["high"] != "xhigh" {
+		t.Fatalf("smart-pi-think provider_thinking_map = %+v", smartThink.ProviderThinkingMap)
+	}
+
+	// 3. When smart-pi (non-reasoning) is loaded, smart gets Reasoning=false and its window/tokens.
+	proxy.mu.Lock()
+	proxy.target = "smart-pi"
+	proxy.candidates["smart-pi-think"] = "unloaded"
+	proxy.candidates["smart-pi"] = "loaded"
+	proxy.mu.Unlock()
+
+	bootNoThink := mgr.Bootstrap(context.Background())
+	smartNoThink := findSmart(bootNoThink)
+	if smartNoThink.Reasoning || smartNoThink.ContextWindow != 98304 || smartNoThink.MaxTokens != 12000 {
+		t.Fatalf("smart-pi smart model metadata mismatch: %+v", smartNoThink)
+	}
+}
+
 func TestImmediateSwitchHTTP502FallsBackToDefault(t *testing.T) {
 	proxy := newFakeSmartProxy()
 	proxy.switchErr = true

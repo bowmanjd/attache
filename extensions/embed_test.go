@@ -123,7 +123,7 @@ func TestMaterializeVoiceExtension(t *testing.T) {
 	}
 	for _, forbidden := range []string{"/srv/", "/var/lib/attache"} {
 		if strings.Contains(strings.ToLower(text), forbidden) {
-			t.Errorf("attache-voice.ts must not contain deployment/private string %q", forbidden)
+			t.Errorf("attache-voice.ts must not contain deployment-specific hardcoded filesystem path %q", forbidden)
 		}
 	}
 }

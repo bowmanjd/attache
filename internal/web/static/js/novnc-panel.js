@@ -64,7 +64,12 @@ class AttacheNoVNC extends HTMLElement {
     this.setStatus("Connecting…");
     if (this.reconnectBtn) this.reconnectBtn.hidden = true;
 
-    const rfb = new RFB(this.stage, this.wsURL(), { wsProtocols: ["binary"] });
+    const opts = { wsProtocols: ["binary"] };
+    const password = this.dataset.vncPassword || "";
+    if (password) {
+      opts.credentials = { password };
+    }
+    const rfb = new RFB(this.stage, this.wsURL(), opts);
     rfb.viewOnly = !this.hasAttribute("driving");
     rfb.scaleViewport = !this.zoomed;
     rfb.clipViewport = false;
@@ -185,13 +190,21 @@ class AttacheNoVNC extends HTMLElement {
     this.connect();
     try {
       const payload = this.conversationId ? { conversation_id: this.conversationId } : {};
-      const resp = await fetch(`/api/v1/browser/${encodeURIComponent(this.profile)}/drive`, {
+      const resp = await fetch(`/ui/browser/${encodeURIComponent(this.profile)}/drive`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) throw new Error(data?.error?.message || "Could not start driving the browser.");
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => "");
+        let msg = "";
+        try {
+          msg = JSON.parse(text)?.error?.message || "";
+        } catch {
+          msg = text.trim();
+        }
+        throw new Error(msg || "Could not start driving the browser.");
+      }
       this.setDriving(true);
     } catch (err) {
       this.showError(err?.message || "Could not start driving the browser.");
@@ -205,13 +218,21 @@ class AttacheNoVNC extends HTMLElement {
       const payload = {};
       if (this.conversationId) payload.conversation_id = this.conversationId;
       if (note.trim()) payload.note = note.trim();
-      const resp = await fetch(`/api/v1/browser/${encodeURIComponent(this.profile)}/hand-back`, {
+      const resp = await fetch(`/ui/browser/${encodeURIComponent(this.profile)}/hand-back`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) throw new Error(data?.error?.message || "Could not hand back the browser.");
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => "");
+        let msg = "";
+        try {
+          msg = JSON.parse(text)?.error?.message || "";
+        } catch {
+          msg = text.trim();
+        }
+        throw new Error(msg || "Could not hand back the browser.");
+      }
       this.setDriving(false);
     } catch (err) {
       this.showError(err?.message || "Could not hand back the browser.");

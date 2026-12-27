@@ -247,7 +247,7 @@ func (s *Service) StopVoiceConversation(ctx context.Context, conversationID stri
 }
 
 // DeleteVoiceConversation hard-deletes a stub voice Conversation using Attaché's
-// standard hard-delete path (process close, SQLite rows, attachments, JSONL, transcript).
+// standard hard-delete path (process close, SQLite rows, attachments, session file, transcript).
 func (s *Service) DeleteVoiceConversation(ctx context.Context, conversationID string) error {
 	conv, err := s.store.GetConversation(ctx, conversationID)
 	if err != nil {

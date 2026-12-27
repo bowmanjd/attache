@@ -96,6 +96,7 @@ func PolicyFromConfig(cfg *config.Config, configPath string) *Policy {
 		dbPath + "-shm",
 		dbPath + "-journal",
 		absClean(cfg.Members.File),
+		absClean(cfg.ResolveMembersFile()),
 		absClean(cfg.Pi.ProxyTokenFile),
 		absClean(cfg.Voice.ProxyTokenFile),
 		absClean(filepath.Join(cfg.AgentDirForOwner("household"), "auth.json")),
@@ -536,6 +537,14 @@ func collectMembers(cfg *config.Config) []string {
 		trimmed := strings.TrimSpace(n)
 		if trimmed != "" && !strings.EqualFold(trimmed, "household") {
 			out = appendUnique(out, trimmed)
+		}
+	}
+	if roster, err := cfg.LoadMemberRoster(); err == nil && roster != nil {
+		for _, n := range roster.Names() {
+			trimmed := strings.TrimSpace(n)
+			if trimmed != "" && !strings.EqualFold(trimmed, "household") {
+				out = appendUnique(out, trimmed)
+			}
 		}
 	}
 	if envMember := strings.TrimSpace(os.Getenv("ATTACHE_MEMBER")); envMember != "" && !strings.EqualFold(envMember, "household") {

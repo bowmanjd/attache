@@ -656,3 +656,84 @@ func pathsOf(in []capturedPush) []string {
 	}
 	return out
 }
+
+func TestDeliverBrowserHelpRequestDoesNotReArmSuppressionAfterFastTurnEnd(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "attache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	hub := events.NewHub(16)
+	defer hub.Close()
+
+	mock := newMockPushServer(t)
+	svc, err := push.New(ctx, push.Options{
+		Store:      st,
+		Hub:        hub,
+		HTTPClient: mock.server.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dev := newTestDevice(t, "Alice Phone", "/alice/phone")
+	if _, err := svc.Subscribe(ctx, "alice", push.SubscribeRequest{
+		Label:    dev.label,
+		Endpoint: mock.addDevice(dev),
+		P256DH:   dev.p256dhB64,
+		Auth:     dev.authB64,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	conv, err := st.CreateConversation(ctx, store.CreateConversationParams{
+		Owner:        "alice",
+		Title:        "Race Test",
+		Origin:       "web",
+		Participants: []string{"alice"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate chat.Service.NotifyBrowserHelpRequest marking suppression synchronously,
+	// followed by a fast turn completion consuming suppression BEFORE the async goroutine
+	// calls DeliverBrowserHelpRequest.
+	svc.MarkBrowserHelpTurn(conv.ID)
+
+	svc.NotifyAgentAnswer(ctx, conv, store.Message{
+		ConversationID:    conv.ID,
+		SenderKind:        "agent",
+		SenderDisplayName: "Atty",
+		BodyMarkdown:      "Waiting for you in the browser.",
+	})
+	if got := mock.take(); len(got) != 0 {
+		t.Fatalf("expected turn-1 Atty answer to be suppressed, got %v", pathsOf(got))
+	}
+
+	// Async goroutine now delivers the browser-help push without re-setting suppression.
+	svc.DeliverBrowserHelpRequest(ctx, conv, store.Message{
+		ConversationID:    conv.ID,
+		SenderKind:        "system",
+		SenderDisplayName: "Atty",
+		BodyMarkdown:      "Please complete sign-in.",
+	})
+	got := mock.take()
+	if len(got) != 1 || got[0].Payload.Kind != push.KindBrowserHelpRequest {
+		t.Fatalf("expected 1 browser_help_request push, got %+v", got)
+	}
+
+	// Turn 2 completes: its Atty answer must NOT be suppressed.
+	svc.NotifyAgentAnswer(ctx, conv, store.Message{
+		ConversationID:    conv.ID,
+		SenderKind:        "agent",
+		SenderDisplayName: "Atty",
+		BodyMarkdown:      "All done after hand-back.",
+	})
+	got = mock.take()
+	if len(got) != 1 || got[0].Payload.Kind != push.KindAgentAnswer {
+		t.Fatalf("expected turn-2 Atty answer push to deliver normally, got %+v", got)
+	}
+}

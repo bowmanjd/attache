@@ -41,17 +41,18 @@ var defaultThinkingMap = map[string]string{
 }
 
 type Options struct {
-	Hub                 *events.Hub
-	HTTPClient          *http.Client
-	PiBaseURL           string
-	PiAPIKey            string
-	PiModel             string
-	PiProvider          string
-	VoiceBusyCooldown   time.Duration
-	PollInterval        time.Duration
-	SwitchTimeout       time.Duration
-	ActiveConversations func() bool
-	Now                 func() time.Time
+	Hub                          *events.Hub
+	HTTPClient                   *http.Client
+	AgentBaseURL                 string
+	AgentAPIKey                  string
+	AgentModel                   string
+	AgentProvider                string
+	VoiceBusyCooldown            time.Duration
+	PollInterval                 time.Duration
+	SwitchTimeout                time.Duration
+	ActiveConversations          func() bool
+	ActiveConversationsExcluding func(excludeConvID string) bool
+	Now                          func() time.Time
 }
 
 type CatalogModel struct {
@@ -133,18 +134,19 @@ type smartProxyStatusResponse struct {
 // Manager owns the external model catalog, smart-proxy status and switching,
 // dynamic /models modality detection, and multi-source busy checks.
 type Manager struct {
-	cfg               config.ModelsConfig
-	hub               *events.Hub
-	httpClient        *http.Client
-	piBaseURL         string
-	piAPIKey          string
-	piModel           string
-	piProvider        string
-	voiceBusyCooldown time.Duration
-	pollInterval      time.Duration
-	switchTimeout     time.Duration
-	activeConvs       func() bool
-	nowFn             func() time.Time
+	cfg                  config.ModelsConfig
+	hub                  *events.Hub
+	httpClient           *http.Client
+	agentBaseURL         string
+	agentAPIKey          string
+	agentModel           string
+	agentProvider        string
+	voiceBusyCooldown    time.Duration
+	pollInterval         time.Duration
+	switchTimeout        time.Duration
+	activeConvs          func() bool
+	activeConvsExcluding func(excludeConvID string) bool
+	nowFn                func() time.Time
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
@@ -192,27 +194,28 @@ func NewManager(cfg config.ModelsConfig, opts Options) *Manager {
 		}
 	}
 	if shared == "" {
-		shared = strings.TrimSpace(opts.PiModel)
+		shared = strings.TrimSpace(opts.AgentModel)
 	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Manager{
-		cfg:               cfg,
-		hub:               opts.Hub,
-		httpClient:        client,
-		piBaseURL:         strings.TrimSpace(opts.PiBaseURL),
-		piAPIKey:          strings.TrimSpace(opts.PiAPIKey),
-		piModel:           strings.TrimSpace(opts.PiModel),
-		piProvider:        strings.TrimSpace(opts.PiProvider),
-		voiceBusyCooldown: cooldown,
-		pollInterval:      poll,
-		switchTimeout:     switchTimeout,
-		activeConvs:       opts.ActiveConversations,
-		nowFn:             nowFn,
-		bgCtx:             bgCtx,
-		bgCancel:          bgCancel,
-		sharedModel:       shared,
-		routerVision:      make(map[string]bool),
+		cfg:                  cfg,
+		hub:                  opts.Hub,
+		httpClient:           client,
+		agentBaseURL:         strings.TrimSpace(opts.AgentBaseURL),
+		agentAPIKey:          strings.TrimSpace(opts.AgentAPIKey),
+		agentModel:           strings.TrimSpace(opts.AgentModel),
+		agentProvider:        strings.TrimSpace(opts.AgentProvider),
+		voiceBusyCooldown:    cooldown,
+		pollInterval:         poll,
+		switchTimeout:        switchTimeout,
+		activeConvs:          opts.ActiveConversations,
+		activeConvsExcluding: opts.ActiveConversationsExcluding,
+		nowFn:                nowFn,
+		bgCtx:                bgCtx,
+		bgCancel:             bgCancel,
+		sharedModel:          shared,
+		routerVision:         make(map[string]bool),
 	}
 }
 
@@ -227,6 +230,12 @@ func (m *Manager) Close() {
 func (m *Manager) SetActiveConversationsFunc(fn func() bool) {
 	m.mu.Lock()
 	m.activeConvs = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) SetActiveConversationsExcludingFunc(fn func(excludeConvID string) bool) {
+	m.mu.Lock()
+	m.activeConvsExcluding = fn
 	m.mu.Unlock()
 }
 
@@ -255,6 +264,12 @@ func (m *Manager) RecordVoiceActivity(at time.Time) {
 // (1) GET /slots?model=smart, (2) active Attaché Conversations, and
 // (3) spoken Conversations within the 30-second cooldown window.
 func (m *Manager) IsBusy(ctx context.Context) bool {
+	return m.IsBusyExcluding(ctx, "")
+}
+
+// IsBusyExcluding reports whether the Shared Model is busy across GPU slots,
+// active Attaché Conversations other than excludeConvID, and voice cooldown.
+func (m *Manager) IsBusyExcluding(ctx context.Context, excludeConvID string) bool {
 	if m.HasSmartProxy() {
 		if busy, ok := m.querySlotsBusy(ctx); ok && busy {
 			return true
@@ -262,11 +277,20 @@ func (m *Manager) IsBusy(ctx context.Context) bool {
 	}
 	m.mu.Lock()
 	activeFn := m.activeConvs
+	activeExclFn := m.activeConvsExcluding
 	lastVoice := m.lastVoiceActivity
 	cooldown := m.voiceBusyCooldown
 	m.mu.Unlock()
 
-	if activeFn != nil && activeFn() {
+	if excludeConvID != "" && activeExclFn != nil {
+		if activeExclFn(excludeConvID) {
+			return true
+		}
+	} else if activeExclFn != nil {
+		if activeExclFn("") {
+			return true
+		}
+	} else if activeFn != nil && activeFn() {
 		return true
 	}
 	if !lastVoice.IsZero() && m.nowFn().Sub(lastVoice) < cooldown {
@@ -433,6 +457,13 @@ func MapThinkingLevel(model CatalogModel, level string) string {
 // is true), posts /smart-proxy/switch, and monitors status in the background
 // while broadcasting shared_model_status SSE events (loading -> ready/failed).
 func (m *Manager) SwitchSharedModel(ctx context.Context, modelRef string, force bool) (StatusSnapshot, error) {
+	return m.SwitchSharedModelForConversation(ctx, "", modelRef, force)
+}
+
+// SwitchSharedModelForConversation behaves like SwitchSharedModel while excluding
+// excludeConvID from the active-Conversation busy check so an agent tool call
+// does not treat its own active turn as a busy conflict.
+func (m *Manager) SwitchSharedModelForConversation(ctx context.Context, excludeConvID, modelRef string, force bool) (StatusSnapshot, error) {
 	ref := strings.TrimSpace(modelRef)
 	if ref == "" {
 		return StatusSnapshot{}, fmt.Errorf("%w: model is required", ErrUnknownModel)
@@ -491,7 +522,7 @@ func (m *Manager) SwitchSharedModel(ctx context.Context, modelRef string, force 
 		}
 	}
 
-	if !force && m.IsBusy(ctx) {
+	if !force && m.IsBusyExcluding(ctx, excludeConvID) {
 		return StatusSnapshot{}, ErrSharedModelBusy
 	}
 
@@ -535,11 +566,17 @@ func (m *Manager) SwitchSharedModel(ctx context.Context, modelRef string, force 
 // waits delay before triggering SwitchSharedModel (used for live voice swaps
 // so spoken replies finish before smart-proxy unloads the outgoing model).
 func (m *Manager) ScheduleDelayedSharedSwitch(ctx context.Context, delay time.Duration, modelRef string, force bool) (CatalogModel, error) {
+	return m.ScheduleDelayedSharedSwitchForConversation(ctx, "", delay, modelRef, force)
+}
+
+// ScheduleDelayedSharedSwitchForConversation behaves like ScheduleDelayedSharedSwitch
+// while excluding excludeConvID from the active-Conversation busy check.
+func (m *Manager) ScheduleDelayedSharedSwitchForConversation(ctx context.Context, excludeConvID string, delay time.Duration, modelRef string, force bool) (CatalogModel, error) {
 	resolved, ok := m.ResolveModel(modelRef, nil)
 	if !ok {
 		return CatalogModel{}, fmt.Errorf("%w: %s", ErrUnknownModel, modelRef)
 	}
-	if !force && m.HasSmartProxy() && m.IsBusy(ctx) {
+	if !force && m.HasSmartProxy() && m.IsBusyExcluding(ctx, excludeConvID) {
 		return CatalogModel{}, ErrSharedModelBusy
 	}
 	if delay < 0 {
@@ -738,7 +775,7 @@ func (m *Manager) publishSharedStatus(data map[string]any) {
 func (m *Manager) Bootstrap(ctx context.Context) BootstrapPayload {
 	st, _ := m.Status(ctx)
 
-	sharedProvider := strings.TrimSpace(m.piProvider)
+	sharedProvider := strings.TrimSpace(m.agentProvider)
 	sharedModelID := ""
 	if m.HasSmartProxy() {
 		sharedModelID = "smart"
@@ -758,15 +795,15 @@ func (m *Manager) Bootstrap(ctx context.Context) BootstrapPayload {
 		p := &BootstrapProvider{
 			ID:     id,
 			API:    "openai-completions",
-			APIKey: m.piAPIKey,
+			APIKey: m.agentAPIKey,
 		}
 		if p.APIKey == "" {
 			p.APIKey = "local"
 		}
 		if m.HasSmartProxy() {
 			p.BaseURL = strings.TrimRight(m.cfg.SmartProxyURL, "/") + "/v1"
-		} else if m.piBaseURL != "" {
-			p.BaseURL = m.piBaseURL
+		} else if m.agentBaseURL != "" {
+			p.BaseURL = m.agentBaseURL
 		}
 		providersByID[id] = p
 		providerOrder = append(providerOrder, id)
@@ -796,6 +833,15 @@ func (m *Manager) Bootstrap(ctx context.Context) BootstrapPayload {
 		}
 	}
 
+	// Prefer the active shared entry's provider if agentProvider was not set explicitly.
+	if m.HasSmartProxy() && sharedProvider == "" {
+		if activeEntry, ok := m.findActiveSharedEntry("", st.SharedModel, st.LoadedPreset); ok {
+			if p := strings.TrimSpace(activeEntry.Provider); p != "" {
+				sharedProvider = p
+			}
+		}
+	}
+
 	addedSmartOnProvider := make(map[string]bool)
 	seenModel := make(map[string]bool)
 
@@ -817,26 +863,30 @@ func (m *Manager) Bootstrap(ctx context.Context) BootstrapPayload {
 			}
 			if !addedSmartOnProvider[provID] {
 				addedSmartOnProvider[provID] = true
-				ctxWin := rawEntry.ContextWindow
+				activeEntry := rawEntry
+				if resolved, ok := m.findActiveSharedEntry(provID, st.SharedModel, st.LoadedPreset); ok {
+					activeEntry = resolved
+				}
+				ctxWin := activeEntry.ContextWindow
 				if ctxWin <= 0 {
 					ctxWin = defaultContextWindow
 				}
-				maxTok := rawEntry.MaxTokens
+				maxTok := activeEntry.MaxTokens
 				if maxTok <= 0 {
 					maxTok = defaultMaxTokens
 				}
-				// Always advertise image input on the "smart" alias so pi accepts image
+				// Always advertise image input on the "smart" alias so the agent accepts image
 				// attachments when a vision Shared Model is loaded; attache-models.ts strips
-				// image blocks in pi.on("context") whenever the loaded Shared Model is text-only.
+				// image blocks in its context hook whenever the loaded Shared Model is text-only.
 				p.Models = append(p.Models, BootstrapModel{
 					ID:                  "smart",
 					Name:                "Shared Model",
-					Reasoning:           true,
+					Reasoning:           catalogEntryReasoning(activeEntry),
 					Input:               []string{"text", "image"},
 					ContextWindow:       ctxWin,
 					MaxTokens:           maxTok,
-					ProviderThinkingMap: rawEntry.ProviderThinkingMap,
-					Compat:              rawEntry.Compat,
+					ProviderThinkingMap: activeEntry.ProviderThinkingMap,
+					Compat:              activeEntry.Compat,
 				})
 				seenModel[provID+"/smart"] = true
 			}
@@ -864,16 +914,7 @@ func (m *Manager) Bootstrap(ctx context.Context) BootstrapPayload {
 			input = []string{"text", "image"}
 		}
 
-		reasoning := true
-		if rawEntry.Reasoning != nil {
-			reasoning = *rawEntry.Reasoning
-		} else if len(rawEntry.ThinkingMap) == 1 {
-			for _, v := range rawEntry.ThinkingMap {
-				if strings.EqualFold(strings.TrimSpace(v), "off") {
-					reasoning = false
-				}
-			}
-		}
+		reasoning := catalogEntryReasoning(rawEntry)
 
 		ctxWin := rawEntry.ContextWindow
 		if ctxWin <= 0 {
@@ -966,8 +1007,8 @@ func (m *Manager) buildCatalog(visionMap map[string]bool) []CatalogModel {
 
 		provider := strings.TrimSpace(entry.Provider)
 		if provider == "" {
-			if m.piProvider != "" {
-				provider = m.piProvider
+			if m.agentProvider != "" {
+				provider = m.agentProvider
 			} else {
 				provider = "local"
 			}
@@ -1200,6 +1241,69 @@ func presetState(ps smartProxyStatusResponse, preset string) string {
 
 func isPresetLoaded(ps smartProxyStatusResponse, preset string) bool {
 	return presetState(ps, preset) == "loaded"
+}
+
+func (m *Manager) findActiveSharedEntry(provID, activeAlias, loadedPreset string) (config.ModelCatalogEntry, bool) {
+	resolveProv := func(e config.ModelCatalogEntry) string {
+		p := strings.TrimSpace(e.Provider)
+		if p != "" {
+			return p
+		}
+		if m.agentProvider != "" {
+			return m.agentProvider
+		}
+		return "local"
+	}
+	matchesRef := func(e config.ModelCatalogEntry, ref string) bool {
+		ref = strings.TrimSpace(ref)
+		if ref == "" {
+			return false
+		}
+		return strings.EqualFold(strings.TrimSpace(e.Alias), ref) ||
+			strings.EqualFold(e.SmartProxyPreset(), ref)
+	}
+
+	refs := []string{activeAlias, loadedPreset, m.cfg.DefaultShared}
+	for _, ref := range refs {
+		if strings.TrimSpace(ref) == "" {
+			continue
+		}
+		for _, entry := range m.cfg.Catalog {
+			if entry.Kind != "shared" && entry.Kind != "" {
+				continue
+			}
+			if provID != "" && !strings.EqualFold(resolveProv(entry), provID) {
+				continue
+			}
+			if matchesRef(entry, ref) {
+				return entry, true
+			}
+		}
+	}
+	for _, entry := range m.cfg.Catalog {
+		if entry.Kind != "shared" && entry.Kind != "" {
+			continue
+		}
+		if provID != "" && !strings.EqualFold(resolveProv(entry), provID) {
+			continue
+		}
+		return entry, true
+	}
+	return config.ModelCatalogEntry{}, false
+}
+
+func catalogEntryReasoning(entry config.ModelCatalogEntry) bool {
+	if entry.Reasoning != nil {
+		return *entry.Reasoning
+	}
+	if len(entry.ThinkingMap) == 1 {
+		for _, v := range entry.ThinkingMap {
+			if strings.EqualFold(strings.TrimSpace(v), "off") {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func copyBoolMap(in map[string]bool) map[string]bool {

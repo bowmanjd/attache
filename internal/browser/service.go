@@ -931,6 +931,9 @@ func (s *Service) RequestHelp(ctx context.Context, scope agent.CallbackScope, re
 	if resolved, rerr := s.resolveTabID(ctx, profCfg, scope.ConversationID, req.TabID); rerr == nil && resolved != "" {
 		tabID = resolved
 		s.setActiveTab(scope.ConversationID, tabID)
+		if ferr := s.client.BringSessionFront(ctx, profCfg); ferr != nil {
+			slog.Warn("bring session front on browser help request failed", "profile", profName, "error", ferr)
+		}
 		if aerr := s.client.ActivateTab(ctx, profCfg, tabID); aerr != nil {
 			slog.Warn("activate tab on browser help request failed", "profile", profName, "tab_id", tabID, "error", aerr)
 		}
@@ -1091,6 +1094,9 @@ func (s *Service) StartDriving(ctx context.Context, profile, memberID, conversat
 
 	if targetConvID != "" {
 		if tabID, err := s.resolveTabID(ctx, profCfg, targetConvID, ""); err == nil && tabID != "" {
+			if ferr := s.client.BringSessionFront(ctx, profCfg); ferr != nil {
+				slog.Warn("bring session front on drive start failed", "profile", key, "error", ferr)
+			}
 			if aerr := s.client.ActivateTab(ctx, profCfg, tabID); aerr != nil {
 				slog.Warn("activate tab on drive start failed", "profile", key, "tab_id", tabID, "error", aerr)
 			}

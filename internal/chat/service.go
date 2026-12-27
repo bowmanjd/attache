@@ -123,13 +123,14 @@ func NewService(cfg *config.Config, st *store.Store, mgr *agent.Manager, hub *ev
 		ownerExtCache: make(map[string][]agent.AvailableModel),
 	}
 	svc.models = models.NewManager(cfg.Models, models.Options{
-		Hub:                 hub,
-		PiBaseURL:           cfg.Pi.BaseURL,
-		PiAPIKey:            cfg.Pi.APIKey,
-		PiModel:             cfg.Pi.Model,
-		PiProvider:          cfg.Pi.Provider,
-		VoiceBusyCooldown:   cfg.Voice.BusyCooldown.Duration,
-		ActiveConversations: svc.hasActiveConversations,
+		Hub:                          hub,
+		AgentBaseURL:                 cfg.Pi.BaseURL,
+		AgentAPIKey:                  cfg.Pi.APIKey,
+		AgentModel:                   cfg.Pi.Model,
+		AgentProvider:                cfg.Pi.Provider,
+		VoiceBusyCooldown:            cfg.Voice.BusyCooldown.Duration,
+		ActiveConversations:          svc.hasActiveConversations,
+		ActiveConversationsExcluding: svc.hasActiveConversationsExcluding,
 	})
 	if hub != nil && st != nil {
 		hub.SetParticipantsLookup(func(conversationID string) []string {
@@ -781,7 +782,7 @@ func (s *Service) NotifyBrowserHelpRequest(ctx context.Context, conversationID, 
 		convCopy := conv
 		msgCopy := msg
 		s.dispatchPush(func(pctx context.Context) {
-			s.push.NotifyBrowserHelpRequest(pctx, convCopy, msgCopy)
+			s.push.DeliverBrowserHelpRequest(pctx, convCopy, msgCopy)
 		})
 	}
 	return msg, nil

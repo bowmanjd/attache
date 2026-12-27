@@ -385,6 +385,22 @@ func (c *camofoxClient) Screenshot(ctx context.Context, prof config.BrowserProfi
 	return data, mimeType, nil
 }
 
+// BringSessionFront raises the browser window for prof.UserID before tab activation.
+// Older Camofox servers without /sessions/:userId/front return 404/405/501, which are ignored.
+func (c *camofoxClient) BringSessionFront(ctx context.Context, prof config.BrowserProfileConfig) error {
+	err := c.doJSON(ctx, prof, http.MethodPost, "/sessions/"+url.PathEscape(prof.UserID)+"/front", nil, nil)
+	if err != nil {
+		var httpErr *CamofoxHTTPError
+		if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusNotFound ||
+			httpErr.StatusCode == http.StatusMethodNotAllowed ||
+			httpErr.StatusCode == http.StatusNotImplemented) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
 // ActivateTab brings tabID to the front in Camofox v1.19.0 and refreshes tab activity.
 func (c *camofoxClient) ActivateTab(ctx context.Context, prof config.BrowserProfileConfig, tabID string) error {
 	body := map[string]any{

@@ -161,9 +161,10 @@ func setupBrowserWebEnv(t *testing.T, withBrowser bool) (*httptest.Server, *chat
 	if withBrowser {
 		cfg.Browser.Profiles = map[string]config.BrowserProfileConfig{
 			"alice": {
-				RestURL:   "http://127.0.0.1:9401",
-				VNCSocket: "/tmp/alice.sock",
-				UserID:    "uid-alice",
+				RestURL:     "http://127.0.0.1:9401",
+				VNCSocket:   "/tmp/alice.sock",
+				VNCPassword: "secret-vnc-password",
+				UserID:      "uid-alice",
 			},
 			"bob": {
 				RestURL:   "http://127.0.0.1:9402",
@@ -430,5 +431,105 @@ func TestStandaloneBrowserPageAndStaticAssets(t *testing.T) {
 		if ar.StatusCode != http.StatusOK || len(body) == 0 {
 			t.Fatalf("GET %s status=%d len=%d, want 200 non-empty", asset, ar.StatusCode, len(body))
 		}
+	}
+}
+
+func TestBrowserUIDriveHandBackAndVNCPassword(t *testing.T) {
+	srv, chatSvc, browserSvc, _ := setupBrowserWebEnv(t, true)
+
+	conv, err := chatSvc.CreateConversation(context.Background(), "alice", "Portal Sign-in", "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Authorized Member sees data-vnc-password on /c/{id} and /browser?profile=alice,
+	// and does not see it on profiles without a VNC password (household).
+	convResp, err := http.Get(srv.URL + "/c/" + conv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(readBody(t, convResp), `data-vnc-password="secret-vnc-password"`) {
+		t.Fatalf("expected /c/%s to render data-vnc-password for authorized profile", conv.ID)
+	}
+
+	browserAliceResp, err := http.Get(srv.URL + "/browser?profile=alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(readBody(t, browserAliceResp), `data-vnc-password="secret-vnc-password"`) {
+		t.Fatalf("expected /browser?profile=alice to render data-vnc-password")
+	}
+
+	browserHouseResp, err := http.Get(srv.URL + "/browser?profile=household")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(readBody(t, browserHouseResp), "data-vnc-password") {
+		t.Fatalf("expected /browser?profile=household to omit data-vnc-password when empty")
+	}
+
+	// 2. POST /ui/browser/alice/drive succeeds and returns rendered browser_status_controls partial.
+	driveResp, err := http.Post(
+		srv.URL+"/ui/browser/alice/drive",
+		"application/json",
+		strings.NewReader(`{"conversation_id":"`+conv.ID+`"}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	driveHTML := readBody(t, driveResp)
+	if driveResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /ui/browser/alice/drive status = %d, want 200 (body=%s)", driveResp.StatusCode, driveHTML)
+	}
+	if !strings.Contains(driveHTML, `id="browser-status-controls"`) || !strings.Contains(driveHTML, "Hand back to Atty") || !strings.Contains(driveHTML, `data-self-driving="true"`) {
+		t.Fatalf("unexpected drive partial HTML:\n%s", driveHTML)
+	}
+
+	// 3. POST /ui/browser/alice/hand-back succeeds and returns idle browser_status_controls partial.
+	hbResp, err := http.Post(
+		srv.URL+"/ui/browser/alice/hand-back",
+		"application/json",
+		strings.NewReader(`{"conversation_id":"`+conv.ID+`","note":"Signed in"}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hbHTML := readBody(t, hbResp)
+	if hbResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /ui/browser/alice/hand-back status = %d, want 200 (body=%s)", hbResp.StatusCode, hbHTML)
+	}
+	if !strings.Contains(hbHTML, `id="browser-status-controls"`) || !strings.Contains(hbHTML, "Drive the browser") || !strings.Contains(hbHTML, `data-self-driving="false"`) {
+		t.Fatalf("unexpected hand-back partial HTML:\n%s", hbHTML)
+	}
+
+	// 4. Unauthorized profile returns 403, unknown profile returns 404, conflicting driver returns 409.
+	forbResp, err := http.Post(srv.URL+"/ui/browser/bob/drive", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbResp.Body.Close()
+	if forbResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /ui/browser/bob/drive status = %d, want 403", forbResp.StatusCode)
+	}
+
+	notFoundResp, err := http.Post(srv.URL+"/ui/browser/unknown/drive", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	notFoundResp.Body.Close()
+	if notFoundResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("POST /ui/browser/unknown/drive status = %d, want 404", notFoundResp.StatusCode)
+	}
+
+	if _, err := browserSvc.StartDriving(context.Background(), "household", "bob", ""); err != nil {
+		t.Fatalf("bob StartDriving household: %v", err)
+	}
+	conflictResp, err := http.Post(srv.URL+"/ui/browser/household/drive", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflictBody := readBody(t, conflictResp)
+	if conflictResp.StatusCode != http.StatusConflict || !strings.Contains(conflictBody, "bob") {
+		t.Fatalf("POST /ui/browser/household/drive conflict = %d (%s), want 409 naming bob", conflictResp.StatusCode, conflictBody)
 	}
 }

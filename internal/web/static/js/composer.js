@@ -60,7 +60,7 @@ class AttacheComposer extends HTMLElement {
       if (e.target?.closest?.("form[data-clear-composer]") && status >= 200 && status < 400 && !body.includes('role="alert"')) {
         this.input.value = "";
         this.clearAttachments();
-        this.hideMenu();
+        this.hideMenus();
       }
     });
   }

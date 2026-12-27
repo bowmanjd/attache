@@ -42,7 +42,7 @@ interface SwitchModelResponse {
 	provider?: string;
 	model_id?: string;
 	thinking_level?: string;
-	pi_thinking_level?: string;
+	agent_thinking_level?: string;
 	apply_in_agent?: boolean;
 	delayed?: boolean;
 	delay_ms?: number;
@@ -85,6 +85,7 @@ async function fetchBootstrap(signal?: AbortSignal): Promise<BootstrapPayload | 
 
 export default async function (pi: ExtensionAPI) {
 	let smartProxyConfigured = false;
+	let sharedModelAlias = "";
 	let sharedProvider = "";
 	let sharedModelId = "smart";
 	let sharedSupportsImages = true;
@@ -93,6 +94,9 @@ export default async function (pi: ExtensionAPI) {
 		if (!boot) return;
 		if (typeof boot.smart_proxy_configured === "boolean") {
 			smartProxyConfigured = boot.smart_proxy_configured;
+		}
+		if (boot.shared_model_alias) {
+			sharedModelAlias = boot.shared_model_alias;
 		}
 		if (boot.shared_provider) {
 			sharedProvider = boot.shared_provider;
@@ -105,12 +109,9 @@ export default async function (pi: ExtensionAPI) {
 		}
 	};
 
-	// Async startup fetch completes before session_start so Member models.json overrides compose cleanly on top.
-	const initialBootstrap = await fetchBootstrap();
-	applyBootstrapState(initialBootstrap);
-
-	if (initialBootstrap?.providers) {
-		for (const prov of initialBootstrap.providers) {
+	const registerProviders = (boot: BootstrapPayload | null) => {
+		if (!boot?.providers) return;
+		for (const prov of boot.providers) {
 			if (!prov.id) continue;
 			const cfg: Record<string, unknown> = {};
 			if (prov.name) cfg.name = prov.name;
@@ -143,7 +144,12 @@ export default async function (pi: ExtensionAPI) {
 			}
 			pi.registerProvider(prov.id, cfg as Parameters<ExtensionAPI["registerProvider"]>[1]);
 		}
-	}
+	};
+
+	// Async startup fetch completes before session_start so Member models.json overrides compose cleanly on top.
+	const initialBootstrap = await fetchBootstrap();
+	applyBootstrapState(initialBootstrap);
+	registerProviders(initialBootstrap);
 
 	pi.registerTool({
 		name: "switch_model",
@@ -253,8 +259,8 @@ export default async function (pi: ExtensionAPI) {
 							}
 						}
 					}
-					if (data.pi_thinking_level) {
-						pi.setThinkingLevel(data.pi_thinking_level as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
+					if (data.agent_thinking_level) {
+						pi.setThinkingLevel(data.agent_thinking_level as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
 					}
 				}
 
@@ -312,8 +318,20 @@ export default async function (pi: ExtensionAPI) {
 
 		let supportsImages = true;
 		if (usingSharedAlias) {
+			const prevAlias = sharedModelAlias;
 			const fresh = await fetchBootstrap(ctx.signal);
 			applyBootstrapState(fresh);
+			if (fresh && fresh.shared_model_alias && fresh.shared_model_alias !== prevAlias) {
+				registerProviders(fresh);
+				const targetProvider = fresh.shared_provider || sharedProvider || activeModel?.provider || "";
+				const targetModelId = fresh.shared_model_id || sharedModelId || "smart";
+				if (targetProvider && targetModelId && ctx?.modelRegistry) {
+					const updated = ctx.modelRegistry.find(targetProvider, targetModelId);
+					if (updated) {
+						await pi.setModel(updated);
+					}
+				}
+			}
 			supportsImages = sharedSupportsImages;
 		} else if (activeModel && Array.isArray(activeModel.input)) {
 			supportsImages = activeModel.input.includes("image");

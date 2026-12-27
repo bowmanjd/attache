@@ -272,9 +272,18 @@ func (s *Service) NotifyBrowserHelpRequest(ctx context.Context, conv store.Conve
 	if s == nil {
 		return
 	}
-	s.mu.Lock()
-	s.suppressNextAnswer[conv.ID] = true
-	s.mu.Unlock()
+	s.MarkBrowserHelpTurn(conv.ID)
+	s.DeliverBrowserHelpRequest(ctx, conv, msg)
+}
+
+// DeliverBrowserHelpRequest delivers the browser-help push notification without
+// modifying turn answer-suppression state. Callers dispatching asynchronously
+// must call MarkBrowserHelpTurn synchronously beforehand so fast turn completion
+// does not race with suppression.
+func (s *Service) DeliverBrowserHelpRequest(ctx context.Context, conv store.Conversation, msg store.Message) {
+	if s == nil {
+		return
+	}
 
 	var recipients []string
 	if isVoiceOrigin(conv.Origin) {

@@ -98,7 +98,7 @@ func TestCheckPathEnforcesHiddenReadOnlyWritableAndSymlinks(t *testing.T) {
 		target    string
 		wantAllow bool
 	}{
-		// Allowed reads: family data, conversation JSONL, non-secret models.json.
+		// Allowed reads: family data, conversation session files, non-secret models.json.
 		{"read writable family note", jail.ModeRead, writableDir, "notes.md", true},
 		{"read read-only family archive", jail.ModeRead, dataDir, filepath.Join("alice", "imported", "archive.txt"), true},
 		{"read conversation jsonl", jail.ModeRead, dataDir, filepath.Join(sessionsDir, "conv1.jsonl"), true},
@@ -452,5 +452,85 @@ echo "ENV_CAMOFOX=${CAMOFOX_ACCESS_KEY:-}"
 	time.Sleep(150 * time.Millisecond)
 	if pgrepOut, err := exec.Command("pgrep", "-f", marker).CombinedOutput(); err == nil && len(bytes.TrimSpace(pgrepOut)) > 0 {
 		t.Errorf("background job %q survived jail-shell exit: %s", marker, string(pgrepOut))
+	}
+}
+
+func TestPolicyExpandsMembersFromCredentialsDirectoryRoster(t *testing.T) {
+	root := t.TempDir()
+	credDir := filepath.Join(root, "creds")
+	stateDir := filepath.Join(root, "state")
+	dataDir := filepath.Join(root, "family-data")
+
+	for _, d := range []string{
+		credDir,
+		filepath.Join(dataDir, "alice", "home", "documents"),
+		filepath.Join(dataDir, "bob", "home", "documents"),
+		filepath.Join(dataDir, "alice", "private"),
+		filepath.Join(dataDir, "bob", "private"),
+		filepath.Join(stateDir, "members", "alice", "pi-agent"),
+		filepath.Join(stateDir, "members", "bob", "pi-agent"),
+	} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	rosterPath := filepath.Join(credDir, "members.json")
+	writeTestFile(t, rosterPath, `{
+		"members": [
+			{"name": "alice", "oidc_username": "alice@example.test"},
+			{"name": "bob", "oidc_username": "bob@example.test"}
+		]
+	}`)
+	writeTestFile(t, filepath.Join(stateDir, "members", "alice", "pi-agent", "auth.json"), `{"k":"a"}`)
+	writeTestFile(t, filepath.Join(stateDir, "members", "bob", "pi-agent", "auth.json"), `{"k":"b"}`)
+	writeTestFile(t, filepath.Join(dataDir, "alice", "private", "secret.txt"), "alice-secret")
+	writeTestFile(t, filepath.Join(dataDir, "bob", "private", "secret.txt"), "bob-secret")
+
+	t.Setenv("CREDENTIALS_DIRECTORY", credDir)
+
+	cfg := config.Default()
+	cfg.StateDir = stateDir
+	// Intentionally leave cfg.Members.Names and cfg.Members.File empty so Member names
+	// come exclusively from $CREDENTIALS_DIRECTORY/members.json.
+	cfg.Members.Names = nil
+	cfg.Members.File = ""
+	cfg.Members.AgentDirTemplate = filepath.Join(stateDir, "members", "{member}", "pi-agent")
+	cfg.Sandbox.WritablePaths = []string{
+		filepath.Join(dataDir, "{member}", "home", "documents"),
+	}
+	cfg.Sandbox.HiddenPaths = []string{
+		filepath.Join(dataDir, "{member}", "private"),
+	}
+
+	policy := jail.PolicyFromConfig(cfg, "")
+
+	for _, member := range []string{"alice", "bob"} {
+		docFile := filepath.Join(dataDir, member, "home", "documents", "note.md")
+		if err := policy.CheckPath(jail.ModeWrite, root, docFile); err != nil {
+			t.Errorf("expected writable path for %s (%s) to allow write, got: %v", member, docFile, err)
+		}
+		privFile := filepath.Join(dataDir, member, "private", "secret.txt")
+		if err := policy.CheckPath(jail.ModeRead, root, privFile); err == nil {
+			t.Errorf("expected hidden path for %s (%s) to deny read", member, privFile)
+		}
+		authFile := filepath.Join(stateDir, "members", member, "pi-agent", "auth.json")
+		if err := policy.CheckPath(jail.ModeRead, root, authFile); err == nil {
+			t.Errorf("expected auth.json for %s (%s) to deny read", member, authFile)
+		}
+	}
+
+	if err := policy.CheckPath(jail.ModeRead, root, rosterPath); err == nil {
+		t.Errorf("expected resolved members file %s to deny read", rosterPath)
+	}
+	var foundRosterInHiddenFiles bool
+	for _, hf := range policy.HiddenFiles {
+		if hf == rosterPath {
+			foundRosterInHiddenFiles = true
+			break
+		}
+	}
+	if !foundRosterInHiddenFiles {
+		t.Errorf("expected %s in policy.HiddenFiles, got %v", rosterPath, policy.HiddenFiles)
 	}
 }

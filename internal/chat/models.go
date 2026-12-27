@@ -45,19 +45,19 @@ type AgentSwitchModelRequest struct {
 }
 
 type AgentSwitchModelResponse struct {
-	Kind            string `json:"kind"`
-	Model           string `json:"model"`
-	DisplayName     string `json:"display_name"`
-	Provider        string `json:"provider,omitempty"`
-	ModelID         string `json:"model_id,omitempty"`
-	ThinkingLevel   string `json:"thinking_level,omitempty"`
-	PiThinkingLevel string `json:"pi_thinking_level,omitempty"`
-	ApplyInAgent    bool   `json:"apply_in_agent"`
-	Delayed         bool   `json:"delayed,omitempty"`
-	DelayMS         int64  `json:"delay_ms,omitempty"`
-	Switching       bool   `json:"switching,omitempty"`
-	SupportsImages  bool   `json:"supports_images"`
-	Message         string `json:"message"`
+	Kind               string `json:"kind"`
+	Model              string `json:"model"`
+	DisplayName        string `json:"display_name"`
+	Provider           string `json:"provider,omitempty"`
+	ModelID            string `json:"model_id,omitempty"`
+	ThinkingLevel      string `json:"thinking_level,omitempty"`
+	AgentThinkingLevel string `json:"agent_thinking_level,omitempty"`
+	ApplyInAgent       bool   `json:"apply_in_agent"`
+	Delayed            bool   `json:"delayed,omitempty"`
+	DelayMS            int64  `json:"delay_ms,omitempty"`
+	Switching          bool   `json:"switching,omitempty"`
+	SupportsImages     bool   `json:"supports_images"`
+	Message            string `json:"message"`
 }
 
 func (s *Service) ModelsManager() *models.Manager {
@@ -71,6 +71,7 @@ func (s *Service) SetModelsManager(m *models.Manager) {
 	s.models = m
 	if s.models != nil {
 		s.models.SetActiveConversationsFunc(s.hasActiveConversations)
+		s.models.SetActiveConversationsExcludingFunc(s.hasActiveConversationsExcluding)
 	}
 }
 
@@ -82,6 +83,10 @@ func (s *Service) RecordVoiceActivity(at time.Time) {
 
 func (s *Service) hasActiveConversations() bool {
 	return s.agent != nil && s.agent.HasActiveTurns()
+}
+
+func (s *Service) hasActiveConversationsExcluding(excludeConvID string) bool {
+	return s.agent != nil && s.agent.HasActiveTurnsExcluding(excludeConvID)
 }
 
 func (s *Service) ModelsState(ctx context.Context, memberID, conversationID string) (ModelsState, error) {
@@ -506,16 +511,16 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 		if err == nil {
 			s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, updated.Participants, updated)
 		}
-		piThink := models.MapThinkingLevel(active, thinking)
+		agentThink := models.MapThinkingLevel(active, thinking)
 		return AgentSwitchModelResponse{
-			Kind:            active.Kind,
-			Model:           active.Alias,
-			DisplayName:     active.DisplayName,
-			ThinkingLevel:   thinking,
-			PiThinkingLevel: piThink,
-			ApplyInAgent:    true,
-			SupportsImages:  active.SupportsImages,
-			Message:         fmt.Sprintf("Thinking level set to %s.", thinking),
+			Kind:               active.Kind,
+			Model:              active.Alias,
+			DisplayName:        active.DisplayName,
+			ThinkingLevel:      thinking,
+			AgentThinkingLevel: agentThink,
+			ApplyInAgent:       true,
+			SupportsImages:     active.SupportsImages,
+			Message:            fmt.Sprintf("Thinking level set to %s.", thinking),
 		}, nil
 	}
 
@@ -529,22 +534,22 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 		if err == nil {
 			s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, updated.Participants, updated)
 		}
-		var piThink string
+		var agentThink string
 		if thinking != "" {
 			active := s.resolveActiveModelForConversation(ctx, updated, extModels)
-			piThink = models.MapThinkingLevel(active, thinking)
+			agentThink = models.MapThinkingLevel(active, thinking)
 		}
 		return AgentSwitchModelResponse{
-			Kind:            "shared",
-			Model:           st.SharedModel,
-			DisplayName:     st.SharedModelDisplayName,
-			Provider:        boot.SharedProvider,
-			ModelID:         boot.SharedModelID,
-			ThinkingLevel:   thinking,
-			PiThinkingLevel: piThink,
-			ApplyInAgent:    conv.ModelOverride != nil || piThink != "",
-			SupportsImages:  st.SupportsImages,
-			Message:         fmt.Sprintf("Conversation now follows the Shared Model (%s).", st.SharedModelDisplayName),
+			Kind:               "shared",
+			Model:              st.SharedModel,
+			DisplayName:        st.SharedModelDisplayName,
+			Provider:           boot.SharedProvider,
+			ModelID:            boot.SharedModelID,
+			ThinkingLevel:      thinking,
+			AgentThinkingLevel: agentThink,
+			ApplyInAgent:       conv.ModelOverride != nil || agentThink != "",
+			SupportsImages:     st.SupportsImages,
+			Message:            fmt.Sprintf("Conversation now follows the Shared Model (%s).", st.SharedModelDisplayName),
 		}, nil
 	}
 
@@ -557,9 +562,9 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 		return AgentSwitchModelResponse{}, fmt.Errorf("%w: %s", models.ErrUnknownModel, modelRef)
 	}
 
-	var piThink string
+	var agentThink string
 	if thinking != "" {
-		piThink = models.MapThinkingLevel(resolved, thinking)
+		agentThink = models.MapThinkingLevel(resolved, thinking)
 	}
 
 	if resolved.Kind == "shared" && s.models.HasSmartProxy() {
@@ -572,7 +577,7 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 			if delay <= 0 {
 				delay = 3 * time.Second
 			}
-			if _, err := s.models.ScheduleDelayedSharedSwitch(ctx, delay, resolved.Alias, req.Force); err != nil {
+			if _, err := s.models.ScheduleDelayedSharedSwitchForConversation(ctx, conv.ID, delay, resolved.Alias, req.Force); err != nil {
 				return AgentSwitchModelResponse{}, err
 			}
 			_ = s.store.UpdateConversationModel(ctx, conv.ID, nil, true, thinking)
@@ -580,23 +585,23 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 				s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, updated.Participants, updated)
 			}
 			return AgentSwitchModelResponse{
-				Kind:            "shared",
-				Model:           resolved.Alias,
-				DisplayName:     resolved.DisplayName,
-				Provider:        boot.SharedProvider,
-				ModelID:         boot.SharedModelID,
-				ThinkingLevel:   thinking,
-				PiThinkingLevel: piThink,
-				ApplyInAgent:    wasOverridden || piThink != "",
-				Delayed:         true,
-				DelayMS:         delay.Milliseconds(),
-				Switching:       true,
-				SupportsImages:  resolved.SupportsImages,
-				Message:         fmt.Sprintf("Switching the Shared Model to %s shortly.", resolved.DisplayName),
+				Kind:               "shared",
+				Model:              resolved.Alias,
+				DisplayName:        resolved.DisplayName,
+				Provider:           boot.SharedProvider,
+				ModelID:            boot.SharedModelID,
+				ThinkingLevel:      thinking,
+				AgentThinkingLevel: agentThink,
+				ApplyInAgent:       wasOverridden || agentThink != "",
+				Delayed:            true,
+				DelayMS:            delay.Milliseconds(),
+				Switching:          true,
+				SupportsImages:     resolved.SupportsImages,
+				Message:            fmt.Sprintf("Switching the Shared Model to %s shortly.", resolved.DisplayName),
 			}, nil
 		}
 
-		newState, err := s.models.SwitchSharedModel(ctx, resolved.Alias, req.Force)
+		newState, err := s.models.SwitchSharedModelForConversation(ctx, conv.ID, resolved.Alias, req.Force)
 		if err != nil {
 			return AgentSwitchModelResponse{}, err
 		}
@@ -609,21 +614,21 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 			msg = fmt.Sprintf("Loading Shared Model %s now.", resolved.DisplayName)
 		}
 		return AgentSwitchModelResponse{
-			Kind:            "shared",
-			Model:           resolved.Alias,
-			DisplayName:     resolved.DisplayName,
-			Provider:        boot.SharedProvider,
-			ModelID:         boot.SharedModelID,
-			ThinkingLevel:   thinking,
-			PiThinkingLevel: piThink,
-			ApplyInAgent:    wasOverridden || piThink != "",
-			Switching:       newState.Switching,
-			SupportsImages:  resolved.SupportsImages,
-			Message:         msg,
+			Kind:               "shared",
+			Model:              resolved.Alias,
+			DisplayName:        resolved.DisplayName,
+			Provider:           boot.SharedProvider,
+			ModelID:            boot.SharedModelID,
+			ThinkingLevel:      thinking,
+			AgentThinkingLevel: agentThink,
+			ApplyInAgent:       wasOverridden || agentThink != "",
+			Switching:          newState.Switching,
+			SupportsImages:     resolved.SupportsImages,
+			Message:            msg,
 		}, nil
 	}
 
-	// Per-Conversation or Member extension model: persist override and instruct extension to call pi.setModel.
+	// Per-Conversation or Member extension model: persist override and instruct extension to update the active model.
 	overrideVal := resolved.Alias
 	if err := s.store.UpdateConversationModel(ctx, conv.ID, &overrideVal, true, thinking); err != nil {
 		return AgentSwitchModelResponse{}, err
@@ -632,16 +637,16 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 		s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, updated.Participants, updated)
 	}
 	return AgentSwitchModelResponse{
-		Kind:            resolved.Kind,
-		Model:           resolved.Alias,
-		DisplayName:     resolved.DisplayName,
-		Provider:        resolved.Provider,
-		ModelID:         resolved.ModelID,
-		ThinkingLevel:   thinking,
-		PiThinkingLevel: piThink,
-		ApplyInAgent:    true,
-		SupportsImages:  resolved.SupportsImages,
-		Message:         fmt.Sprintf("Switched this Conversation to %s.", resolved.DisplayName),
+		Kind:               resolved.Kind,
+		Model:              resolved.Alias,
+		DisplayName:        resolved.DisplayName,
+		Provider:           resolved.Provider,
+		ModelID:            resolved.ModelID,
+		ThinkingLevel:      thinking,
+		AgentThinkingLevel: agentThink,
+		ApplyInAgent:       true,
+		SupportsImages:     resolved.SupportsImages,
+		Message:            fmt.Sprintf("Switched this Conversation to %s.", resolved.DisplayName),
 	}, nil
 }
 

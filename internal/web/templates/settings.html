@@ -38,8 +38,6 @@
   <h2>Notifications</h2>
   <p>Enable Web Push notifications on each device you want notified. Attaché never prompts for notification permission automatically.</p>
 
-  <p class="notice" data-variant="warning" data-ios-install-hint hidden>To receive notifications on iPhone or iPad, add Attaché to your Home Screen first, then open Attaché from the Home Screen and enable notifications here.</p>
-
   {{if .PushError}}
   <p class="banner" data-variant="danger" role="alert">{{.PushError}}</p>
   {{end}}

@@ -355,7 +355,7 @@ func TestSearchPaginationArchiveAndHardDeleteCleanup(t *testing.T) {
 	reader := bufio.NewReader(sseResp.Body)
 	_ = readSSEFrame(t, reader) // connected
 
-	// Send two turns (4 messages total) to populate FTS5, JSONL, and Markdown transcript.
+	// Send two turns (4 messages total) to populate FTS5, session file, and Markdown transcript.
 	for _, body := range []string{
 		"How do I roast root parsnips for winter supper?",
 		"What temperature works best for carrots too?",
@@ -488,17 +488,17 @@ func TestSearchPaginationArchiveAndHardDeleteCleanup(t *testing.T) {
 		t.Fatalf("insert attachment row: %v", err)
 	}
 
-	// Capture pi JSONL session file path before hard Delete.
+	// Capture agent session file path before hard Delete.
 	dbConv, err := env.store.GetConversation(context.Background(), conv.ID)
 	if err != nil || dbConv.AgentFilePath == nil || *dbConv.AgentFilePath == "" {
 		t.Fatalf("expected non-empty AgentFilePath on dbConv, got %+v err=%v", dbConv, err)
 	}
-	jsonlPath := *dbConv.AgentFilePath
-	if _, err := os.Stat(jsonlPath); err != nil {
-		t.Fatalf("expected JSONL file at %s before delete: %v", jsonlPath, err)
+	sessionFilePath := *dbConv.AgentFilePath
+	if _, err := os.Stat(sessionFilePath); err != nil {
+		t.Fatalf("expected session file at %s before delete: %v", sessionFilePath, err)
 	}
 
-	// Hard Delete removes SQLite rows, pi JSONL file, attachment file, and Markdown transcript.
+	// Hard Delete removes SQLite rows, agent session file, attachment file, and Markdown transcript.
 	delReq, _ := http.NewRequest(http.MethodDelete, env.server.URL+"/api/v1/conversations/"+conv.ID, nil)
 	delResp, err := http.DefaultClient.Do(delReq)
 	if err != nil {
@@ -512,8 +512,8 @@ func TestSearchPaginationArchiveAndHardDeleteCleanup(t *testing.T) {
 	if env.agent.IsRunning(conv.ID) {
 		t.Fatal("agent process still running after hard Delete")
 	}
-	if _, err := os.Stat(jsonlPath); !os.IsNotExist(err) {
-		t.Fatalf("expected JSONL file %s deleted, stat err = %v", jsonlPath, err)
+	if _, err := os.Stat(sessionFilePath); !os.IsNotExist(err) {
+		t.Fatalf("expected session file %s deleted, stat err = %v", sessionFilePath, err)
 	}
 	if _, err := os.Stat(transcriptPath); !os.IsNotExist(err) {
 		t.Fatalf("expected transcript %s deleted, stat err = %v", transcriptPath, err)
@@ -568,7 +568,7 @@ func TestOnDemandToolStepsEndpointWithoutLiveAgent(t *testing.T) {
 		t.Fatal("missing assistant message ID from message_completed")
 	}
 
-	// Shut down the pi process so /steps proves on-demand disk JSONL reading without launching pi.
+	// Shut down the agent process so /steps proves on-demand disk session reading without launching a subprocess.
 	if _, err := env.agent.CloseConversation(context.Background(), conv.ID); err != nil {
 		t.Fatalf("CloseConversation: %v", err)
 	}
