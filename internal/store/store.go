@@ -1233,6 +1233,22 @@ func (s *Store) CountMessages(ctx context.Context, conversationID string) (int, 
 	return n, err
 }
 
+// CountDistinctSenders counts the identified people who have written in a Conversation.
+// Anonymous household speech has no sender ID and is not counted.
+func (s *Store) CountDistinctSenders(ctx context.Context, conversationID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM (
+			SELECT DISTINCT sender_kind, sender_id,
+			       CASE WHEN sender_kind = 'outside' THEN source_platform END,
+			       CASE WHEN sender_kind = 'outside' THEN source_external_user_id END
+			FROM messages
+			WHERE conversation_id = ?
+			  AND (sender_kind = 'outside' OR (sender_kind = 'member' AND COALESCE(sender_id, '') <> ''))
+		)`, conversationID).Scan(&n)
+	return n, err
+}
+
 func (s *Store) CountAssistantMessages(ctx context.Context, conversationID string) (int, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `

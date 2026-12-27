@@ -350,8 +350,9 @@ func TestWebMentionHighlightingUnreadBadgesAndLivePresence(t *testing.T) {
 
 	// Create group Conversation with Alice and Bob.
 	conv, err := env.chat.CreateConversationWithOptions(context.Background(), "alice", chat.CreateConversationOptions{
-		Title:        "Design Sync",
-		Participants: []string{"bob"},
+		Title:          "Design Sync",
+		Participants:   []string{"bob"},
+		GroupReplyMode: "mentions_only",
 	})
 	if err != nil {
 		t.Fatal(err)

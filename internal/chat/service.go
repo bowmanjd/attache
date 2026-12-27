@@ -1078,19 +1078,7 @@ func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv 
 		return SendMessageResult{}, fmt.Errorf("%w: trigger must be auto, always, or never", ErrInvalidInput)
 	}
 
-	isGroup := len(conv.Participants) >= 2
-	triggerImmediately := false
-	switch triggerMode {
-	case "never":
-		triggerImmediately = false
-	case "always":
-		triggerImmediately = true
-	default:
-		if !isGroup || isExplicitGroupTrigger(body) {
-			triggerImmediately = true
-		}
-	}
-
+	isShared := len(conv.Participants) >= 2
 	wasArchived := conv.ArchivedAt != nil
 	msg, err := s.store.CreateMessage(ctx, store.CreateMessageParams{
 		ConversationID:    conv.ID,
@@ -1138,13 +1126,30 @@ func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv 
 		}
 	}
 
+	triggerImmediately := false
+	switch triggerMode {
+	case "never":
+	case "always":
+		triggerImmediately = true
+	default:
+		triggerImmediately = !isShared || isExplicitGroupTrigger(body)
+		// Until a second person writes, a shared Conversation is one person talking to Atty.
+		if !triggerImmediately && conv.GroupReplyMode == "auto" {
+			senders, err := s.store.CountDistinctSenders(ctx, conv.ID)
+			if err != nil {
+				return SendMessageResult{}, err
+			}
+			triggerImmediately = senders < 2
+		}
+	}
+
 	if triggerImmediately {
-		if _, err := s.dispatchUnsentAndSend(ctx, conv, delivery, isGroup, true); err != nil {
+		if _, err := s.dispatchUnsentAndSend(ctx, conv, delivery, isShared, true); err != nil {
 			return SendMessageResult{}, err
 		}
 		msg.SentToAgent = true
 		s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
-		if isGroup {
+		if isShared {
 			convCopy := conv
 			msgCopy := msg
 			s.dispatchPush(func(pctx context.Context) {
@@ -1158,7 +1163,7 @@ func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv 
 	}
 
 	s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
-	if isGroup {
+	if isShared {
 		convCopy := conv
 		msgCopy := msg
 		s.dispatchPush(func(pctx context.Context) {
@@ -1166,7 +1171,7 @@ func (s *Service) persistAndDispatch(ctx context.Context, memberID string, conv 
 		})
 	}
 
-	if triggerMode != "never" && isGroup && conv.GroupReplyMode == "auto" && decisionEndpointURL(s.cfg.GroupDecision.URL) != "" {
+	if triggerMode != "never" && isShared && conv.GroupReplyMode == "auto" && decisionEndpointURL(s.cfg.GroupDecision.URL) != "" {
 		if s.IsStreaming(conv.ID) {
 			s.evaluateGroupMessageNow(conv.ID, memberID, msg.SenderDisplayName, msg.ID, delivery)
 		} else {

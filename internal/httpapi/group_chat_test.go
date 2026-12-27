@@ -616,6 +616,74 @@ func assertNoSSEEvent(t *testing.T, ch <-chan sseRecord, forbiddenEvent string, 
 	}
 }
 
+// postQuietly stores a message without asking Atty, which counts its author as a sender.
+func postQuietly(t *testing.T, env *groupTestEnv, member, convID, body string) {
+	t.Helper()
+	resp, raw := env.doJSON(t, member, http.MethodPost, "/api/v1/conversations/"+convID+"/messages", map[string]any{
+		"body":    body,
+		"trigger": "never",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("quiet post by %s: %d %s", member, resp.StatusCode, raw)
+	}
+}
+
+func TestSharedConversationRepliesUntilSecondPersonWrites(t *testing.T) {
+	// Without a decision model, Atty answers unaddressed messages only outside group chats.
+	env := newGroupTestEnv(t)
+	ctx := context.Background()
+
+	conv, err := env.chat.CreateVoiceConversation(ctx, "household", "voice_live", "kitchen", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(conv.Participants) < 2 {
+		t.Fatalf("household participants = %v, want the whole roster", conv.Participants)
+	}
+	if _, err := env.store.CreateMessage(ctx, store.CreateMessageParams{
+		ConversationID:    conv.ID,
+		SenderKind:        "member",
+		SenderDisplayName: "Household",
+		BodyMarkdown:      "What is a good soup?",
+		SentToAgent:       true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	send := func(member, body, want string) {
+		t.Helper()
+		resp, raw := env.doJSON(t, member, http.MethodPost, "/api/v1/conversations/"+conv.ID+"/messages", map[string]any{
+			"body": body,
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("send %q: %d %s", body, resp.StatusCode, raw)
+		}
+		var res chat.SendMessageResult
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatal(err)
+		}
+		if res.Action != want {
+			t.Fatalf("%s sending %q: action = %q, want %q", member, body, res.Action, want)
+		}
+	}
+
+	send("alice", "Thanks", "sent")
+	send("alice", "Hello?", "sent")
+	send("bob", "Soup sounds good", "stored")
+	send("alice", "I agree", "stored")
+	send("alice", "Atty, find a recipe", "sent")
+
+	solo, err := env.chat.CreateConversationWithOptions(ctx, "alice", chat.CreateConversationOptions{
+		Participants:   []string{"bob"},
+		GroupReplyMode: "mentions_only",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv = solo
+	send("alice", "Note to self", "stored")
+}
+
 func TestGroupChatImmediateTriggersAndMentionsOnly(t *testing.T) {
 	// No decision model URL configured -> silent mentions-only fallback.
 	env := newGroupTestEnv(t)
@@ -635,6 +703,8 @@ func TestGroupChatImmediateTriggersAndMentionsOnly(t *testing.T) {
 	if err := json.Unmarshal(raw, &conv); err != nil {
 		t.Fatal(err)
 	}
+
+	postQuietly(t, env, "bob", conv.ID, "Hello all")
 
 	// Quiet messages: plain message, @member mention, non-leading "Atty".
 	quietCases := []struct {
@@ -819,6 +889,8 @@ func TestGroupChatD12BEvaluatorDebounceThresholdsAndFallback(t *testing.T) {
 	if err := json.Unmarshal(raw, &conv); err != nil {
 		t.Fatal(err)
 	}
+
+	postQuietly(t, env, "bob", conv.ID, "Hello all")
 
 	// 1) Debounce batching + general threshold (0.85 < 0.9 stays quiet).
 	lock()
