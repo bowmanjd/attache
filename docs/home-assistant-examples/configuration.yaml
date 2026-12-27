@@ -48,3 +48,13 @@ rest_command:
     headers:
       Authorization: !secret attache_voice_auth
       X-Attache-Speaker: "{{ speaker | default('') }}"
+
+  attache_stop:
+    url: "http://127.0.0.1:8085/api/v1/voice/stop"
+    method: POST
+    timeout: 15
+    headers:
+      Authorization: !secret attache_voice_auth
+      Content-Type: application/json
+    payload: >-
+      {{ {"satellite_id": satellite_id | default("")} | tojson }}

@@ -113,6 +113,8 @@ func TestMaterializeVoiceExtension(t *testing.T) {
 		`"voice_live"`,
 		`return_to_home`,
 		`identify_speaker`,
+		`end_conversation`,
+		`/internal/agent/voice/end-conversation`,
 		`/internal/agent/voice/return-to-home`,
 		`/internal/agent/voice/identify-speaker`,
 		`pending_request`,

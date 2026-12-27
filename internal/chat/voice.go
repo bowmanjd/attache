@@ -227,6 +227,42 @@ func (s *Service) StopVoiceConversation(ctx context.Context, conversationID stri
 	return s.agent.Stop(ctx, conversationID)
 }
 
+// RecordVoiceStop saves a spoken stop phrase and the reply to it without sending
+// either to the agent, so the transcript shows why the exchange ended.
+func (s *Service) RecordVoiceStop(ctx context.Context, conversationID, phrase, reply string) error {
+	conv, err := s.store.GetConversation(ctx, conversationID)
+	if err != nil {
+		return err
+	}
+	said := store.CreateMessageParams{
+		ConversationID:    conv.ID,
+		SenderKind:        "member",
+		SenderDisplayName: "Household",
+		BodyMarkdown:      phrase,
+		SentToAgent:       true,
+	}
+	if conv.Owner != "household" {
+		said.SenderID = conv.Owner
+		said.SenderDisplayName = s.MemberDisplayName(conv.Owner)
+	}
+	answered := store.CreateMessageParams{
+		ConversationID:    conv.ID,
+		SenderKind:        "agent",
+		SenderDisplayName: "Atty",
+		BodyMarkdown:      reply,
+		SentToAgent:       true,
+	}
+	for _, params := range []store.CreateMessageParams{said, answered} {
+		msg, err := s.store.CreateMessage(ctx, params)
+		if err != nil {
+			return err
+		}
+		s.publishConvEvent(ctx, events.TypeMessageCreated, conv.ID, conv.Participants, msg)
+	}
+	s.syncTranscript(ctx, conv)
+	return nil
+}
+
 // DeleteVoiceConversation hard-deletes a stub voice Conversation using Attaché's
 // standard hard-delete path (process close, SQLite rows, attachments, session file, transcript).
 func (s *Service) DeleteVoiceConversation(ctx context.Context, conversationID string) error {

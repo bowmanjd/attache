@@ -62,3 +62,54 @@
                           entity_id: "{{ home_slot_select }}"
                         data:
                           option: "preferred"
+
+- id: attache_stop_from_satellite
+  alias: Stop Atty from the action button or stop word
+  description: >-
+    Cancels Atty's work when the action button is pressed at any time, or when the
+    button or the stop word ends one of Atty's turns.
+  mode: queued
+  triggers:
+    - id: button
+      trigger: state
+      entity_id: event.kitchen_voice_satellite_action_button
+      not_from: "unavailable"
+      not_to:
+        - "unavailable"
+        - "unknown"
+    - id: turn_stopped
+      trigger: event
+      event_type: esphome.techo5_voice
+      event_data:
+        ended: canceled
+        reason: stopped
+  conditions:
+    - condition: template
+      value_template: >-
+        {{ (trigger.id == 'button' and trigger.to_state.attributes.event_type == 'press')
+           or (trigger.id == 'turn_stopped'
+               and (trigger.event.data.slot | string == '2'
+                    or is_state('select.kitchen_voice_satellite_assistant', 'Attaché Pipeline'))) }}
+  actions:
+    - action: rest_command.attache_stop
+      data:
+        satellite_id: assist_satellite.kitchen_voice_satellite
+
+- id: attache_restore_follow_up_listening
+  alias: Restore follow-up listening on startup
+  description: Undoes attache_end_listening if Home Assistant restarted while it was running.
+  mode: single
+  triggers:
+    - trigger: homeassistant
+      event: start
+  actions:
+    - wait_template: "{{ states('number.kitchen_voice_satellite_assistant_2_follow_up_time') | is_number }}"
+      timeout: "00:05:00"
+      continue_on_timeout: false
+    - action: number.set_value
+      target:
+        entity_id:
+          - number.kitchen_voice_satellite_assistant_1_follow_up_time
+          - number.kitchen_voice_satellite_assistant_2_follow_up_time
+      data:
+        value: 6

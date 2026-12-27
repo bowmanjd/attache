@@ -75,7 +75,19 @@ Configure both assistant slots on each dual-wake-word satellite:
 
 ## 5. YAML Files and Exposed Scripts
 
-- `configuration.yaml`: adds four `rest_command` definitions targeting Attaché on loopback.
-- `scripts.yaml`: defines five `mode: parallel` scripts (`talk_to_atty`, `ask_agent`, `check_task`, `set_agent_model`, `agent_status`). Expose all five scripts to Assist so your House Voice Agent can call them as tools.
+- `configuration.yaml`: adds five `rest_command` definitions targeting Attaché on loopback.
+- `scripts.yaml`: defines five `mode: parallel` scripts (`talk_to_atty`, `ask_agent`, `check_task`, `set_agent_model`, `agent_status`). Expose all five scripts to Assist so your House Voice Agent can call them as tools. A sixth, `attache_end_listening`, is for Attaché itself: do not expose it, and list the follow-up time entities of each satellite in it.
 - `automations.yaml`: adds a `mode: parallel` automation that returns any satellite's Home Slot from `Attaché Pipeline` back to `preferred` after 30 seconds of idle time and on Home Assistant startup.
 - `house-voice-agent-prompt.md`: prompt rules to append to your House Voice Agent so it handles home control directly, switches slots on request, delegates background tasks cleanly, and asks for confirmation before interrupting a busy shared model.
+
+The two other automations support stopping Atty (section 6). Give them your own entity IDs.
+
+## 6. Stopping Atty
+
+Set `voice.end_listening_script` to `script.attache_end_listening` in Attaché's configuration. These then end an exchange:
+
+- The satellite's action button, at any time, or the stop word while Atty speaks. `attache_stop_from_satellite` calls `POST /api/v1/voice/stop`, which cancels running work without announcing it. It uses the `esphome.techo5_voice` event, so other satellite firmware needs a different trigger.
+- A spoken phrase from `voice-stop-phrases.md`, such as "stop" or "never mind". Attaché acts on these itself, without asking the model. Phrases such as "thanks" close the microphone but let running work finish.
+- The agent's `end_conversation` tool, for any other wording.
+
+A dropped request from Home Assistant still does not cancel anything, because Attaché cannot tell it from a network failure.

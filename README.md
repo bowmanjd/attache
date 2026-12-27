@@ -10,7 +10,7 @@ Attaché is a standalone Go gateway, HTTP and Server-Sent Events API, and server
 - Process-level secret boundary using `attache jail-shell` (`bubblewrap`) and `attache check-path`, plus six embedded TypeScript extensions (`attache-secret-guard`, `attache-models`, `attache-web-search`, `attache-home-assistant`, `attache-browser`, `attache-voice`).
 - Shared local model router coordination with busy detection, vision capability checks, and explicit confirmation before interrupting a busy model.
 - Group chat orchestration with a sender debounce window and an optional small evaluator model that decides when Atty should join.
-- Home Assistant voice integration offering both background delegation (`/api/v1/voice/*`) with serialized per-satellite announcements and live spoken conversation (`/v1/models`, `/v1/chat/completions`) with speaker handoff and home-slot return.
+- Home Assistant voice integration offering both background delegation (`/api/v1/voice/*`) with serialized per-satellite announcements and live spoken conversation (`/v1/models`, `/v1/chat/completions`) with speaker handoff, home-slot return, and spoken or button stops.
 - Browser Profile integration for Camofox instances with single-driver locking, an authenticated WebSocket-to-Unix-socket VNC bridge (`/ws/browser/{profile}`), an embedded noVNC panel, and a standalone `/browser` page.
 
 ## Quick Start (Local Development)

@@ -38,10 +38,13 @@ var definitions = []definition{
 	{name: "group-decision-context", vars: []string{"MemberList"}},
 	{name: "group-decision-question"},
 	{name: "voice-already-on-attache"},
+	{name: "voice-conversation-ended"},
 	{name: "voice-delegation-system", optional: true},
 	{name: "voice-live-system", optional: true},
 	{name: "voice-returned-home"},
 	{name: "voice-speaker-greeting", vars: []string{"MemberName"}},
+	{name: "voice-stop-phrases", optional: true},
+	{name: "voice-stopped"},
 	{name: "voice-to-web-notice", optional: true},
 	{name: "web-system", optional: true},
 }

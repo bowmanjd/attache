@@ -97,6 +97,42 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
+		name: "end_conversation",
+		label: "End Conversation",
+		description:
+			"Close the voice satellite's microphone after your next reply. Call it when the speaker is finished, wants you to stop, or was not talking to you. Then say a very short closing sentence that does not end in a question mark.",
+		parameters: Type.Object({}),
+		async execute(_toolCallId, _params, signal) {
+			try {
+				const res = await postInternalVoice("/internal/agent/voice/end-conversation", {}, signal);
+				if (!res.ok) {
+					const errMsg = res.data.error?.message || res.raw || `end_conversation failed (HTTP ${res.status})`;
+					return {
+						content: [{ type: "text" as const, text: errMsg }],
+						details: { error: true, status: res.status },
+						isError: true,
+					};
+				}
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: res.data.message || "The microphone will stay closed after this reply. Say a very short closing sentence that is not a question.",
+						},
+					],
+					details: res.data as Record<string, unknown>,
+				};
+			} catch (err) {
+				return {
+					content: [{ type: "text" as const, text: `end_conversation failed: ${err instanceof Error ? err.message : String(err)}` }],
+					details: { error: true },
+					isError: true,
+				};
+			}
+		},
+	});
+
+	pi.registerTool({
 		name: "identify_speaker",
 		label: "Identify Speaker",
 		description:

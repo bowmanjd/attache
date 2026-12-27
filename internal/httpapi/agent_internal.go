@@ -72,6 +72,7 @@ func (s *Server) registerInternalAgentRoutes(mux *http.ServeMux) {
 	s.RegisterAgentRoute(mux, "GET /internal/agent/bootstrap", s.handleAgentBootstrap)
 	s.RegisterAgentRoute(mux, "POST /internal/agent/switch-model", s.handleAgentSwitchModel)
 	s.RegisterAgentRoute(mux, "POST /internal/agent/voice/return-to-home", s.handleAgentVoiceReturnToHome)
+	s.RegisterAgentRoute(mux, "POST /internal/agent/voice/end-conversation", s.handleAgentVoiceEndConversation)
 	s.RegisterAgentRoute(mux, "POST /internal/agent/voice/identify-speaker", s.handleAgentVoiceIdentifySpeaker)
 }
 
@@ -123,6 +124,19 @@ func (s *Server) handleAgentVoiceReturnToHome(w http.ResponseWriter, r *http.Req
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAgentVoiceEndConversation(w http.ResponseWriter, r *http.Request) {
+	scope, ok := AgentScopeFromContext(r.Context())
+	if !ok {
+		WriteError(w, http.StatusUnauthorized, "unauthorized", "missing agent callback scope", nil)
+		return
+	}
+	if s.voice == nil {
+		WriteError(w, http.StatusServiceUnavailable, "voice_unavailable", "voice service is not enabled", nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.voice.EndConversation(scope))
 }
 
 func (s *Server) handleAgentVoiceIdentifySpeaker(w http.ResponseWriter, r *http.Request) {

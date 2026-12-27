@@ -112,6 +112,7 @@ func newLiveVoiceTestEnv(t *testing.T, spillTimeout time.Duration) *liveVoiceTes
 	cfg.HomeAssistant.URL = env.haSrv.URL
 	cfg.Voice.DefaultSatelliteID = "assist_satellite.kitchen_default"
 	cfg.Voice.AttachePipelineName = "Attaché Pipeline"
+	cfg.Voice.EndListeningScript = "script.end_listening"
 	if spillTimeout > 0 {
 		cfg.Voice.LiveSpillTimeout = config.Duration{Duration: spillTimeout}
 	}
@@ -828,7 +829,7 @@ func TestLiveVoiceReturnToHomeHomeSlotAndAttacheSlot(t *testing.T) {
 	if !sawDone2 {
 		t.Fatal("Attaché Slot return_to_home SSE missing [DONE]")
 	}
-	if !strings.Contains(strings.Join(chunks2, ""), "Attaché slot, so nothing changed") {
+	if !strings.Contains(strings.Join(chunks2, ""), "Attaché slot, so there is nothing to switch") {
 		t.Fatalf("unexpected Attaché Slot return_to_home text: %q", strings.Join(chunks2, ""))
 	}
 

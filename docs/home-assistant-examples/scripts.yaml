@@ -249,3 +249,42 @@ agent_status:
           {% endif %}
     - stop: ""
       response_variable: tool_out
+
+# Called by Attaché (voice.end_listening_script), not by a model: do not expose it to Assist.
+# Attaché calls it before a closing reply, and it keeps the microphone from reopening after that reply.
+attache_end_listening:
+  alias: Close Satellite Microphone After This Reply
+  description: Turns off follow-up listening until the current reply has ended.
+  mode: restart
+  fields:
+    satellite_id:
+      name: Satellite
+      selector:
+        entity:
+          domain: assist_satellite
+  variables:
+    satellite: "{{ satellite_id | default('') or 'assist_satellite.kitchen_voice_satellite' }}"
+    follow_up_numbers: >-
+      {{ {
+        'assist_satellite.kitchen_voice_satellite': [
+          'number.kitchen_voice_satellite_assistant_1_follow_up_time',
+          'number.kitchen_voice_satellite_assistant_2_follow_up_time'
+        ]
+      }.get(satellite, []) }}
+  sequence:
+    - condition: template
+      value_template: "{{ follow_up_numbers | count > 0 }}"
+    - action: number.set_value
+      target:
+        entity_id: "{{ follow_up_numbers }}"
+      data:
+        value: 0
+    - wait_template: "{{ is_state(satellite, 'idle') }}"
+      timeout: "00:01:00"
+      continue_on_timeout: true
+    - delay: "00:00:02"
+    - action: number.set_value
+      target:
+        entity_id: "{{ follow_up_numbers }}"
+      data:
+        value: 6

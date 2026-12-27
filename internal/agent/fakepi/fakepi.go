@@ -719,6 +719,24 @@ func (s *fakeState) runTurn(prompt string) {
 		return
 	}
 
+	if strings.Contains(prompt, "CALL_END_CONVERSATION") {
+		s.writeJSON(map[string]any{
+			"type": "message_start",
+			"message": map[string]any{
+				"role":       "assistant",
+				"stopReason": "pending",
+			},
+		})
+		resText, err := s.callInternalVoice("/internal/agent/voice/end-conversation", map[string]any{})
+		reply := resText
+		if err != nil {
+			reply = "end_conversation error: " + err.Error()
+		}
+		s.emitTextDelta(reply)
+		s.finishAssistant(reply, "stop", false)
+		return
+	}
+
 	if idx := strings.Index(prompt, "CALL_IDENTIFY_SPEAKER:"); idx >= 0 {
 		rawJSON := strings.TrimSpace(prompt[idx+len("CALL_IDENTIFY_SPEAKER:"):])
 		var payload map[string]any
@@ -812,6 +830,8 @@ func (s *fakeState) runTurn(prompt string) {
 	switch {
 	case strings.Contains(prompt, "ASK_WHO_IS_THIS"):
 		reply = "Who is this?"
+	case strings.Contains(prompt, "ASK_QUESTION"):
+		reply = "Shall I start?"
 	case strings.Contains(prompt, "REPORT_MEMBER"):
 		reply = fmt.Sprintf("Member %s heard: %s", os.Getenv("ATTACHE_MEMBER"), prompt)
 	case strings.Contains(prompt, "HUGE"):

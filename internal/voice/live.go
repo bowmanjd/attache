@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -412,6 +413,7 @@ type liveTurn struct {
 	chunks         []string
 	finished       bool
 	aborted        bool
+	stopped        bool
 	spilled        bool
 	errMessage     string
 	completedAt    time.Time
@@ -529,6 +531,10 @@ func (s *Service) StreamLiveChat(reqCtx context.Context, req LiveChatRequest, on
 		}
 	}
 
+	if outcome, handled := s.handleStopPhrase(haConvID, req.Meta.SatelliteID, userText, onChunk); handled {
+		return outcome, nil
+	}
+
 	// 2. Resolve or create the bound voice_live Conversation.
 	conv, satelliteID, err := s.resolveOrCreateLiveBinding(s.bgCtx, haConvID, speaker, req.Meta.SatelliteID)
 	if err != nil {
@@ -604,6 +610,16 @@ func (s *Service) StreamLiveChat(reqCtx context.Context, req LiveChatRequest, on
 		defer s.bgWG.Done()
 		s.runLiveTurn(turn, sub)
 	}()
+
+	// A stop that came while the agent process was starting had nothing to cancel yet.
+	turn.mu.Lock()
+	stoppedEarly := turn.stopped
+	turn.mu.Unlock()
+	if stoppedEarly {
+		if err := s.chat.StopVoiceConversation(s.bgCtx, conv.ID); err != nil {
+			slog.Warn("could not stop voice work", "conversation_id", conv.ID, "error", err)
+		}
+	}
 
 	return s.consumeLiveTurn(reqCtx, turn, 0, onChunk), nil
 }
@@ -922,6 +938,10 @@ func (s *Service) runLiveTurn(turn *liveTurn, sub *events.Subscription) {
 		}
 		if s.activeTurnsByConv[turn.conversationID] == turn {
 			delete(s.activeTurnsByConv, turn.conversationID)
+		}
+		if turn.stopped {
+			aborted = true
+			tail = nil
 		}
 		if !aborted {
 			s.recentTurns[turn.haConversationID] = turn

@@ -22,6 +22,7 @@ func (s *Server) registerVoiceRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/voice/tasks/{id}", wrap(http.HandlerFunc(s.handleVoiceGetTask)))
 	mux.Handle("POST /api/v1/voice/model", wrap(http.HandlerFunc(s.handleVoiceSetModel)))
 	mux.Handle("GET /api/v1/voice/status", wrap(http.HandlerFunc(s.handleVoiceStatus)))
+	mux.Handle("POST /api/v1/voice/stop", wrap(http.HandlerFunc(s.handleVoiceStop)))
 	mux.Handle("GET /v1/models", wrap(http.HandlerFunc(s.handleOpenAIModels)))
 	mux.Handle("POST /v1/chat/completions", wrap(http.HandlerFunc(s.handleOpenAIChatCompletions)))
 }
@@ -103,6 +104,18 @@ func (s *Server) handleVoiceSetModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleVoiceStop(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireVoiceService(w, r); !ok {
+		return
+	}
+	var req voice.StopRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.voice.StopLive(req))
 }
 
 func (s *Server) handleVoiceStatus(w http.ResponseWriter, r *http.Request) {

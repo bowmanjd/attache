@@ -192,15 +192,18 @@ type GroupDecisionConfig struct {
 }
 
 type VoiceConfig struct {
-	TokenEnv            string   `json:"token_env,omitempty"`
-	DefaultSatelliteID  string   `json:"default_satellite_id,omitempty"`
-	AttachePipelineName string   `json:"attache_pipeline_name,omitempty"`
-	ProxyURL            string   `json:"proxy_url,omitempty"`
-	ProxyTokenFile      string   `json:"proxy_token_file,omitempty"`
-	CABundleFile        string   `json:"ca_bundle_file,omitempty"`
-	ModelSwapDelay      Duration `json:"model_swap_delay,omitempty"`
-	LiveSpillTimeout    Duration `json:"live_spill_timeout,omitempty"`
-	BusyCooldown        Duration `json:"busy_cooldown,omitempty"`
+	TokenEnv            string `json:"token_env,omitempty"`
+	DefaultSatelliteID  string `json:"default_satellite_id,omitempty"`
+	AttachePipelineName string `json:"attache_pipeline_name,omitempty"`
+	// EndListeningScript is the Home Assistant script that keeps a satellite's
+	// microphone closed after the current reply. Empty means none is called.
+	EndListeningScript string   `json:"end_listening_script,omitempty"`
+	ProxyURL           string   `json:"proxy_url,omitempty"`
+	ProxyTokenFile     string   `json:"proxy_token_file,omitempty"`
+	CABundleFile       string   `json:"ca_bundle_file,omitempty"`
+	ModelSwapDelay     Duration `json:"model_swap_delay,omitempty"`
+	LiveSpillTimeout   Duration `json:"live_spill_timeout,omitempty"`
+	BusyCooldown       Duration `json:"busy_cooldown,omitempty"`
 }
 
 type BrowserConfig struct {
