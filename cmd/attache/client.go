@@ -20,6 +20,7 @@ import (
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/store"
+	"github.com/bowmanjd/attache/internal/thinking"
 )
 
 type apiClient struct {
@@ -207,7 +208,7 @@ func runModel(args []string, stdout, stderr io.Writer) error {
 	tokenFlag := fs.String("token", "", "Attaché API token (default: ATTACHE_TOKEN)")
 	convID := fs.String("c", "", "Conversation ID (updates per-Conversation model instead of Shared Model)")
 	convIDLong := fs.String("conversation", "", "Conversation ID (alias for -c)")
-	thinking := fs.String("thinking", "", "thinking level for Conversation: quick, normal, deep, off")
+	thinking := fs.String("thinking", "", "thinking level for Conversation: "+strings.Join(thinking.Levels, ", "))
 	force := fs.Bool("force", false, "force Shared Model switch even if busy")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {

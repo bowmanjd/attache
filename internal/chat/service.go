@@ -22,6 +22,7 @@ import (
 	"github.com/bowmanjd/attache/internal/models"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
+	"github.com/bowmanjd/attache/internal/thinking"
 	"github.com/bowmanjd/attache/internal/transcript"
 )
 
@@ -1012,18 +1013,15 @@ func (s *Service) handleSlashCommand(ctx context.Context, memberID string, conv 
 }
 
 func (s *Service) describeActiveModel(ctx context.Context, conv store.Conversation) string {
-	thinking := conv.ThinkingLevel
-	if thinking == "" {
-		thinking = "normal"
-	}
+	level := thinking.Normalize(conv.ThinkingLevel)
 	if s.models != nil {
 		if st, err := s.models.Status(ctx); err == nil {
 			s.populateConversationModelFields(&st, conv)
 			if conv.ModelOverride != nil && strings.TrimSpace(*conv.ModelOverride) != "" {
-				return fmt.Sprintf("Active model for this Conversation: %s (thinking: %s)", st.ConversationModelDisplayName, thinking)
+				return fmt.Sprintf("Active model for this Conversation: %s (thinking: %s)", st.ConversationModelDisplayName, level)
 			}
 			if st.SharedModelDisplayName != "" {
-				return fmt.Sprintf("Active Shared Model: %s (thinking: %s)", st.SharedModelDisplayName, thinking)
+				return fmt.Sprintf("Active Shared Model: %s (thinking: %s)", st.SharedModelDisplayName, level)
 			}
 		}
 	}

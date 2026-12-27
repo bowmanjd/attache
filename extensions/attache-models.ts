@@ -161,8 +161,8 @@ export default async function (pi: ExtensionAPI) {
 				description: "Model alias, display name, spoken synonym, or 'shared' to follow the household Shared Model.",
 			}),
 			thinking: Type.Optional(
-				Type.Union([Type.Literal("quick"), Type.Literal("normal"), Type.Literal("deep"), Type.Literal("off")], {
-					description: "Optional thinking level: quick, normal, deep, or off.",
+				Type.Union(["off", "minimal", "low", "medium", "high", "xhigh", "max"].map((level) => Type.Literal(level)), {
+					description: "Optional thinking level. Most thinking models support off, low, medium, and high.",
 				}),
 			),
 			force: Type.Optional(

@@ -54,6 +54,18 @@ func TestLoadAppliesDefaultsAndExpandsMemberPaths(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsUnknownThinkingLevel(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "attache.json")
+	raw := `{"models": {"catalog": [{"alias": "big", "thinking_map": {"deep": "high"}}]}}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := config.Load(cfgPath)
+	if err == nil || !strings.Contains(err.Error(), `"deep"`) || !strings.Contains(err.Error(), `"big"`) {
+		t.Fatalf("Load() error = %v, want it to name the model and the unknown level", err)
+	}
+}
+
 func TestValidateDevMemberGuards(t *testing.T) {
 	tests := []struct {
 		name      string

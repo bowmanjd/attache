@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/bowmanjd/attache/internal/thinking"
 )
 
 const (
@@ -486,7 +488,7 @@ func (m *Manager) ListAvailableModels(ctx context.Context, spec ConversationSpec
 		if !item.Reasoning {
 			levels = []string{"off"}
 		} else {
-			levels = []string{"quick", "normal", "deep", "off"}
+			levels = supportedThinkingLevels(item.ThinkingLevelMap)
 		}
 		out = append(out, AvailableModel{
 			Provider:       strings.TrimSpace(item.Provider),
@@ -522,6 +524,23 @@ func (m *Manager) SetModel(ctx context.Context, conversationID, provider, modelI
 		return errors.New(resp.Error)
 	}
 	return nil
+}
+
+// supportedThinkingLevels applies pi's rules: a null entry hides a level, and
+// xhigh and max are offered only when the model maps them.
+func supportedThinkingLevels(levelMap map[string]any) []string {
+	var levels []string
+	for _, level := range thinking.Levels {
+		value, mapped := levelMap[level]
+		if mapped && value == nil {
+			continue
+		}
+		if !mapped && (level == "xhigh" || level == "max") {
+			continue
+		}
+		levels = append(levels, level)
+	}
+	return levels
 }
 
 // SetThinkingLevel updates the thinking level on a running Conversation process.

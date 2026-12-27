@@ -132,7 +132,7 @@ func newModelTestEnv(t *testing.T, proxy *mockSmartProxy) (*httptest.Server, *ch
 				ModelID:     "smart",
 				Preset:      "medium",
 				Kind:        "shared",
-				ThinkingMap: map[string]string{"quick": "low", "normal": "medium", "deep": "high", "off": "off"},
+				ThinkingMap: map[string]string{"low": "low", "medium": "medium", "high": "high", "off": "off"},
 			},
 			{
 				Alias:       "smart-pi",
@@ -141,7 +141,7 @@ func newModelTestEnv(t *testing.T, proxy *mockSmartProxy) (*httptest.Server, *ch
 				ModelID:     "smart",
 				Preset:      "smart-pi",
 				Kind:        "shared",
-				ThinkingMap: map[string]string{"normal": "off"},
+				ThinkingMap: map[string]string{"off": "off"},
 			},
 			{
 				Alias:       "smart-pi-think",
@@ -150,7 +150,7 @@ func newModelTestEnv(t *testing.T, proxy *mockSmartProxy) (*httptest.Server, *ch
 				ModelID:     "smart",
 				Preset:      "smart-pi-think",
 				Kind:        "shared",
-				ThinkingMap: map[string]string{"quick": "low", "normal": "medium", "deep": "high", "off": "off"},
+				ThinkingMap: map[string]string{"low": "low", "medium": "medium", "high": "high", "off": "off"},
 			},
 			{
 				Alias:          "fast",
@@ -159,7 +159,7 @@ func newModelTestEnv(t *testing.T, proxy *mockSmartProxy) (*httptest.Server, *ch
 				ModelID:        "fast",
 				Kind:           "conversation",
 				SupportsImages: boolPtr(false),
-				ThinkingMap:    map[string]string{"normal": "off"},
+				ThinkingMap:    map[string]string{"off": "off"},
 			},
 		},
 	}
@@ -290,7 +290,7 @@ func TestModelsEndpointMergesExtensionModelsAndBusy409Flow(t *testing.T) {
 	}
 
 	// PUT /api/v1/conversations/{id}/model with force: true succeeds and switches Shared Model.
-	req, _ = http.NewRequest(http.MethodPut, srv.URL+"/api/v1/conversations/"+conv.ID+"/model", bytes.NewBufferString(`{"model":"medium","thinking":"deep","force":true}`))
+	req, _ = http.NewRequest(http.MethodPut, srv.URL+"/api/v1/conversations/"+conv.ID+"/model", bytes.NewBufferString(`{"model":"medium","thinking":"high","force":true}`))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
@@ -305,8 +305,8 @@ func TestModelsEndpointMergesExtensionModelsAndBusy409Flow(t *testing.T) {
 	if updated.ModelOverride != nil {
 		t.Fatalf("selecting Shared Model should clear ModelOverride, got %v", *updated.ModelOverride)
 	}
-	if updated.ThinkingLevel != "deep" {
-		t.Fatalf("ThinkingLevel = %q, want deep", updated.ThinkingLevel)
+	if updated.ThinkingLevel != "high" {
+		t.Fatalf("ThinkingLevel = %q, want high", updated.ThinkingLevel)
 	}
 }
 
@@ -520,6 +520,16 @@ func TestModelSlashCommandAndVoiceDelayedSwitch(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("/model fast status = %d, want 200", resp.StatusCode)
+	}
+
+	// "/model high" sets only the thinking level, while "medium" above named the model.
+	resp, err = http.Post(srv.URL+"/api/v1/conversations/"+conv.ID+"/messages", "application/json", bytes.NewBufferString(`{"body":"/model high"}`))
+	if err != nil {
+		t.Fatalf("/model high: %v", err)
+	}
+	resp.Body.Close()
+	if got, err := chatSvc.GetConversation(context.Background(), "alice", conv.ID); err != nil || got.ThinkingLevel != "high" || got.ModelOverride == nil || *got.ModelOverride != "fast" {
+		t.Fatalf("after /model high: %+v, %v; want thinking high and model still fast", got, err)
 	}
 
 	// voice_live delayed switch via SwitchModelForAgent returns delayed=true immediately.

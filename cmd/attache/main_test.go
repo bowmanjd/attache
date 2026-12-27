@@ -392,10 +392,10 @@ func TestAPIClientCLISubcommands(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if err := runWithIO([]string{"model", "-c", askRes.ConversationID, "--thinking", "deep", "fast"}, strings.NewReader(""), &out, &errBuf); err != nil {
+	if err := runWithIO([]string{"model", "-c", askRes.ConversationID, "--thinking", "high", "fast"}, strings.NewReader(""), &out, &errBuf); err != nil {
 		t.Fatalf("attache model -c: %v", err)
 	}
-	if !strings.Contains(out.String(), "fast") || !strings.Contains(out.String(), "deep") {
+	if !strings.Contains(out.String(), "fast") || !strings.Contains(out.String(), "high") {
 		t.Fatalf("unexpected attache model -c output: %s", out.String())
 	}
 

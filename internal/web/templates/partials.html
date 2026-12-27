@@ -188,7 +188,7 @@
     <span>Thinking</span>
     <select name="thinking" aria-label="Thinking level">
       {{range .ThinkingOptions}}
-      <option value="{{.Value}}"{{if eq .Value $.ThinkingLevel}} selected{{end}}>{{.Label}}</option>
+      <option{{if eq . $.ThinkingLevel}} selected{{end}}>{{.}}</option>
       {{end}}
     </select>
   </label>

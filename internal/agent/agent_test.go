@@ -829,3 +829,41 @@ func TestVoiceLiveExtensionAndAppendSystemPrompt(t *testing.T) {
 		t.Errorf("voice_live Conversation must pass --append-system-prompt: %s", startLines[2])
 	}
 }
+
+func TestAvailableModelsReportSupportedThinkingLevels(t *testing.T) {
+	const fakeModels = `[
+		{"id": "plain", "provider": "p", "reasoning": true},
+		{"id": "mapped", "provider": "p", "reasoning": true, "thinkingLevelMap": {"off": null, "minimal": null, "xhigh": "xhigh"}},
+		{"id": "none", "provider": "p", "reasoning": false}
+	]`
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := agent.NewManager(agent.ManagerConfig{
+		Binary:        exe,
+		SessionsDir:   t.TempDir(),
+		IdleTimeout:   time.Minute,
+		ShutdownGrace: 2 * time.Second,
+		ExtraEnv:      []string{fakepi.EnvHelperMode + "=1", "FAKE_PI_MODELS=" + fakeModels},
+	})
+	defer mgr.Shutdown(context.Background())
+
+	avail, err := mgr.ListAvailableModels(context.Background(), agent.ConversationSpec{ConversationID: "conv", Owner: "alice", Origin: "web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, m := range avail {
+		got[m.ModelID] = strings.Join(m.ThinkingLevels, " ")
+	}
+	for id, want := range map[string]string{
+		"plain":  "off minimal low medium high",
+		"mapped": "low medium high xhigh",
+		"none":   "off",
+	} {
+		if got[id] != want {
+			t.Errorf("%s levels = %q, want %q", id, got[id], want)
+		}
+	}
+}

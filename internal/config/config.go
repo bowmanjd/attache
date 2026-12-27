@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/bowmanjd/attache/internal/thinking"
 )
 
 const (
@@ -285,6 +287,13 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	cfg.applyDefaults()
+	for _, entry := range cfg.Models.Catalog {
+		for level := range entry.ThinkingMap {
+			if !thinking.Valid(level) {
+				return nil, fmt.Errorf("config %s: model %q has unknown thinking_map level %q; valid levels are %s", path, entry.Alias, level, strings.Join(thinking.Levels, ", "))
+			}
+		}
+	}
 	return cfg, nil
 }
 

@@ -15,6 +15,8 @@ import (
 	"unicode"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/bowmanjd/attache/internal/thinking"
 )
 
 var (
@@ -163,6 +165,11 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("record schema migration 1: %w", err)
 	}
 
+	if err := migrateThinkingLevels(context.Background(), db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("schema migration 2: %w", err)
+	}
+
 	return &Store{db: db}, nil
 }
 
@@ -217,10 +224,7 @@ func (s *Store) CreateConversation(ctx context.Context, p CreateConversationPara
 	if groupMode == "" {
 		groupMode = "auto"
 	}
-	thinkingLevel := strings.TrimSpace(p.ThinkingLevel)
-	if thinkingLevel == "" {
-		thinkingLevel = "normal"
-	}
+	thinkingLevel := thinking.Normalize(p.ThinkingLevel)
 	now := NowRFC3339()
 
 	tx, err := s.db.BeginTx(ctx, nil)

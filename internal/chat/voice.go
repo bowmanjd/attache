@@ -10,6 +10,7 @@ import (
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/store"
+	"github.com/bowmanjd/attache/internal/thinking"
 )
 
 const (
@@ -52,7 +53,7 @@ func (s *Service) CreateVoiceConversation(ctx context.Context, owner, origin, sa
 		participants = []string{resolvedOwner}
 	}
 
-	thinkingLevel := "normal"
+	thinkingLevel := thinking.Default
 	if origin == "voice_live" {
 		thinkingLevel = "off"
 	}

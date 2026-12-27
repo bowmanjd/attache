@@ -156,9 +156,9 @@ func sampleCatalog() []config.ModelCatalogEntry {
 			Kind:           "shared",
 			SupportsImages: boolPtr(false), // Intentionally false to verify dynamic /models overrides it to true.
 			ThinkingMap: map[string]string{
-				"quick":  "low",
-				"normal": "medium",
-				"deep":   "high",
+				"low":    "low",
+				"medium": "medium",
+				"high":   "high",
 				"off":    "off",
 			},
 		},
@@ -172,9 +172,9 @@ func sampleCatalog() []config.ModelCatalogEntry {
 			Kind:           "shared",
 			SupportsImages: boolPtr(true), // Intentionally true to verify dynamic /models overrides it to false.
 			ThinkingMap: map[string]string{
-				"quick":  "low",
-				"normal": "medium",
-				"deep":   "high",
+				"low":    "low",
+				"medium": "medium",
+				"high":   "high",
 				"off":    "off",
 			},
 		},
@@ -186,7 +186,7 @@ func sampleCatalog() []config.ModelCatalogEntry {
 			ModelID:     "smart",
 			Preset:      "smart-pi",
 			Kind:        "shared",
-			ThinkingMap: map[string]string{"normal": "off"},
+			ThinkingMap: map[string]string{"off": "off"},
 		},
 		{
 			Alias:          "fast",
@@ -195,7 +195,7 @@ func sampleCatalog() []config.ModelCatalogEntry {
 			ModelID:        "fast",
 			Kind:           "conversation",
 			SupportsImages: boolPtr(false),
-			ThinkingMap:    map[string]string{"normal": "off"},
+			ThinkingMap:    map[string]string{"off": "off"},
 		},
 		{
 			Alias:          "hosted-vision",
@@ -229,7 +229,7 @@ func TestNoSmartProxyTreatsAllModelsAsPerConversation(t *testing.T) {
 				ModelID:        "model-b",
 				Kind:           "conversation",
 				SupportsImages: boolPtr(false),
-				ThinkingMap:    map[string]string{"normal": "off"},
+				ThinkingMap:    map[string]string{"off": "off"},
 			},
 		},
 	}
@@ -622,7 +622,7 @@ func TestBootstrapReflectsActiveSharedModelCompatAndThinkingMap(t *testing.T) {
 			Reasoning:     boolPtr(false),
 			ContextWindow: 98304,
 			MaxTokens:     12000,
-			ThinkingMap:   map[string]string{"normal": "off"},
+			ThinkingMap:   map[string]string{"off": "off"},
 		},
 	}
 

@@ -15,6 +15,7 @@ import (
 
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
+	"github.com/bowmanjd/attache/internal/thinking"
 )
 
 const (
@@ -30,15 +31,6 @@ var (
 	ErrUnknownModel    = errors.New("unknown model")
 	ErrSwitchFailed    = errors.New("shared model switch failed")
 )
-
-var canonicalThinkingOrder = []string{"quick", "normal", "deep", "off"}
-
-var defaultThinkingMap = map[string]string{
-	"quick":  "low",
-	"normal": "medium",
-	"deep":   "high",
-	"off":    "off",
-}
 
 type Options struct {
 	Hub                          *events.Hub
@@ -347,7 +339,7 @@ func (m *Manager) Status(ctx context.Context) (StatusSnapshot, error) {
 
 	displayName := activeShared
 	supportsImages := false
-	thinkingLevels := []string{"quick", "normal", "deep", "off"}
+	thinkingLevels := slices.Clone(thinking.Standard)
 
 	if matched, ok := findCatalogByAliasOrPreset(catalog, activeShared); ok {
 		displayName = matched.DisplayName
@@ -429,13 +421,10 @@ func (m *Manager) ResolveModel(query string, extraModels []CatalogModel) (Catalo
 	return CatalogModel{}, false
 }
 
-// MapThinkingLevel translates an Attaché thinking level (quick/normal/deep/off)
-// into the underlying agent thinking level string for model.
+// MapThinkingLevel returns the level to request from the agent for model,
+// applying the model's configured thinking_map overrides.
 func MapThinkingLevel(model CatalogModel, level string) string {
-	norm := strings.ToLower(strings.TrimSpace(level))
-	if norm == "" {
-		norm = "normal"
-	}
+	norm := thinking.Normalize(level)
 	if len(model.ThinkingMap) > 0 {
 		if mapped, ok := model.ThinkingMap[norm]; ok && strings.TrimSpace(mapped) != "" {
 			return strings.TrimSpace(mapped)
@@ -445,9 +434,6 @@ func MapThinkingLevel(model CatalogModel, level string) string {
 				return strings.TrimSpace(mapped)
 			}
 		}
-	}
-	if mapped, ok := defaultThinkingMap[norm]; ok {
-		return mapped
 	}
 	return norm
 }
@@ -1059,7 +1045,7 @@ func normalizeThinking(entry config.ModelCatalogEntry) ([]string, map[string]str
 			}
 		}
 		levels := make([]string, 0, len(tm))
-		for _, k := range canonicalThinkingOrder {
+		for _, k := range thinking.Levels {
 			if _, ok := tm[k]; ok {
 				levels = append(levels, k)
 			}
@@ -1071,11 +1057,11 @@ func normalizeThinking(entry config.ModelCatalogEntry) ([]string, map[string]str
 	if entry.Reasoning != nil && !*entry.Reasoning {
 		return []string{"off"}, map[string]string{"off": "off"}
 	}
-	tm := make(map[string]string, len(defaultThinkingMap))
-	for k, v := range defaultThinkingMap {
-		tm[k] = v
+	tm := make(map[string]string, len(thinking.Standard))
+	for _, level := range thinking.Standard {
+		tm[level] = level
 	}
-	return append([]string(nil), canonicalThinkingOrder...), tm
+	return slices.Clone(thinking.Standard), tm
 }
 
 func (m *Manager) fetchSmartProxyStatus(ctx context.Context) (smartProxyStatusResponse, error) {

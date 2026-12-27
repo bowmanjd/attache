@@ -148,7 +148,7 @@ func newWebModelsTestServer(t *testing.T, proxy *webMockProxy) (*httptest.Server
 				ModelID:     "smart",
 				Preset:      "medium",
 				Kind:        "shared",
-				ThinkingMap: map[string]string{"quick": "low", "normal": "medium", "deep": "high", "off": "off"},
+				ThinkingMap: map[string]string{"low": "low", "medium": "medium", "high": "high", "off": "off"},
 			},
 			{
 				Alias:       "smart-pi",
@@ -157,7 +157,7 @@ func newWebModelsTestServer(t *testing.T, proxy *webMockProxy) (*httptest.Server
 				ModelID:     "smart",
 				Preset:      "smart-pi",
 				Kind:        "shared",
-				ThinkingMap: map[string]string{"normal": "off"},
+				ThinkingMap: map[string]string{"off": "off"},
 			},
 			{
 				Alias:          "fast",
@@ -166,7 +166,7 @@ func newWebModelsTestServer(t *testing.T, proxy *webMockProxy) (*httptest.Server
 				ModelID:        "fast",
 				Kind:           "conversation",
 				SupportsImages: boolPtr(false),
-				ThinkingMap:    map[string]string{"normal": "off"},
+				ThinkingMap:    map[string]string{"off": "off"},
 			},
 		},
 	}

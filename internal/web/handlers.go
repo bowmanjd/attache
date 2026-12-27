@@ -23,6 +23,7 @@ import (
 	"github.com/bowmanjd/attache/internal/models"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
+	"github.com/bowmanjd/attache/internal/thinking"
 )
 
 const defaultWebPageSize = 50
@@ -77,11 +78,6 @@ type historyLoaderData struct {
 	NextBefore     int64
 }
 
-type thinkingOption struct {
-	Value string
-	Label string
-}
-
 type modelControlsView struct {
 	ConversationID  string
 	ActiveModel     string
@@ -93,7 +89,7 @@ type modelControlsView struct {
 	ExtGroupLabel   string
 	ShowModelPicker bool
 	ThinkingLevel   string
-	ThinkingOptions []thinkingOption
+	ThinkingOptions []string
 	ShowThinking    bool
 }
 
@@ -2226,9 +2222,7 @@ func buildModelControls(convID string, st chat.ModelsState) modelControlsView {
 	if v.ActiveLabel == "" {
 		v.ActiveLabel = v.ActiveModel
 	}
-	if v.ThinkingLevel == "" {
-		v.ThinkingLevel = "normal"
-	}
+	v.ThinkingLevel = thinking.Normalize(v.ThinkingLevel)
 
 	var matchedShared bool
 	for _, entry := range st.Catalog {
@@ -2259,21 +2253,8 @@ func buildModelControls(convID string, st chat.ModelsState) modelControlsView {
 	if len(levels) == 0 {
 		levels = st.ThinkingLevels
 	}
-	uiOrder := []thinkingOption{
-		{Value: "quick", Label: "Quick"},
-		{Value: "normal", Label: "Normal"},
-		{Value: "deep", Label: "Deep"},
-		{Value: "off", Label: "Off"},
-	}
-	for _, opt := range uiOrder {
-		for _, lvl := range levels {
-			if strings.EqualFold(lvl, opt.Value) {
-				v.ThinkingOptions = append(v.ThinkingOptions, opt)
-				break
-			}
-		}
-	}
-	v.ShowThinking = len(v.ThinkingOptions) > 1
+	v.ThinkingOptions = levels
+	v.ShowThinking = len(levels) > 1
 	return v
 }
 
