@@ -1,0 +1,59 @@
+# Attaché
+
+Attaché is a standalone Go gateway, HTTP and Server-Sent Events API, and server-rendered web chat application that manages `pi --mode rpc` child processes on demand. It gives a small household a single self-hosted place to talk with an AI assistant (Atty) across desktop browsers, installable phone PWAs, the CLI, and Home Assistant voice satellites while keeping secrets out of the agent process.
+
+## Capabilities
+
+- Single-Member and shared `household` Conversations backed by SQLite WAL storage, external-content FTS5 search, cursor pagination, archive and hard-delete flows, on-demand tool-step inspection from `pi` session files, and derived Markdown transcripts.
+- Server-rendered Go `html/template` and htmx 4 (`hx-sse`) web interface with server-side Markdown and syntax highlighting, ~10 Hz trailing-block streaming, image attachments, and an offline-aware PWA with Web Push notifications.
+- Multi-Member authentication via OpenID Connect (30-day session cookies), scoped Member and bridge API tokens, and a dedicated Home Assistant voice bearer token isolated to voice routes.
+- Process-level secret boundary using `attache jail-shell` (`bubblewrap`) and `attache check-path`, plus six embedded TypeScript extensions (`attache-secret-guard`, `attache-models`, `attache-web-search`, `attache-home-assistant`, `attache-browser`, `attache-voice`).
+- Shared local model router coordination with busy detection, vision capability checks, and explicit confirmation before interrupting a busy model.
+- Group chat orchestration with a sender debounce window and an optional small evaluator model that decides when Atty should join.
+- Home Assistant voice integration offering both background delegation (`/api/v1/voice/*`) with serialized per-satellite announcements and live spoken conversation (`/v1/models`, `/v1/chat/completions`) with speaker handoff and home-slot return.
+- Browser Profile integration for Camofox instances with single-driver locking, an authenticated WebSocket-to-Unix-socket VNC bridge (`/ws/browser/{profile}`), an embedded noVNC panel, and a standalone `/browser` page.
+
+## Quick Start (Local Development)
+
+Build and run Attaché locally on loopback with `--dev-member` (loopback only, requires OIDC to be unconfigured):
+
+```sh
+go build ./cmd/attache
+./attache serve --dev-member alice --listen 127.0.0.1:8085 --state-dir ./attache-state
+```
+
+Then open `http://127.0.0.1:8085` in a browser. Pass `--config /path/to/attache.json` to load a full JSON configuration file.
+
+## CLI Subcommands
+
+- `attache serve [--config path] [--dev-member name] [--listen addr] [--state-dir dir]`: start the gateway and web UI.
+- `attache token <create-bridge|list|revoke> [flags]`: manage API tokens directly against the SQLite database.
+- `attache ask [flags] [prompt]`: send a prompt via the HTTP API (`ATTACHE_URL`, `ATTACHE_TOKEN`) and stream the response.
+- `attache conversations [flags]`: list Conversations accessible to the configured API token.
+- `attache status [flags]`: show identity and model status from the running gateway.
+- `attache model [flags]`: inspect or switch the active model.
+- `attache jail-shell` and `attache check-path`: internal sandbox helpers invoked by `attache-secret-guard.ts`.
+
+## NixOS Module
+
+The repository flake exports `packages.<system>.default`, `devShells.<system>.default`, and `nixosModules.default` (`services.attache`):
+
+- `services.attache.enable`: enable the hardened `attache.service` systemd unit.
+- `services.attache.settings`: JSON configuration written to `/nix/store/...-attache.json` and passed to `attache serve --config`.
+- `services.attache.environmentFile`: a single path or a list of `EnvironmentFile` paths holding runtime secrets such as `ATTACHE_OIDC_CLIENT_SECRET`, `ATTACHE_HA_VOICE_TOKEN`, and `CAMOFOX_ACCESS_KEY`.
+- `services.attache.extraPath`: additional packages placed on `PATH` (for example `pi`, `bubblewrap`, `ripgrep`, `fd`, `duckdb`, `sqlite`).
+
+## Home Assistant Voice Setup
+
+Generic Home Assistant YAML examples (`rest_command`, exposed `mode: parallel` scripts, 30-second idle return automation, and `local_openai` pipeline settings) live under `docs/home-assistant-examples/`.
+
+## Development Verification
+
+Run all four checks before committing changes:
+
+```sh
+gofmt -l .
+go vet ./...
+go test -race ./...
+nix build
+```
