@@ -111,10 +111,10 @@
               RestrictNamespaces = false;
               ProtectSystem = "strict";
               ProtectKernelModules = true;
-              ProtectKernelTunables = true;
+              # Leave ProtectKernelTunables and ProtectHostname disabled: both overmount /proc/sys
+              # read-only, which causes Linux to deny mounting a fresh /proc inside bwrap user namespaces.
               ProtectControlGroups = true;
               ProtectClock = true;
-              ProtectHostname = true;
               LockPersonality = true;
               RestrictRealtime = true;
               UMask = "0027";
