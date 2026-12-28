@@ -10,8 +10,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
@@ -19,10 +24,25 @@ import (
 	"github.com/bowmanjd/attache/internal/config"
 )
 
+const (
+	oidcDiscoveryTries   = 3
+	oidcDiscoveryTimeout = 3 * time.Second
+	oidcDiscoveryPause   = 500 * time.Millisecond
+)
+
 type oidcClient struct {
 	provider *oidc.Provider
 	verifier *oidc.IDTokenVerifier
 	oauth2   oauth2.Config
+}
+
+// oidcConnector looks up the login service's addresses when they are first needed,
+// so Attaché can start and keep running while the login service is down.
+type oidcConnector struct {
+	issuer     string
+	oauth2     oauth2.Config
+	httpClient *http.Client
+	client     atomic.Pointer[oidcClient]
 }
 
 type oidcFlowPayload struct {
@@ -32,7 +52,7 @@ type oidcFlowPayload struct {
 	Next     string `json:"next"`
 }
 
-func newOIDCClient(ctx context.Context, cfg *config.Config, clientSecret string, httpClient *http.Client) (*oidcClient, error) {
+func newOIDCConnector(cfg *config.Config, clientSecret string, httpClient *http.Client) (*oidcConnector, error) {
 	issuer := strings.TrimSpace(cfg.OIDC.IssuerURL)
 	clientID := strings.TrimSpace(cfg.OIDC.ClientID)
 	if issuer == "" || clientID == "" {
@@ -52,34 +72,99 @@ func newOIDCClient(ctx context.Context, cfg *config.Config, clientSecret string,
 		scopes = []string{oidc.ScopeOpenID, "profile", "email"}
 	}
 
-	providerCtx := ctx
-	if httpClient != nil {
-		providerCtx = oidc.ClientContext(ctx, httpClient)
+	return &oidcConnector{
+		issuer:     issuer,
+		httpClient: httpClient,
+		oauth2: oauth2.Config{
+			ClientID:     clientID,
+			ClientSecret: clientSecret,
+			RedirectURL:  redirectURI,
+			Scopes:       scopes,
+		},
+	}, nil
+}
+
+// connect returns the client found earlier, or tries up to the given number of times to find it.
+func (c *oidcConnector) connect(ctx context.Context, tries int) (*oidcClient, error) {
+	var lastErr error
+	for try := range tries {
+		if client := c.client.Load(); client != nil {
+			return client, nil
+		}
+		if try > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(oidcDiscoveryPause):
+			}
+		}
+		client, err := c.discover(ctx)
+		if err == nil {
+			c.client.Store(client)
+			return client, nil
+		}
+		lastErr = err
 	}
-	provider, err := oidc.NewProvider(providerCtx, issuer)
+	return nil, lastErr
+}
+
+func (c *oidcConnector) discover(ctx context.Context) (*oidcClient, error) {
+	ctx, cancel := context.WithTimeout(ctx, oidcDiscoveryTimeout)
+	defer cancel()
+	if c.httpClient != nil {
+		ctx = oidc.ClientContext(ctx, c.httpClient)
+	}
+	provider, err := oidc.NewProvider(ctx, c.issuer)
 	if err != nil {
-		return nil, fmt.Errorf("discover OIDC provider %s: %w", issuer, err)
+		return nil, fmt.Errorf("discover OIDC provider %s: %w", c.issuer, err)
 	}
-
-	verifier := provider.Verifier(&oidc.Config{ClientID: clientID})
-	oauthCfg := oauth2.Config{
-		ClientID:     clientID,
-		ClientSecret: clientSecret,
-		Endpoint:     provider.Endpoint(),
-		RedirectURL:  redirectURI,
-		Scopes:       scopes,
-	}
-
+	oauthCfg := c.oauth2
+	oauthCfg.Endpoint = provider.Endpoint()
 	return &oidcClient{
 		provider: provider,
-		verifier: verifier,
+		verifier: provider.Verifier(&oidc.Config{ClientID: oauthCfg.ClientID}),
 		oauth2:   oauthCfg,
 	}, nil
+}
+
+var loginUnavailablePage = template.Must(template.New("login-unavailable").Parse(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Sign-in unavailable · Attaché</title>
+</head>
+<body>
+<h1>Sign-in is unavailable right now</h1>
+<p>Attaché is running, but the login service is not answering. Devices that are already signed in still work.</p>
+<p><a href="{{.}}">Try again</a></p>
+</body>
+</html>
+`))
+
+func writeLoginUnavailable(w http.ResponseWriter, nextPath string) {
+	retryURL := "/auth/login"
+	if nextPath != "/" {
+		retryURL += "?next=" + url.QueryEscape(nextPath)
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_ = loginUnavailablePage.Execute(w, retryURL)
 }
 
 func (s *Service) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 	if s.oidc == nil {
 		http.Error(w, "OIDC login is not configured", http.StatusNotFound)
+		return
+	}
+
+	nextPath := sanitizeNextPath(r.URL.Query().Get("next"))
+	client, err := s.oidc.connect(r.Context(), oidcDiscoveryTries)
+	if err != nil {
+		slog.Warn("login service is unreachable; sign-in refused", "error", err)
+		writeLoginUnavailable(w, nextPath)
 		return
 	}
 
@@ -94,7 +179,6 @@ func (s *Service) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	verifier := oauth2.GenerateVerifier()
-	nextPath := sanitizeNextPath(r.URL.Query().Get("next"))
 
 	signedFlow, err := s.encodeFlowCookie(oidcFlowPayload{
 		State:    state,
@@ -117,7 +201,7 @@ func (s *Service) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		Secure:   s.isSecureRequest(r),
 	})
 
-	authURL := s.oidc.oauth2.AuthCodeURL(
+	authURL := client.oauth2.AuthCodeURL(
 		state,
 		oidc.Nonce(nonce),
 		oauth2.S256ChallengeOption(verifier),
@@ -170,13 +254,20 @@ func (s *Service) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	client, err := s.oidc.connect(r.Context(), oidcDiscoveryTries)
+	if err != nil {
+		slog.Warn("login service is unreachable; sign-in refused", "error", err)
+		writeLoginUnavailable(w, sanitizeNextPath(flow.Next))
+		return
+	}
+
 	ctx := r.Context()
 	if s.httpClient != nil {
 		ctx = context.WithValue(ctx, oauth2.HTTPClient, s.httpClient)
 		ctx = oidc.ClientContext(ctx, s.httpClient)
 	}
 
-	token, err := s.oidc.oauth2.Exchange(ctx, code, oauth2.VerifierOption(flow.Verifier))
+	token, err := client.oauth2.Exchange(ctx, code, oauth2.VerifierOption(flow.Verifier))
 	if err != nil {
 		http.Error(w, "failed to exchange OIDC authorization code", http.StatusUnauthorized)
 		return
@@ -188,7 +279,7 @@ func (s *Service) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	idToken, err := s.oidc.verifier.Verify(ctx, rawIDToken)
+	idToken, err := client.verifier.Verify(ctx, rawIDToken)
 	if err != nil {
 		http.Error(w, "invalid OIDC ID token", http.StatusUnauthorized)
 		return
@@ -213,7 +304,7 @@ func (s *Service) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		oidcUsername = strings.TrimSpace(claims.Username)
 	}
 	if oidcUsername == "" {
-		if userInfo, err := s.oidc.provider.UserInfo(ctx, oauth2.StaticTokenSource(token)); err == nil {
+		if userInfo, err := client.provider.UserInfo(ctx, oauth2.StaticTokenSource(token)); err == nil {
 			var uiClaims struct {
 				PreferredUsername string `json:"preferred_username"`
 				Username          string `json:"username"`

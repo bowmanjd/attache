@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/cookiejar"
@@ -37,6 +38,8 @@ type mockOIDCProvider struct {
 	overrideNonce    string
 	issuedCodes      map[string]issuedAuthCode
 	seenCodeExchange bool
+	discoveryDown    bool
+	discoveryCalls   int
 }
 
 type issuedAuthCode struct {
@@ -79,7 +82,28 @@ func (p *mockOIDCProvider) setNextLogin(username, overrideNonce string) {
 	p.overrideNonce = overrideNonce
 }
 
+func (p *mockOIDCProvider) setDiscoveryDown(down bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.discoveryDown = down
+	p.discoveryCalls = 0
+}
+
+func (p *mockOIDCProvider) discoveryCallCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.discoveryCalls
+}
+
 func (p *mockOIDCProvider) handleDiscovery(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	p.discoveryCalls++
+	down := p.discoveryDown
+	p.mu.Unlock()
+	if down {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	base := p.server.URL
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -222,7 +246,11 @@ func (p *mockOIDCProvider) signJWT(claims map[string]any) string {
 
 func setupOIDCTestApp(t *testing.T, nowFn func() time.Time) (*httptest.Server, *mockOIDCProvider, *store.Store, *auth.Service) {
 	t.Helper()
-	oidcSrv := newMockOIDC(t, "attache-client", "oidc-secret-xyz")
+	return setupOIDCTestAppWith(t, nowFn, newMockOIDC(t, "attache-client", "oidc-secret-xyz"))
+}
+
+func setupOIDCTestAppWith(t *testing.T, nowFn func() time.Time, oidcSrv *mockOIDCProvider) (*httptest.Server, *mockOIDCProvider, *store.Store, *auth.Service) {
+	t.Helper()
 
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "attache.db"))
@@ -564,5 +592,81 @@ func TestHAVoiceTokenIsolationAndSpeakerHeader(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("member token on voice endpoint status = %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestStartsAndServesSignedInMembersWhileLoginServiceIsDown(t *testing.T) {
+	oidcSrv := newMockOIDC(t, "attache-client", "oidc-secret-xyz")
+	oidcSrv.setDiscoveryDown(true)
+	appSrv, _, st, authSvc := setupOIDCTestAppWith(t, time.Now, oidcSrv)
+
+	get := func(client *http.Client, path string, header http.Header) (*http.Response, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, appSrv.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, values := range header {
+			req.Header[name] = values
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, string(body)
+	}
+
+	if !authSvc.OIDCEnabled() {
+		t.Fatal("OIDCEnabled() = false while the login service is down, want true")
+	}
+
+	now := time.Now().UTC()
+	if err := st.CreateAuthSession(context.Background(), auth.HashSecret("alice-session"), "alice", now, now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := authSvc.CreateMemberToken(context.Background(), "alice", "phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		path   string
+		header http.Header
+	}{
+		"session cookie": {"/", http.Header{"Cookie": {auth.SessionCookieName + "=alice-session"}}},
+		"member token":   {"/api/v1/me", http.Header{"Authorization": {"Bearer " + token}}},
+		"voice token":    {"/api/v1/voice/status", http.Header{"Authorization": {"Bearer ha-voice-secret-token"}}},
+	} {
+		if resp, body := get(http.DefaultClient, tc.path, tc.header); resp.StatusCode != http.StatusOK {
+			t.Errorf("%s: status = %d, body = %q, want 200", name, resp.StatusCode, body)
+		}
+	}
+
+	oidcSrv.setDiscoveryDown(true)
+	resp, body := get(http.DefaultClient, "/chats/42", nil)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("sign-in status = %d, want 503", resp.StatusCode)
+	}
+	if !strings.Contains(body, `href="/auth/login?next=%2Fchats%2F42"`) {
+		t.Errorf("sign-in page has no link that returns to the requested page:\n%s", body)
+	}
+	if got := oidcSrv.discoveryCallCount(); got != 3 {
+		t.Errorf("one sign-in contacted the login service %d times, want 3", got)
+	}
+
+	oidcSrv.setDiscoveryDown(false)
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	for range 2 {
+		if resp, body := get(client, "/auth/login", nil); resp.StatusCode != http.StatusOK || body != "hello alice" {
+			t.Fatalf("sign-in after recovery: status = %d, body = %q", resp.StatusCode, body)
+		}
+	}
+	if got := oidcSrv.discoveryCallCount(); got != 1 {
+		t.Errorf("two sign-ins looked up the login service %d times, want 1", got)
 	}
 }

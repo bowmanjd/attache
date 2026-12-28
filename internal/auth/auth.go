@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -93,7 +94,7 @@ type Service struct {
 	now          func() time.Time
 	httpClient   *http.Client
 	flowHMACKey  []byte
-	oidc         *oidcClient
+	oidc         *oidcConnector
 }
 
 func New(ctx context.Context, opts Options) (*Service, error) {
@@ -151,11 +152,14 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		if oidcSecret == "" && strings.TrimSpace(cfg.OIDC.ClientSecretEnv) != "" {
 			oidcSecret = strings.TrimSpace(os.Getenv(cfg.OIDC.ClientSecretEnv))
 		}
-		client, err := newOIDCClient(ctx, cfg, oidcSecret, opts.HTTPClient)
+		connector, err := newOIDCConnector(cfg, oidcSecret, opts.HTTPClient)
 		if err != nil {
 			return nil, err
 		}
-		svc.oidc = client
+		if _, err := connector.connect(ctx, 1); err != nil {
+			slog.Warn("login service is unreachable; new sign-ins will retry it", "error", err)
+		}
+		svc.oidc = connector
 	}
 
 	return svc, nil
