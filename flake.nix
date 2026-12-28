@@ -90,8 +90,13 @@
         };
         users.groups.attache = {};
 
-        # For commands run on the host, such as `attache show`.
-        environment.systemPackages = [cfg.package];
+        # Lets `attache show` and `attache token` find the service's state directory.
+        environment.systemPackages = [
+          (pkgs.writeShellScriptBin "attache" ''
+            export ATTACHE_CONFIG="''${ATTACHE_CONFIG:-${configFile}}"
+            exec ${lib.getExe cfg.package} "$@"
+          '')
+        ];
 
         systemd.services.attache = {
           description = "Attaché agent gateway";

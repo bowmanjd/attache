@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -32,19 +33,30 @@ func runToken(args []string, stdout, stderr io.Writer) error {
 	}
 }
 
-func openStoreForTokenCLI(configPath, stateDir string) (*store.Store, error) {
-	var cfg *config.Config
-	var err error
-	if strings.TrimSpace(configPath) != "" {
-		cfg, err = config.Load(configPath)
-		if err != nil {
+// localConfig is the configuration for commands that read the state directory
+// themselves. ATTACHE_CONFIG stands in for a missing --config.
+func localConfig(configPath, stateDir string) (*config.Config, error) {
+	path := strings.TrimSpace(configPath)
+	if path == "" {
+		path = strings.TrimSpace(os.Getenv("ATTACHE_CONFIG"))
+	}
+	cfg := config.Default()
+	if path != "" {
+		var err error
+		if cfg, err = config.Load(path); err != nil {
 			return nil, err
 		}
-	} else {
-		cfg = config.Default()
 	}
-	if strings.TrimSpace(stateDir) != "" {
-		cfg.StateDir = strings.TrimSpace(stateDir)
+	if dir := strings.TrimSpace(stateDir); dir != "" {
+		cfg.StateDir = dir
+	}
+	return cfg, nil
+}
+
+func openStoreForTokenCLI(configPath, stateDir string) (*store.Store, error) {
+	cfg, err := localConfig(configPath, stateDir)
+	if err != nil {
+		return nil, err
 	}
 	return store.Open(cfg.DBPath())
 }
@@ -52,7 +64,7 @@ func openStoreForTokenCLI(configPath, stateDir string) (*store.Store, error) {
 func runTokenCreateBridge(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("token create-bridge", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	configPath := fs.String("config", "", "path to JSON configuration file")
+	configPath := fs.String("config", "", "path to JSON configuration file (default: ATTACHE_CONFIG)")
 	stateDir := fs.String("state-dir", "", "override state directory containing attache.db")
 	platform := fs.String("platform", "", "bridge platform name (e.g. discord)")
 	name := fs.String("name", "", "human-readable token name")
@@ -90,7 +102,7 @@ func runTokenCreateBridge(args []string, stdout, stderr io.Writer) error {
 func runTokenList(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("token list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	configPath := fs.String("config", "", "path to JSON configuration file")
+	configPath := fs.String("config", "", "path to JSON configuration file (default: ATTACHE_CONFIG)")
 	stateDir := fs.String("state-dir", "", "override state directory containing attache.db")
 	kind := fs.String("kind", "all", "filter by kind: all, member, or bridge")
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -144,7 +156,7 @@ func runTokenList(args []string, stdout, stderr io.Writer) error {
 func runTokenRevoke(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("token revoke", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	configPath := fs.String("config", "", "path to JSON configuration file")
+	configPath := fs.String("config", "", "path to JSON configuration file (default: ATTACHE_CONFIG)")
 	stateDir := fs.String("state-dir", "", "override state directory containing attache.db")
 	idFlag := fs.String("id", "", "token ID to revoke")
 	if err := fs.Parse(args); err != nil {

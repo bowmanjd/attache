@@ -14,7 +14,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/bowmanjd/attache/internal/agent"
-	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/store"
 )
 
@@ -42,7 +41,7 @@ func runShow(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stderr, "Without a conversation, lists recent ones.")
 		fs.PrintDefaults()
 	}
-	configPath := fs.String("config", "", "path to JSON configuration file")
+	configPath := fs.String("config", "", "path to JSON configuration file (default: ATTACHE_CONFIG)")
 	stateDir := fs.String("state-dir", "", "override state directory containing attache.db")
 	last := fs.Bool("last", false, "show the most recently updated Conversation")
 	limit := fs.Int("limit", 20, "maximum Conversations to list")
@@ -113,19 +112,13 @@ func runShow(args []string, stdout, stderr io.Writer) error {
 }
 
 func openStoreReadOnly(configPath, stateDir string) (*store.Store, error) {
-	cfg := config.Default()
-	if strings.TrimSpace(configPath) != "" {
-		var err error
-		if cfg, err = config.Load(configPath); err != nil {
-			return nil, err
-		}
-	}
-	if strings.TrimSpace(stateDir) != "" {
-		cfg.StateDir = strings.TrimSpace(stateDir)
+	cfg, err := localConfig(configPath, stateDir)
+	if err != nil {
+		return nil, err
 	}
 	st, err := store.OpenReadOnly(cfg.DBPath())
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("no database at %s; set --state-dir or --config", cfg.DBPath())
+		return nil, fmt.Errorf("no database at %s; set ATTACHE_CONFIG, --config or --state-dir", cfg.DBPath())
 	}
 	return st, err
 }

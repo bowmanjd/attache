@@ -42,11 +42,12 @@ Then open `http://127.0.0.1:8085` in a browser. Data is stored in `./attache-sta
 The service log holds little besides warnings. To see what Atty did, run `attache show` on the machine that runs Attaché. It reads the database and agent session files directly and changes nothing, so it needs no API token, but it does need read access to the state directory. It can show every Member's Conversations.
 
 ```sh
-attache show --state-dir /var/lib/attache            # list recent Conversations
-attache show --state-dir /var/lib/attache --last     # show the newest one
-attache show --state-dir /var/lib/attache conv_123   # show one by ID
+attache show            # list recent Conversations
+attache show --last     # show the newest one
+attache show conv_123   # show one by ID
 ```
 
+- `show` and `token` find the state directory through the configuration file named by `ATTACHE_CONFIG`. The NixOS module sets this for the `attache` command it installs. Elsewhere, set it yourself, or pass `--config` or `--state-dir`.
 - Besides an ID, `show` accepts the Conversation's web address, a voice task ID, or a Home Assistant conversation ID.
 - Messages, thinking and tool calls appear in time order, including those from turns that were stopped or are still running.
 - Long tool inputs and results are shortened. `--full` prints them whole, and `--json` prints everything as JSON.
@@ -75,7 +76,7 @@ Ask Atty, in the web chat or by voice, to research something in depth or to tell
 
 The repository flake exports `packages.<system>.default`, `devShells.<system>.default`, and `nixosModules.default` (`services.attache`):
 
-- `services.attache.enable`: enable the hardened `attache.service` systemd unit.
+- `services.attache.enable`: enable the hardened `attache.service` systemd unit, and install an `attache` command that uses the service's configuration.
 - `services.attache.settings`: JSON configuration written to `/nix/store/...-attache.json` and passed to `attache serve --config`.
 - `services.attache.environmentFile`: a single path or a list of `EnvironmentFile` paths holding runtime secrets such as `ATTACHE_OIDC_CLIENT_SECRET`, `ATTACHE_HA_VOICE_TOKEN`, and `CAMOFOX_ACCESS_KEY`.
 - `services.attache.extraPath`: additional packages placed on `PATH` (for example `pi`, `bubblewrap`, `ripgrep`, `fd`, `duckdb`, `sqlite`).

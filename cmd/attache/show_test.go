@@ -207,3 +207,27 @@ func TestShowNeedsNoWriteAccess(t *testing.T) {
 		t.Error("show created the state directory")
 	}
 }
+
+func TestLocalCommandsUseConfigFromEnvironment(t *testing.T) {
+	stateDir, convID, _ := newShowState(t)
+	cfgPath := filepath.Join(t.TempDir(), "attache.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"state_dir":"`+stateDir+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ATTACHE_CONFIG", cfgPath)
+	t.Chdir(t.TempDir())
+
+	if out, err := show(t); err != nil || !strings.Contains(out, convID) {
+		t.Errorf("show = %q, %v", out, err)
+	}
+	if _, err := show(t, "--state-dir", t.TempDir()); err == nil {
+		t.Error("--state-dir should win over ATTACHE_CONFIG")
+	}
+	var out, errOut bytes.Buffer
+	if err := runWithIO([]string{"token", "list"}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Errorf("token list: %v", err)
+	}
+	if _, err := os.Stat("attache-state"); !os.IsNotExist(err) {
+		t.Error("token list ignored ATTACHE_CONFIG and made a new state directory")
+	}
+}
