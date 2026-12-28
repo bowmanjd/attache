@@ -569,7 +569,7 @@ func TestVoiceAskModelSwapBusyConfirmationAndWaitingForModel(t *testing.T) {
 	env.proxy.slotsBusy = true
 	env.proxy.mu.Unlock()
 
-	// Requesting a Shared Model swap while busy with force=false returns HTTP 200 busy_confirmation_needed.
+	// Requesting a Shared Model swap while busy with force=false returns HTTP 200 model_switch_needs_confirmation.
 	code, raw := env.doVoice(t, http.MethodPost, "/api/v1/voice/ask", env.haSecret, "alice", map[string]any{
 		"task":         "Analyze our solar output",
 		"model":        "smart-pi-think",
@@ -586,7 +586,7 @@ func TestVoiceAskModelSwapBusyConfirmationAndWaitingForModel(t *testing.T) {
 		Message        string `json:"message"`
 	}
 	_ = json.Unmarshal([]byte(raw), &busyResp)
-	if busyResp.Status != "busy_confirmation_needed" || busyResp.TaskID != "" || busyResp.Message == "" {
+	if busyResp.Status != "model_switch_needs_confirmation" || busyResp.TaskID != "" || busyResp.Message == "" {
 		t.Fatalf("unexpected busy response: %+v", busyResp)
 	}
 	env.switchMu.Lock()
@@ -638,7 +638,7 @@ func TestVoiceModelEndpointBusyDelayedAndFailureFallback(t *testing.T) {
 	env.proxy.slotsBusy = true
 	env.proxy.mu.Unlock()
 
-	// Busy with force=false returns HTTP 200 busy_confirmation_needed.
+	// Busy with force=false returns HTTP 200 model_switch_needs_confirmation.
 	code, raw := env.doVoice(t, http.MethodPost, "/api/v1/voice/model", env.haSecret, "", map[string]any{
 		"model":        "smart-pi-think",
 		"satellite_id": "assist_satellite.kitchen",
@@ -652,8 +652,8 @@ func TestVoiceModelEndpointBusyDelayedAndFailureFallback(t *testing.T) {
 		Message string `json:"message"`
 	}
 	_ = json.Unmarshal([]byte(raw), &busyResp)
-	if busyResp.Status != "busy_confirmation_needed" {
-		t.Fatalf("expected busy_confirmation_needed, got %+v", busyResp)
+	if busyResp.Status != "model_switch_needs_confirmation" {
+		t.Fatalf("expected model_switch_needs_confirmation, got %+v", busyResp)
 	}
 
 	// Idle switch returns HTTP 200 immediately, waits swap delay before calling smart-proxy, and announces readiness.

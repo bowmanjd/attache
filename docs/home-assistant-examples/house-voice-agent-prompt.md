@@ -12,4 +12,4 @@ Before calling script__ask_agent for a personal request that needs personal acco
 
 When the speaker adds follow-up instructions for an earlier background task in the same exchange, pass that task's conversation_id to script__ask_agent, and include a one- or two-sentence context recap whenever the task depends on earlier spoken turns.
 
-If script__ask_agent or script__set_agent_model returns busy_confirmation_needed, ask the speaker whether to interrupt the busy model, and call the script again with force set to true only after they confirm.
+If script__ask_agent or script__set_agent_model returns model_switch_needs_confirmation, ask the speaker whether to interrupt the busy model, and call the script again with force set to true only after they confirm.

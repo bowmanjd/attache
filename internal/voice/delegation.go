@@ -240,7 +240,7 @@ func (s *Service) Ask(ctx context.Context, speaker string, req AskRequest) (AskR
 		return AskResponse{
 			TaskID:         "",
 			ConversationID: convID,
-			Status:         "busy_confirmation_needed",
+			Status:         "model_switch_needs_confirmation",
 			Message:        models.ErrSharedModelBusy.Error(),
 		}, nil
 	}
@@ -525,7 +525,7 @@ func (s *Service) SetModel(ctx context.Context, _ string, req ModelRequest) (Mod
 		}
 		if !req.Force && modelsMgr.IsBusy(ctx) {
 			return ModelResponse{
-				Status:      "busy_confirmation_needed",
+				Status:      "model_switch_needs_confirmation",
 				Model:       target.Alias,
 				DisplayName: target.DisplayName,
 				Message:     models.ErrSharedModelBusy.Error(),
