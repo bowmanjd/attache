@@ -61,6 +61,7 @@ type Event struct {
 	Kind                 EventKind
 	Delta                string
 	StatusText           string
+	ToolName             string // set on EventAnswerStatus when a tool starts
 	FinalText            string
 	ErrorMessage         string
 	ToolSummary          *ToolSummary
@@ -1175,6 +1176,7 @@ func (a *actor) handleRecord(raw []byte) {
 			ConversationID: a.conversationID,
 			Kind:           EventAnswerStatus,
 			StatusText:     status,
+			ToolName:       te.ToolName,
 		})
 
 	case "tool_execution_end":

@@ -43,6 +43,7 @@ var definitions = []definition{
 	{name: "voice-conversation-ended"},
 	{name: "voice-delegation-system", optional: true},
 	{name: "voice-live-system", optional: true},
+	{name: "voice-progress-phrases", optional: true},
 	{name: "voice-returned-home"},
 	{name: "voice-speaker-greeting", vars: []string{"MemberName"}},
 	{name: "voice-speaker-identified", vars: []string{"MemberName"}},

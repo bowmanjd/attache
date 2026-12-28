@@ -23,6 +23,8 @@ const (
 	DefaultVoiceSwapDelay      = 3 * time.Second
 	DefaultVoiceSpillTimeout   = 60 * time.Second
 	DefaultVoiceBusyCooldown   = 30 * time.Second
+	DefaultVoiceProgress       = 10 * time.Second
+	DefaultVoiceProgressLate   = 30 * time.Second
 	DefaultAttachePipelineName = "Attaché Pipeline"
 	DefaultGroupDebounce       = 2 * time.Second
 	DefaultGroupTimeout        = 2 * time.Second
@@ -204,6 +206,11 @@ type VoiceConfig struct {
 	ModelSwapDelay     Duration `json:"model_swap_delay,omitempty"`
 	LiveSpillTimeout   Duration `json:"live_spill_timeout,omitempty"`
 	BusyCooldown       Duration `json:"busy_cooldown,omitempty"`
+	// ProgressInterval is the longest silence while a spoken reply is open.
+	ProgressInterval Duration `json:"progress_interval,omitempty"`
+	// AnnouncedProgressInterval applies once the reply has closed and Attaché has
+	// promised to announce the result.
+	AnnouncedProgressInterval Duration `json:"announced_progress_interval,omitempty"`
 }
 
 type BrowserConfig struct {
@@ -267,6 +274,9 @@ func Default() *Config {
 			ModelSwapDelay:      Duration{Duration: DefaultVoiceSwapDelay},
 			LiveSpillTimeout:    Duration{Duration: DefaultVoiceSpillTimeout},
 			BusyCooldown:        Duration{Duration: DefaultVoiceBusyCooldown},
+			ProgressInterval:    Duration{Duration: DefaultVoiceProgress},
+
+			AnnouncedProgressInterval: Duration{Duration: DefaultVoiceProgressLate},
 		},
 		Browser: BrowserConfig{
 			AccessKeyEnv:          "CAMOFOX_ACCESS_KEY",
@@ -341,6 +351,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Voice.BusyCooldown.Duration <= 0 {
 		c.Voice.BusyCooldown.Duration = DefaultVoiceBusyCooldown
+	}
+	if c.Voice.ProgressInterval.Duration <= 0 {
+		c.Voice.ProgressInterval.Duration = DefaultVoiceProgress
+	}
+	if c.Voice.AnnouncedProgressInterval.Duration <= 0 {
+		c.Voice.AnnouncedProgressInterval.Duration = DefaultVoiceProgressLate
 	}
 	if strings.TrimSpace(c.Voice.AttachePipelineName) == "" {
 		c.Voice.AttachePipelineName = DefaultAttachePipelineName

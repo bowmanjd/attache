@@ -400,6 +400,15 @@ type liveTransfer struct {
 	ack         chan struct{}
 }
 
+// spokenPiece is one part of a live reply.
+type spokenPiece struct {
+	text string
+	// beforePause marks speech that nothing may follow for a while.
+	beforePause bool
+	// progress marks a status phrase, which is not part of the answer.
+	progress bool
+}
+
 type liveTurn struct {
 	id               string
 	haConversationID string
@@ -410,7 +419,7 @@ type liveTurn struct {
 	conversationID string
 	owner          string
 	satelliteID    string
-	chunks         []string
+	chunks         []spokenPiece
 	finished       bool
 	aborted        bool
 	stopped        bool
@@ -737,16 +746,16 @@ func (s *Service) findRecentCompletedTurn(haConvID, userText string) *liveTurn {
 
 func (s *Service) replayCompletedTurn(turn *liveTurn, onChunk func(chunk string) error) LiveChatOutcome {
 	turn.mu.Lock()
-	chunks := append([]string(nil), turn.chunks...)
+	chunks := append([]spokenPiece(nil), turn.chunks...)
 	errMsg := turn.errMessage
 	turn.mu.Unlock()
 
 	wroteAny := false
 	for _, chunk := range chunks {
-		if chunk == "" {
+		if chunk.text == "" || chunk.progress {
 			continue
 		}
-		out := chunk
+		out := chunk.text
 		if wroteAny && !strings.HasPrefix(out, " ") {
 			out = " " + out
 		}
@@ -764,6 +773,7 @@ func (s *Service) replayCompletedTurn(turn *liveTurn, onChunk func(chunk string)
 func (s *Service) consumeLiveTurn(reqCtx context.Context, turn *liveTurn, startCursor int, onChunk func(chunk string) error) LiveChatOutcome {
 	cursor := startCursor
 	wroteAny := false
+	wroteAnswer := false
 	detached := false
 	detach := func() {
 		turn.mu.Lock()
@@ -801,7 +811,7 @@ func (s *Service) consumeLiveTurn(reqCtx context.Context, turn *liveTurn, startC
 
 	for {
 		turn.mu.Lock()
-		var batch []string
+		var batch []spokenPiece
 		if cursor < len(turn.chunks) {
 			batch = append(batch, turn.chunks[cursor:]...)
 			cursor = len(turn.chunks)
@@ -813,14 +823,19 @@ func (s *Service) consumeLiveTurn(reqCtx context.Context, turn *liveTurn, startC
 		turn.mu.Unlock()
 
 		for _, chunk := range batch {
-			if err := emitSpoken(chunk); err != nil {
+			text := chunk.text
+			if chunk.beforePause {
+				text += speechPadding
+			}
+			if err := emitSpoken(text); err != nil {
 				detach()
 				return LiveChatOutcome{CompletionID: turn.id, ClientDropped: true}
 			}
+			wroteAnswer = wroteAnswer || !chunk.progress
 		}
 
 		if finished {
-			if !wroteAny && errMsg != "" {
+			if !wroteAnswer && errMsg != "" {
 				_ = emitSpoken(errMsg)
 			}
 			waitCleanupBarriers(reqCtx, cleanups)
@@ -894,12 +909,17 @@ func (s *Service) runLiveTurn(turn *liveTurn, sub *events.Subscription) {
 		s.liveMu.Unlock()
 	}()
 
-	appendChunks := func(pieces []string) {
+	progress := newLiveProgress(parseProgressPhrases(s.prompts.Render("voice-progress-phrases", nil)), s.cfg.Voice.ProgressInterval.Duration)
+	defer progress.timer.Stop()
+
+	appendChunks := func(pieces []string, beforePause bool) {
 		if len(pieces) == 0 {
 			return
 		}
 		turn.mu.Lock()
-		turn.chunks = append(turn.chunks, pieces...)
+		for i, text := range pieces {
+			turn.chunks = append(turn.chunks, spokenPiece{text: text, beforePause: beforePause && i == len(pieces)-1})
+		}
 		turn.broadcastLocked()
 		turn.mu.Unlock()
 	}
@@ -947,7 +967,9 @@ func (s *Service) runLiveTurn(turn *liveTurn, sub *events.Subscription) {
 			s.recentTurns[turn.haConversationID] = turn
 		}
 		if len(tail) > 0 {
-			turn.chunks = append(turn.chunks, tail...)
+			for _, text := range tail {
+				turn.chunks = append(turn.chunks, spokenPiece{text: text})
+			}
 		}
 		turn.finished = true
 		turn.aborted = aborted
@@ -978,6 +1000,9 @@ func (s *Service) runLiveTurn(turn *liveTurn, sub *events.Subscription) {
 			finishTurn("", "", true)
 			return
 
+		case <-progress.timer.C:
+			s.sayProgress(turn, progress)
+
 		case tr := <-turn.transferCh:
 			if curSub != nil {
 				curSub.Close()
@@ -1005,7 +1030,21 @@ func (s *Service) runLiveTurn(turn *liveTurn, sub *events.Subscription) {
 				if m, ok := evt.Data.(map[string]any); ok {
 					if delta, _ := m["delta"].(string); delta != "" {
 						sawDelta = true
-						appendChunks(speechBuf.Push(delta))
+						if strings.TrimSpace(delta) != "" {
+							progress.answerArrived()
+						}
+						appendChunks(speechBuf.Push(delta), false)
+					}
+				}
+
+			case events.TypeAnswerStatus:
+				// Thinking or a tool has started, so the sentence before it is complete.
+				appendChunks(speechBuf.Flush(), true)
+				if m, ok := evt.Data.(map[string]any); ok {
+					if tool, _ := m["tool"].(string); tool != "" {
+						progress.toolStarted(tool)
+					} else {
+						progress.thinkingStarted()
 					}
 				}
 
@@ -1050,6 +1089,29 @@ func (s *Service) runLiveTurn(turn *liveTurn, sub *events.Subscription) {
 				return
 			}
 		}
+	}
+}
+
+// sayProgress speaks a status phrase in the open reply, or announces it once the
+// reply has closed. A turn whose request was dropped stays quiet until it finishes.
+func (s *Service) sayProgress(turn *liveTurn, progress *liveProgress) {
+	turn.mu.Lock()
+	defer turn.mu.Unlock()
+	listening := turn.activeClients > 0
+	wait := s.cfg.Voice.ProgressInterval.Duration
+	if !listening {
+		wait = s.cfg.Voice.AnnouncedProgressInterval.Duration
+	}
+	phrase := progress.next(wait)
+	if phrase == "" || turn.stopped {
+		return
+	}
+	switch {
+	case listening:
+		turn.chunks = append(turn.chunks, spokenPiece{text: phrase, beforePause: true, progress: true})
+		turn.broadcastLocked()
+	case turn.spilled && s.announcer != nil:
+		s.announcer.AnnounceProgress(turn.satelliteID, phrase)
 	}
 }
 

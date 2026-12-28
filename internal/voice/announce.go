@@ -37,9 +37,15 @@ type AnnouncerConfig struct {
 	HTTPClient         *http.Client
 }
 
+type announcement struct {
+	message string
+	// progress marks a status phrase, said only if the satellite is idle.
+	progress bool
+}
+
 type satelliteQueue struct {
 	mu    sync.Mutex
-	items []string
+	items []announcement
 	wake  chan struct{}
 }
 
@@ -153,6 +159,16 @@ func (a *Announcer) DefaultSatelliteID() string {
 
 // Announce enqueues a spoken announcement for satelliteID on its dedicated FIFO worker.
 func (a *Announcer) Announce(satelliteID, message string) {
+	a.enqueue(satelliteID, announcement{message: message})
+}
+
+// AnnounceProgress says a status phrase, without a chime. It is dropped when the
+// satellite is in use, because an announcement cuts off whoever is speaking to it.
+func (a *Announcer) AnnounceProgress(satelliteID, message string) {
+	a.enqueue(satelliteID, announcement{message: message, progress: true})
+}
+
+func (a *Announcer) enqueue(satelliteID string, item announcement) {
 	if a == nil || a.baseURL == "" {
 		return
 	}
@@ -160,8 +176,8 @@ func (a *Announcer) Announce(satelliteID, message string) {
 	if satID == "" {
 		satID = a.defaultSatID
 	}
-	msg := strings.TrimSpace(message)
-	if satID == "" || msg == "" {
+	item.message = strings.TrimSpace(item.message)
+	if satID == "" || item.message == "" {
 		return
 	}
 
@@ -188,7 +204,7 @@ func (a *Announcer) Announce(satelliteID, message string) {
 	if len(q.items) >= maxQueuedPerSatellite {
 		q.items = q.items[1:]
 	}
-	q.items = append(q.items, msg)
+	q.items = append(q.items, item)
 	q.mu.Unlock()
 
 	select {
@@ -226,15 +242,19 @@ func (a *Announcer) CallService(ctx context.Context, domain, service string, pay
 
 func (a *Announcer) runSatelliteWorker(satID string, q *satelliteQueue) {
 	for {
-		var next string
+		var next announcement
 		q.mu.Lock()
 		if len(q.items) > 0 {
 			next = q.items[0]
 			q.items = q.items[1:]
 		}
+		waiting := len(q.items)
 		q.mu.Unlock()
 
-		if next != "" {
+		if next.message != "" {
+			if next.progress && (waiting > 0 || !a.satelliteIdle(a.ctx, satID)) {
+				continue
+			}
 			if err := a.sendAnnouncement(a.ctx, satID, next); err != nil && !errors.Is(err, context.Canceled) {
 				slog.Warn("voice announcement failed", "satellite_id", satID, "error", err)
 			}
@@ -249,12 +269,29 @@ func (a *Announcer) runSatelliteWorker(satID string, q *satelliteQueue) {
 	}
 }
 
-func (a *Announcer) sendAnnouncement(ctx context.Context, satID, message string) error {
+// satelliteIdle reports false when Home Assistant does not say, so a missing
+// permission silences progress phrases instead of interrupting people.
+func (a *Announcer) satelliteIdle(ctx context.Context, satID string) bool {
+	_, body, err := a.requestWithAuthRetry(ctx, http.MethodGet, a.baseURL+"/api/states/"+url.PathEscape(satID), nil)
+	var entity struct {
+		State string `json:"state"`
+	}
+	if err == nil {
+		err = json.Unmarshal(body, &entity)
+	}
+	if err != nil {
+		slog.Warn("could not read satellite state", "satellite_id", satID, "error", err)
+		return false
+	}
+	return entity.State == "idle"
+}
+
+func (a *Announcer) sendAnnouncement(ctx context.Context, satID string, item announcement) error {
 	endpoint := a.baseURL + "/api/services/assist_satellite/announce"
 	payload := map[string]any{
 		"entity_id":   satID,
-		"message":     message,
-		"preannounce": true,
+		"message":     item.message,
+		"preannounce": !item.progress,
 	}
 
 	for attempt := 0; attempt <= a.maxBusyRetries; attempt++ {
@@ -285,17 +322,21 @@ func (a *Announcer) postJSONWithAuthRetry(ctx context.Context, endpoint string, 
 	if err != nil {
 		return 0, fmt.Errorf("marshal ha service payload: %w", err)
 	}
+	status, _, err := a.requestWithAuthRetry(ctx, http.MethodPost, endpoint, bodyBytes)
+	return status, err
+}
 
+func (a *Announcer) requestWithAuthRetry(ctx context.Context, method, endpoint string, bodyBytes []byte) (int, []byte, error) {
 	if a.proxyTokenFile != "" && a.currentProxyToken() == "" {
 		a.reloadProxyToken()
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
 		reqCtx, cancel := context.WithTimeout(ctx, a.requestTimeout)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+		req, err := http.NewRequestWithContext(reqCtx, method, endpoint, bytes.NewReader(bodyBytes))
 		if err != nil {
 			cancel()
-			return 0, err
+			return 0, nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 
@@ -306,11 +347,11 @@ func (a *Announcer) postJSONWithAuthRetry(ctx context.Context, endpoint string, 
 				a.reloadProxyToken()
 				continue
 			}
-			return 0, err
+			return 0, nil, err
 		}
 
 		statusCode := resp.StatusCode
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		_ = resp.Body.Close()
 		cancel()
 
@@ -319,11 +360,11 @@ func (a *Announcer) postJSONWithAuthRetry(ctx context.Context, endpoint string, 
 			continue
 		}
 		if statusCode >= 200 && statusCode < 300 {
-			return statusCode, nil
+			return statusCode, respBody, nil
 		}
-		return statusCode, fmt.Errorf("home assistant HTTP %d: %s", statusCode, strings.TrimSpace(string(respBody)))
+		return statusCode, respBody, fmt.Errorf("home assistant HTTP %d: %s", statusCode, strings.TrimSpace(string(respBody)))
 	}
-	return 0, errors.New("home assistant request exhausted auth retries")
+	return 0, nil, errors.New("home assistant request exhausted auth retries")
 }
 
 func (a *Announcer) currentProxyToken() string {

@@ -772,6 +772,27 @@ func (s *fakeState) runTurn(prompt string) {
 		return
 	}
 
+	if strings.Contains(prompt, "LIVE_SEARCH") {
+		pre := "Let me look that up for you."
+		s.emitTextDelta(pre)
+		s.writeJSON(map[string]any{"type": "tool_execution_start", "toolCallId": "call_live", "toolName": "web_search"})
+		aborted := false
+		select {
+		case <-s.abortCh:
+			aborted = true
+		case <-time.After(900 * time.Millisecond):
+		}
+		s.writeJSON(map[string]any{"type": "tool_execution_end", "toolCallId": "call_live", "toolName": "web_search"})
+		if aborted {
+			s.finishAssistant(pre, "aborted", true)
+			return
+		}
+		reply := "The search found your answer."
+		s.emitTextDelta(reply)
+		s.finishAssistant(reply, "stop", false)
+		return
+	}
+
 	if strings.Contains(prompt, "LIVE_SLOW") {
 		s.writeJSON(map[string]any{
 			"type": "message_start",

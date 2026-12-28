@@ -1369,7 +1369,7 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 		s.streamMu.Lock()
 		s.streamStatus[conv.ID] = evt.StatusText
 		s.streamMu.Unlock()
-		s.publishConvEvent(ctx, events.TypeAnswerStatus, conv.ID, conv.Participants, map[string]any{"status": evt.StatusText})
+		s.publishConvEvent(ctx, events.TypeAnswerStatus, conv.ID, conv.Participants, map[string]any{"status": evt.StatusText, "tool": evt.ToolName})
 
 	case agent.EventQueueChanged:
 		s.publishConvEvent(ctx, events.TypeQueueChanged, conv.ID, conv.Participants, map[string]any{

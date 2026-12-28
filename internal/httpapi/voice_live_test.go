@@ -56,6 +56,8 @@ type liveVoiceTestEnv struct {
 	bridgeSecret  string
 	haSecret      string
 
+	cfg          *config.Config
+	satState     string
 	haMu         sync.Mutex
 	serviceCalls []recordedServiceCall
 	announceCh   chan recordedAnnouncement
@@ -77,6 +79,10 @@ func newLiveVoiceTestEnv(t *testing.T, spillTimeout time.Duration) *liveVoiceTes
 	env.proxySrv = httptest.NewServer(env.proxy.handler())
 
 	env.haSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/states/") {
+			_ = json.NewEncoder(w).Encode(map[string]string{"state": env.satState})
+			return
+		}
 		var payload map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&payload)
 
@@ -254,6 +260,7 @@ func newLiveVoiceTestEnv(t *testing.T, spillTimeout time.Duration) *liveVoiceTes
 	handler = api.Wrap(mux)
 
 	env.server = srv
+	env.cfg = cfg
 	env.store = st
 	env.hub = hub
 	env.agent = mgr
