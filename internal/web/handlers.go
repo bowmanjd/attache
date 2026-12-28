@@ -181,6 +181,7 @@ type pageData struct {
 	Messages       []messageView
 	HistoryLoader  historyLoaderData
 	IsStreaming    bool
+	StreamStatus   string
 	SlashCommands  []agent.SlashCommand
 	MentionTargets []mentionTarget
 	SentHistory    []string
@@ -625,6 +626,7 @@ func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) 
 		Messages:       s.toMessageViews(page.Messages, active.Participants, active.Owner),
 		HistoryLoader:  loader,
 		IsStreaming:    s.chat.IsStreaming(convID),
+		StreamStatus:   s.chat.StreamStatus(convID),
 		SlashCommands:  s.chat.SlashMenuCommands(r.Context(), member, convID),
 		MentionTargets: s.buildMentionTargets(active.Participants),
 		SentHistory:    sentHistory,
@@ -1523,6 +1525,7 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 		trailingDirty   bool
 		lastDeltaEvtID  string
 		slashMenuSynced bool
+		statusShown     = true // the page may have loaded with a status
 		flushTicker     = time.NewTicker(100 * time.Millisecond)
 		keepaliveTicker = time.NewTicker(25 * time.Second)
 	)
@@ -1602,6 +1605,10 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 				}
 				if m, ok := evt.Data.(map[string]any); ok {
 					if d, ok := m["delta"].(string); ok && d != "" {
+						if statusShown && strings.TrimSpace(d) != "" {
+							statusShown = false
+							writeSSEHTML(w, rc, evt.ID, streamStatusPartial(""))
+						}
 						streamBuf.WriteString(d)
 						trailingDirty = true
 						lastDeltaEvtID = evt.ID
@@ -1616,11 +1623,8 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 				}
 				if m, ok := evt.Data.(map[string]any); ok {
 					if st, ok := m["status"].(string); ok {
-						partial := fmt.Sprintf(
-							`<hx-partial hx-target="#stream-status" hx-swap="innerHTML">%s</hx-partial>`,
-							template.HTMLEscapeString(st),
-						)
-						writeSSEHTML(w, rc, evt.ID, partial)
+						statusShown = true
+						writeSSEHTML(w, rc, evt.ID, streamStatusPartial(st))
 					}
 				}
 
@@ -1666,7 +1670,7 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 						}
 						out.WriteString(`<hx-partial hx-target="#stream-finished" hx-swap="innerHTML"></hx-partial>`)
 						out.WriteString(`<hx-partial hx-target="#stream-trailing" hx-swap="innerHTML"></hx-partial>`)
-						out.WriteString(`<hx-partial hx-target="#stream-status" hx-swap="innerHTML"></hx-partial>`)
+						out.WriteString(streamStatusPartial(""))
 						out.WriteString(s.renderStopButtonPartial(activeConvID, false))
 						if msg.ID > seenID {
 							out.WriteString(`<hx-partial hx-target="#message-list" hx-swap="beforeend">`)
@@ -1695,7 +1699,7 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 				var out strings.Builder
 				out.WriteString(`<hx-partial hx-target="#stream-finished" hx-swap="innerHTML"></hx-partial>`)
 				out.WriteString(`<hx-partial hx-target="#stream-trailing" hx-swap="innerHTML"></hx-partial>`)
-				out.WriteString(`<hx-partial hx-target="#stream-status" hx-swap="innerHTML"></hx-partial>`)
+				out.WriteString(streamStatusPartial(""))
 				out.WriteString(s.renderStopButtonPartial(activeConvID, false))
 				if m, ok := evt.Data.(map[string]any); ok {
 					if persisted, ok := m["message"].(*store.Message); ok && persisted != nil {
@@ -1720,7 +1724,7 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 				var out strings.Builder
 				out.WriteString(`<hx-partial hx-target="#stream-finished" hx-swap="innerHTML"></hx-partial>`)
 				out.WriteString(`<hx-partial hx-target="#stream-trailing" hx-swap="innerHTML"></hx-partial>`)
-				out.WriteString(`<hx-partial hx-target="#stream-status" hx-swap="innerHTML"></hx-partial>`)
+				out.WriteString(streamStatusPartial(""))
 				out.WriteString(s.renderStopButtonPartial(activeConvID, false))
 				if m, ok := evt.Data.(map[string]any); ok {
 					if sysMsg, ok := m["system_message"].(store.Message); ok {
@@ -1799,6 +1803,10 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func streamStatusPartial(text string) string {
+	return `<hx-partial hx-target="#stream-status" hx-swap="innerHTML">` + template.HTMLEscapeString(text) + `</hx-partial>`
+}
+
 func (s *Server) renderResyncPartials(ctx context.Context, member, profile, activeConvID, activeBrowserProfile string, browserCollapsible bool) string {
 	var out strings.Builder
 	out.WriteString(s.renderSidebarPartials(ctx, member, profile, activeConvID))
@@ -1806,7 +1814,7 @@ func (s *Server) renderResyncPartials(ctx context.Context, member, profile, acti
 		if page, err := s.chat.ListMessagesPage(ctx, member, activeConvID, store.MessageListOptions{Limit: s.pageSize}); err == nil {
 			out.WriteString(`<hx-partial hx-target="#stream-finished" hx-swap="innerHTML"></hx-partial>`)
 			out.WriteString(`<hx-partial hx-target="#stream-trailing" hx-swap="innerHTML"></hx-partial>`)
-			out.WriteString(`<hx-partial hx-target="#stream-status" hx-swap="innerHTML"></hx-partial>`)
+			out.WriteString(streamStatusPartial(s.chat.StreamStatus(activeConvID)))
 			out.WriteString(`<hx-partial hx-target="#message-list" hx-swap="innerHTML">`)
 			if page.HasMore && len(page.Messages) > 0 {
 				out.WriteString(s.renderHistoryLoaderHTML(historyLoaderData{

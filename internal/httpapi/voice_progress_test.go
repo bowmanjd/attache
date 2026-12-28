@@ -2,6 +2,9 @@ package httpapi_test
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -112,6 +115,70 @@ func TestLiveProgressAfterHandoverIsAnnouncedOnlyWhenIdle(t *testing.T) {
 				case <-timeout:
 					t.Fatal("the result was never announced")
 				}
+			}
+		})
+	}
+}
+
+// newTopicServer stands in for the title model, which names topics.
+func newTopicServer(t *testing.T, thinking, search string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct{ Content string }
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		reply := thinking
+		if len(req.Messages) > 0 && strings.Contains(req.Messages[0].Content, "search results") {
+			reply = search
+			if last := req.Messages[len(req.Messages)-1].Content; last != "Roasted parsnips - Example Kitchen\nRosemary oil" {
+				t.Errorf("search topic text = %q, want only result titles", last)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": reply}, "finish_reason": "stop"}},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestLiveProgressNamesTopics(t *testing.T) {
+	for _, tc := range []struct {
+		name, thinking, search string
+		want, refuse           []string
+	}{
+		{"usable", "parsnip soup", "roasted parsnips and rosemary",
+			[]string{"I'm still thinking about parsnip soup.", "I found results about roasted parsnips and rosemary."}, nil},
+		{"unusable", "parsnip soup is easy to make", "something unrelated",
+			[]string{"thinking"}, []string{"easy", "unrelated", "results about"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := newLiveVoiceTestEnv(t, 5*time.Second)
+			env.cfg.Models.TitleModel = "fast"
+			env.cfg.Models.TitleURL = newTopicServer(t, tc.thinking, tc.search).URL
+			env.cfg.Voice.ProgressInterval = config.Duration{Duration: 300 * time.Millisecond}
+
+			resp, err := env.postChatCompletions(context.Background(), env.haSecret,
+				map[string]string{"X-HA-Conversation-Id": "ha-topic"}, livePayload("PONDER dinner"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			chunks, _, _ := readOpenAISSE(t, resp)
+			spoken := strings.Join(chunks, "")
+			for _, want := range append(tc.want, "Roast the parsnips first.") {
+				if !strings.Contains(spoken, want) {
+					t.Errorf("%q was not spoken in %q", want, chunks)
+				}
+			}
+			for _, refuse := range tc.refuse {
+				if strings.Contains(spoken, refuse) {
+					t.Errorf("%q was spoken in %q", refuse, chunks)
+				}
+			}
+			if last := strings.TrimSpace(chunks[len(chunks)-1]); last != "Roast the parsnips first." {
+				t.Errorf("a phrase followed the answer: %q", last)
 			}
 		})
 	}

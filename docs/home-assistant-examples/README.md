@@ -98,6 +98,7 @@ Attaché fills silence with short status phrases, such as "I'm searching the web
 
 - `voice.progress_interval` (default `10s`) is the longest silence while a reply is open. The first phrase comes after 4 seconds, or 1 second after a tool starts.
 - After `voice.live_spill_timeout` the reply closes with "I'll tell you when it's done". Phrases then continue as announcements every `voice.announced_progress_interval` (default `30s`), but only while the satellite is idle. Attaché needs permission to read `GET /api/states/<satellite>` for this. Without it, there are no phrases after the reply closes.
-- The phrases are in `voice-progress-phrases.md`, by tool. Give each at least five words, because some speech servers hold shorter ones back. An empty file turns them off.
+- The phrases are in `progress-phrases.md`, by tool, and the web page shows them too. Give each at least five words, because some speech servers hold shorter ones back. An empty file turns them off.
+- With `models.title_model` set, that model also names topics: "I'm still thinking about ferry times." and "I found results about ...". It is sent the last 1,500 characters of thinking at most every 8 seconds, or the titles a search returned. A topic that looks wrong is dropped for the ordinary phrase. The instructions are in `progress-thinking-topic.md` and `progress-search-topic.md`.
 
 Home Assistant keeps the phrases in its own chat log for the satellite, where another conversation agent on the same satellite may see them.

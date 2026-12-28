@@ -16,6 +16,7 @@ import (
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
+	"github.com/bowmanjd/attache/internal/progress"
 	"github.com/bowmanjd/attache/internal/prompts"
 	"github.com/bowmanjd/attache/internal/store"
 )
@@ -909,8 +910,8 @@ func (s *Service) runLiveTurn(turn *liveTurn, sub *events.Subscription) {
 		s.liveMu.Unlock()
 	}()
 
-	progress := newLiveProgress(parseProgressPhrases(s.prompts.Render("voice-progress-phrases", nil)), s.cfg.Voice.ProgressInterval.Duration)
-	defer progress.timer.Stop()
+	status := newLiveProgress(progress.Parse(s.prompts.Render("progress-phrases", nil)), s.cfg.Voice.ProgressInterval.Duration)
+	defer status.timer.Stop()
 
 	appendChunks := func(pieces []string, beforePause bool) {
 		if len(pieces) == 0 {
@@ -1000,8 +1001,8 @@ func (s *Service) runLiveTurn(turn *liveTurn, sub *events.Subscription) {
 			finishTurn("", "", true)
 			return
 
-		case <-progress.timer.C:
-			s.sayProgress(turn, progress)
+		case <-status.timer.C:
+			s.sayProgress(turn, status)
 
 		case tr := <-turn.transferCh:
 			if curSub != nil {
@@ -1031,7 +1032,7 @@ func (s *Service) runLiveTurn(turn *liveTurn, sub *events.Subscription) {
 					if delta, _ := m["delta"].(string); delta != "" {
 						sawDelta = true
 						if strings.TrimSpace(delta) != "" {
-							progress.answerArrived()
+							status.answerArrived()
 						}
 						appendChunks(speechBuf.Push(delta), false)
 					}
@@ -1041,10 +1042,17 @@ func (s *Service) runLiveTurn(turn *liveTurn, sub *events.Subscription) {
 				// Thinking or a tool has started, so the sentence before it is complete.
 				appendChunks(speechBuf.Flush(), true)
 				if m, ok := evt.Data.(map[string]any); ok {
-					if tool, _ := m["tool"].(string); tool != "" {
-						progress.toolStarted(tool)
-					} else {
-						progress.thinkingStarted()
+					text, _ := m["status"].(string)
+					tool, _ := m["tool"].(string)
+					switch detail, _ := m["detail"].(string); {
+					case detail == chat.StatusDetailThinking:
+						status.topicNamed(text)
+					case detail == chat.StatusDetailFound:
+						status.resultsFound(text)
+					case tool != "":
+						status.toolStarted(tool)
+					default:
+						status.thinkingStarted()
 					}
 				}
 
@@ -1094,7 +1102,7 @@ func (s *Service) runLiveTurn(turn *liveTurn, sub *events.Subscription) {
 
 // sayProgress speaks a status phrase in the open reply, or announces it once the
 // reply has closed. A turn whose request was dropped stays quiet until it finishes.
-func (s *Service) sayProgress(turn *liveTurn, progress *liveProgress) {
+func (s *Service) sayProgress(turn *liveTurn, status *liveProgress) {
 	turn.mu.Lock()
 	defer turn.mu.Unlock()
 	listening := turn.activeClients > 0
@@ -1102,7 +1110,7 @@ func (s *Service) sayProgress(turn *liveTurn, progress *liveProgress) {
 	if !listening {
 		wait = s.cfg.Voice.AnnouncedProgressInterval.Duration
 	}
-	phrase := progress.next(wait)
+	phrase := status.next(wait)
 	if phrase == "" || turn.stopped {
 		return
 	}

@@ -40,6 +40,8 @@ type EventKind string
 const (
 	EventAnswerDelta      EventKind = "answer_delta"
 	EventAnswerStatus     EventKind = "answer_status"
+	EventThinkingDelta    EventKind = "thinking_delta"
+	EventToolFinished     EventKind = "tool_finished"
 	EventTurnCompleted    EventKind = "turn_completed"
 	EventTurnAborted      EventKind = "turn_aborted"
 	EventTurnError        EventKind = "turn_error"
@@ -48,6 +50,9 @@ const (
 	EventCompacted        EventKind = "compacted"
 	EventModelChanged     EventKind = "model_changed"
 )
+
+// thinkingChunkSize groups thinking text so that it is not one event per token.
+const thinkingChunkSize = 200
 
 type ToolSummary struct {
 	Count       int      `json:"count"`
@@ -61,7 +66,8 @@ type Event struct {
 	Kind                 EventKind
 	Delta                string
 	StatusText           string
-	ToolName             string // set on EventAnswerStatus when a tool starts
+	ToolName             string // set on EventAnswerStatus when a tool starts, and on EventToolFinished
+	ToolOutput           string // set on EventToolFinished, which is not sent for failed tools
 	FinalText            string
 	ErrorMessage         string
 	ToolSummary          *ToolSummary
@@ -856,6 +862,7 @@ type actor struct {
 	toolCallIDs       []string
 	entryIDs          []string
 	hasThinking       bool
+	thinkingBuf       strings.Builder
 	closing           bool
 	exited            bool
 
@@ -1118,6 +1125,7 @@ func (a *actor) handleRecord(raw []byte) {
 		case "thinking_start":
 			a.stateMu.Lock()
 			a.hasThinking = true
+			a.thinkingBuf.Reset()
 			a.lastActive = time.Now()
 			a.stateMu.Unlock()
 			a.mgr.emit(Event{
@@ -1129,7 +1137,16 @@ func (a *actor) handleRecord(raw []byte) {
 			a.stateMu.Lock()
 			a.hasThinking = true
 			a.lastActive = time.Now()
+			a.thinkingBuf.WriteString(mu.AssistantMessageEvent.Delta)
+			chunk := ""
+			if a.thinkingBuf.Len() >= thinkingChunkSize {
+				chunk = a.thinkingBuf.String()
+				a.thinkingBuf.Reset()
+			}
 			a.stateMu.Unlock()
+			if chunk != "" {
+				a.mgr.emit(Event{ConversationID: a.conversationID, Kind: EventThinkingDelta, Delta: chunk})
+			}
 		}
 
 	case "entry_appended":
@@ -1183,6 +1200,31 @@ func (a *actor) handleRecord(raw []byte) {
 		a.stateMu.Lock()
 		a.lastActive = time.Now()
 		a.stateMu.Unlock()
+		var te struct {
+			ToolName string `json:"toolName"`
+			IsError  bool   `json:"isError"`
+			Result   struct {
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(raw, &te); err != nil || te.IsError {
+			return
+		}
+		var output strings.Builder
+		for _, part := range te.Result.Content {
+			if part.Type == "text" {
+				output.WriteString(part.Text)
+			}
+		}
+		a.mgr.emit(Event{
+			ConversationID: a.conversationID,
+			Kind:           EventToolFinished,
+			ToolName:       te.ToolName,
+			ToolOutput:     output.String(),
+		})
 
 	case "message_end":
 		var me struct {

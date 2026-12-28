@@ -772,6 +772,31 @@ func (s *fakeState) runTurn(prompt string) {
 		return
 	}
 
+	if strings.Contains(prompt, "PONDER") {
+		update := func(kind, delta string) {
+			s.writeJSON(map[string]any{
+				"type":                  "message_update",
+				"assistantMessageEvent": map[string]any{"type": kind, "contentIndex": 0, "delta": delta},
+			})
+		}
+		update("thinking_start", "")
+		update("thinking_delta", strings.Repeat("They want a parsnip soup recipe for tonight. ", 6))
+		time.Sleep(700 * time.Millisecond)
+		s.writeJSON(map[string]any{"type": "tool_execution_start", "toolCallId": "call_ponder", "toolName": "web_search"})
+		time.Sleep(50 * time.Millisecond)
+		results := "1. Roasted parsnips - Example Kitchen\n   URL: https://example.com\n\n2. Rosemary oil"
+		s.writeJSON(map[string]any{
+			"type": "tool_execution_end", "toolCallId": "call_ponder", "toolName": "web_search", "isError": false,
+			"result": map[string]any{"content": []map[string]any{{"type": "text", "text": results}}},
+		})
+		time.Sleep(700 * time.Millisecond)
+		reply := "Roast the parsnips first."
+		s.emitTextDelta(reply)
+		time.Sleep(300 * time.Millisecond)
+		s.finishAssistant(reply, "stop", false)
+		return
+	}
+
 	if strings.Contains(prompt, "LIVE_SEARCH") {
 		pre := "Let me look that up for you."
 		s.emitTextDelta(pre)

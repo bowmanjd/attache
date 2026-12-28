@@ -344,7 +344,7 @@ func TestWebSearchPaginationArchiveDeleteAndOnDemandToolSteps(t *testing.T) {
 	var sawStatusLine, sawCollapsedDetails bool
 	for !sawCollapsedDetails {
 		data := readNextSSEData(t, reader)
-		if strings.Contains(data, `hx-target="#stream-status"`) && (strings.Contains(data, "Thinking...") || strings.Contains(data, "Using web_search...")) {
+		if strings.Contains(data, `hx-target="#stream-status"`) && strings.Contains(data, "I&#39;m searching the web now.") {
 			sawStatusLine = true
 		}
 		if strings.Contains(data, `hx-target="#message-list"`) && strings.Contains(data, "Used 1 tool") {

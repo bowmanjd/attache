@@ -5,23 +5,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bowmanjd/attache/internal/progress"
 	"github.com/bowmanjd/attache/internal/prompts"
 )
 
-func defaultProgressSections() []progressSection {
-	return parseProgressPhrases(prompts.New("").Render("voice-progress-phrases", nil))
+func defaultProgressSections() progress.Phrases {
+	return progress.Parse(prompts.New("").Render("progress-phrases", nil))
 }
 
 func TestDefaultProgressPhrasesAreLongEnoughToBeSpoken(t *testing.T) {
 	count := 0
 	for _, section := range defaultProgressSections() {
-		for _, phrase := range section.phrases {
+		for _, phrase := range section.Phrases {
 			count++
 			if len(strings.Fields(phrase)) < 5 {
-				t.Errorf("%v: %q has fewer than five words", section.names, phrase)
+				t.Errorf("%q has fewer than five words", phrase)
 			}
 			if strings.HasSuffix(phrase, "?") {
-				t.Errorf("%v: %q would reopen the microphone", section.names, phrase)
+				t.Errorf("%q would reopen the microphone", phrase)
 			}
 		}
 	}

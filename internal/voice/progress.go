@@ -1,9 +1,9 @@
 package voice
 
 import (
-	"slices"
-	"strings"
 	"time"
+
+	"github.com/bowmanjd/attache/internal/progress"
 )
 
 const (
@@ -12,6 +12,8 @@ const (
 	toolProgressDelay = time.Second
 	// A tool is not mentioned when Atty said something this recently.
 	recentSpeech = 3 * time.Second
+	// Time for one phrase to be spoken before the next.
+	phraseGap = 3 * time.Second
 
 	// Home Assistant starts speaking once a reply is longer than 60 characters, and
 	// the speech server speaks a sentence only when more text follows it. Trailing
@@ -19,48 +21,9 @@ const (
 	speechPadding = "                                                            "
 )
 
-type progressSection struct {
-	names   []string
-	phrases []string
-}
-
-// parseProgressPhrases reads the voice-progress-phrases prompt: "- phrase" lines
-// under headings that name one or more tools or activities.
-func parseProgressPhrases(text string) []progressSection {
-	var sections []progressSection
-	for line := range strings.Lines(text) {
-		line = strings.TrimSpace(line)
-		if heading, ok := strings.CutPrefix(line, "#"); ok {
-			var names []string
-			for name := range strings.SplitSeq(strings.TrimLeft(heading, "#"), ",") {
-				if name = strings.ToLower(strings.TrimSpace(name)); name != "" {
-					names = append(names, name)
-				}
-			}
-			sections = append(sections, progressSection{names: names})
-			continue
-		}
-		phrase, ok := strings.CutPrefix(line, "- ")
-		if phrase = strings.TrimSpace(phrase); ok && phrase != "" && len(sections) > 0 {
-			last := &sections[len(sections)-1]
-			last.phrases = append(last.phrases, phrase)
-		}
-	}
-	return sections
-}
-
-func (p progressSection) matches(name string) bool {
-	return slices.ContainsFunc(p.names, func(pattern string) bool {
-		if prefix, ok := strings.CutSuffix(pattern, "*"); ok {
-			return strings.HasPrefix(name, prefix)
-		}
-		return name == pattern
-	})
-}
-
 // liveProgress decides what to say, and when, while a live turn has no answer yet.
 type liveProgress struct {
-	sections []progressSection
+	sections progress.Phrases
 	interval time.Duration
 	timer    *time.Timer
 
@@ -69,9 +32,14 @@ type liveProgress struct {
 	mentioned  map[int]bool
 	repeats    map[int]int
 	lastSpeech time.Time
+
+	topic      string // phrase that names what the model is thinking about
+	found      string // phrase that says what a search found
+	lastFound  time.Time
+	lastPhrase time.Time
 }
 
-func newLiveProgress(sections []progressSection, interval time.Duration) *liveProgress {
+func newLiveProgress(sections progress.Phrases, interval time.Duration) *liveProgress {
 	return &liveProgress{
 		sections:  sections,
 		interval:  interval,
@@ -82,21 +50,36 @@ func newLiveProgress(sections []progressSection, interval time.Duration) *livePr
 	}
 }
 
-func (p *liveProgress) section(name string) int {
-	return slices.IndexFunc(p.sections, func(s progressSection) bool { return s.matches(name) })
-}
-
 func (p *liveProgress) thinkingStarted() {
 	p.usingTools = false
+	p.topic = ""
+}
+
+// topicNamed replaces the next plain thinking phrase.
+func (p *liveProgress) topicNamed(phrase string) {
+	p.topic = phrase
+}
+
+// resultsFound says what a search found, unless another search was just described.
+func (p *liveProgress) resultsFound(phrase string) {
+	if !p.lastFound.IsZero() && time.Since(p.lastFound) < p.interval {
+		return
+	}
+	p.lastFound = time.Now()
+	p.found = phrase
+	p.timer.Reset(p.soon())
+}
+
+// soon is a short wait that lets a quick answer, or the phrase being spoken, finish first.
+func (p *liveProgress) soon() time.Duration {
+	return min(p.interval, max(toolProgressDelay, phraseGap-time.Since(p.lastPhrase)))
 }
 
 func (p *liveProgress) toolStarted(tool string) {
 	p.usingTools = true
-	idx := p.section(strings.ToLower(tool))
-	if idx < 0 {
-		idx = p.section("other tools")
-	}
-	if idx < 0 || p.mentioned[idx] || len(p.sections[idx].phrases) == 0 {
+	p.topic = ""
+	idx := p.sections.FindTool(tool)
+	if idx < 0 || p.mentioned[idx] || len(p.sections[idx].Phrases) == 0 {
 		return
 	}
 	if !p.lastSpeech.IsZero() && time.Since(p.lastSpeech) < recentSpeech {
@@ -104,33 +87,44 @@ func (p *liveProgress) toolStarted(tool string) {
 		return
 	}
 	p.pending = idx
-	p.timer.Reset(min(toolProgressDelay, p.interval))
+	p.timer.Reset(p.soon())
 }
 
 // answerArrived restarts the wait, since the listener is hearing the answer.
 func (p *liveProgress) answerArrived() {
 	p.lastSpeech = time.Now()
 	p.pending = -1
+	p.found = ""
 	p.timer.Reset(p.interval)
 }
 
 // next returns the phrase to say now, or "", and starts the wait for another.
 func (p *liveProgress) next(wait time.Duration) string {
 	p.timer.Reset(wait)
+	p.lastPhrase = time.Now()
+	if phrase := p.found; phrase != "" {
+		p.found = ""
+		p.pending = -1
+		return phrase
+	}
 	if idx := p.pending; idx >= 0 {
 		p.pending = -1
 		p.mentioned[idx] = true
-		return p.sections[idx].phrases[0]
+		return p.sections[idx].Phrases[0]
 	}
-	name := "thinking"
+	if phrase := p.topic; phrase != "" && !p.usingTools {
+		p.topic = ""
+		return phrase
+	}
+	name := progress.Thinking
 	if p.usingTools {
-		name = "working"
+		name = progress.Working
 	}
-	idx := p.section(name)
-	if idx < 0 || len(p.sections[idx].phrases) == 0 {
+	idx := p.sections.Find(name)
+	if idx < 0 || len(p.sections[idx].Phrases) == 0 {
 		return ""
 	}
-	phrases := p.sections[idx].phrases
+	phrases := p.sections[idx].Phrases
 	phrase := phrases[p.repeats[idx]%len(phrases)]
 	p.repeats[idx]++
 	return phrase

@@ -20,6 +20,7 @@ import (
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/models"
+	"github.com/bowmanjd/attache/internal/progress"
 	"github.com/bowmanjd/attache/internal/prompts"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
@@ -109,6 +110,7 @@ type Service struct {
 
 	streamMu      sync.Mutex
 	streamStatus  map[string]string
+	activity      map[string]*streamActivity
 	turnStart     map[string]string // Conversation ID to the event ID just before its running turn
 	ownerExtCache map[string][]agent.AvailableModel
 }
@@ -127,6 +129,7 @@ func NewService(cfg *config.Config, st *store.Store, mgr *agent.Manager, hub *ev
 		bgCancel:      bgCancel,
 		group:         newGroupCoordinator(),
 		streamStatus:  make(map[string]string),
+		activity:      make(map[string]*streamActivity),
 		turnStart:     make(map[string]string),
 		ownerExtCache: make(map[string][]agent.AvailableModel),
 	}
@@ -1362,14 +1365,35 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 
 	case agent.EventAnswerDelta:
 		s.markTurnStart(conv.ID)
+		s.streamMu.Lock()
+		if strings.TrimSpace(evt.Delta) != "" {
+			delete(s.streamStatus, conv.ID)
+			act := s.activityLocked(conv.ID)
+			act.step++
+			act.answer++
+		}
+		s.streamMu.Unlock()
 		s.publishConvEvent(ctx, events.TypeAnswerDelta, conv.ID, conv.Participants, map[string]any{"delta": evt.Delta})
 
 	case agent.EventAnswerStatus:
 		s.markTurnStart(conv.ID)
+		status := progress.Parse(s.prompts.Render("progress-phrases", nil)).Status(evt.ToolName, evt.StatusText)
 		s.streamMu.Lock()
-		s.streamStatus[conv.ID] = evt.StatusText
+		act := s.activityLocked(conv.ID)
+		act.step++
+		act.thinking = ""
+		if evt.ToolName == "" && s.streamStatus[conv.ID] != "" && time.Since(act.foundAt) < foundShownTime {
+			status = s.streamStatus[conv.ID]
+		}
+		s.streamStatus[conv.ID] = status
 		s.streamMu.Unlock()
-		s.publishConvEvent(ctx, events.TypeAnswerStatus, conv.ID, conv.Participants, map[string]any{"status": evt.StatusText, "tool": evt.ToolName})
+		s.publishConvEvent(ctx, events.TypeAnswerStatus, conv.ID, conv.Participants, map[string]any{"status": status, "tool": evt.ToolName})
+
+	case agent.EventThinkingDelta:
+		s.noteThinking(conv.ID, evt.Delta)
+
+	case agent.EventToolFinished:
+		s.noteToolResult(conv.ID, evt.ToolName, evt.ToolOutput)
 
 	case agent.EventQueueChanged:
 		s.publishConvEvent(ctx, events.TypeQueueChanged, conv.ID, conv.Participants, map[string]any{
@@ -1487,9 +1511,17 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 	}
 }
 
+// StreamStatus returns what Atty is doing now, or "" when idle or answering.
+func (s *Service) StreamStatus(convID string) string {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	return s.streamStatus[convID]
+}
+
 func (s *Service) clearStreamStatus(convID string) {
 	s.streamMu.Lock()
 	delete(s.streamStatus, convID)
+	delete(s.activity, convID)
 	delete(s.turnStart, convID)
 	s.streamMu.Unlock()
 }
@@ -1660,13 +1692,20 @@ func (s *Service) requestAutoTitle(ctx context.Context, endpoint, model, userMsg
 			},
 		},
 	}
-	bodyBytes, err := json.Marshal(reqPayload)
+	title, _, err := s.askTitleModel(ctx, endpoint, reqPayload)
+	return cleanGeneratedTitle(title), err
+}
+
+// askTitleModel sends one chat completion request and reports whether the reply
+// was cut off at its token limit.
+func (s *Service) askTitleModel(ctx context.Context, endpoint string, payload map[string]any) (reply string, truncated bool, err error) {
+	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if strings.TrimSpace(s.cfg.Pi.APIKey) != "" {
@@ -1675,12 +1714,12 @@ func (s *Service) requestAutoTitle(ctx context.Context, endpoint, model, userMsg
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("title model HTTP %d", resp.StatusCode)
+		return "", false, fmt.Errorf("title model HTTP %d", resp.StatusCode)
 	}
 
 	var parsed struct {
@@ -1688,15 +1727,16 @@ func (s *Service) requestAutoTitle(ctx context.Context, endpoint, model, userMsg
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&parsed); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if len(parsed.Choices) == 0 {
-		return "", nil
+		return "", false, nil
 	}
-	return cleanGeneratedTitle(parsed.Choices[0].Message.Content), nil
+	return parsed.Choices[0].Message.Content, parsed.Choices[0].FinishReason == "length", nil
 }
 
 func cleanGeneratedTitle(raw string) string {
