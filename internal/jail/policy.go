@@ -32,6 +32,9 @@ type Policy struct {
 
 	Env            map[string]string `json:"env,omitempty"`
 	CommandTimeout config.Duration   `json:"command_timeout,omitempty"`
+	ProxyURL       string            `json:"proxy_url,omitempty"`
+	ProxyTokenFile string            `json:"proxy_token_file,omitempty"`
+	NoProxy        string            `json:"no_proxy,omitempty"`
 }
 
 // PolicyFromConfig expands config templates and builds the default + configured path policy.
@@ -44,6 +47,12 @@ func PolicyFromConfig(cfg *config.Config, configPath string) *Policy {
 		Enabled:        cfg.Sandbox.Enabled,
 		Env:            cfg.Sandbox.Env,
 		CommandTimeout: cfg.Sandbox.CommandTimeout,
+	}
+
+	if tokenFile := absClean(cfg.Sandbox.ProxyTokenFile); tokenFile != "" {
+		p.ProxyURL = strings.TrimSpace(cfg.Pi.ProxyURL)
+		p.ProxyTokenFile = tokenFile
+		p.NoProxy = cfg.Pi.NoProxy
 	}
 
 	members := collectMembers(cfg)
@@ -104,6 +113,7 @@ func PolicyFromConfig(cfg *config.Config, configPath string) *Policy {
 		absClean(cfg.ResolveMembersFile()),
 		absClean(cfg.Pi.ProxyTokenFile),
 		absClean(cfg.Voice.ProxyTokenFile),
+		absClean(cfg.Sandbox.ProxyTokenFile),
 		absClean(filepath.Join(cfg.AgentDirForOwner("household"), "auth.json")),
 	}
 	for _, m := range members {

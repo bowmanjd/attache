@@ -128,6 +128,9 @@ type SandboxConfig struct {
 	Env map[string]string `json:"env,omitempty"`
 	// CommandTimeout stops any shell command that runs longer. Zero means no limit.
 	CommandTimeout Duration `json:"command_timeout,omitempty"`
+	// ProxyTokenFile lets shell commands use pi.proxy_url with this token. Commands can read
+	// the token, so give it only the access that scripts need.
+	ProxyTokenFile string `json:"proxy_token_file,omitempty"`
 }
 
 type AttachmentsConfig struct {

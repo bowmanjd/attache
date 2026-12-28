@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,7 +33,7 @@ type ShellRequest struct {
 // FilterEnv builds a strict allowlisted environment for jailed shell commands,
 // stripping ATTACHE_AGENT_TOKEN, ATTACHE_INTERNAL_URL, CREDENTIALS_DIRECTORY,
 // and all gateway secrets while preserving the standard baseline and ATTACHE_MEMBER.
-// Proxy variables are stripped too, because the proxy URL contains an access token.
+// The agent's proxy variables are stripped too, because their URL contains its access token.
 func FilterEnv(environ []string) []string {
 	out := make([]string, 0, len(environ))
 	for _, entry := range environ {
@@ -45,6 +46,28 @@ func FilterEnv(environ []string) []string {
 		}
 	}
 	return out
+}
+
+// proxyEnv returns proxy variables that use the token meant for shell commands.
+// The token is read for each command because it is renewed while Attaché runs.
+func (p *Policy) proxyEnv() ([]string, error) {
+	if p.ProxyURL == "" || p.ProxyTokenFile == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(p.ProxyTokenFile)
+	if err != nil {
+		return nil, fmt.Errorf("read proxy token: %w", err)
+	}
+	proxy, err := url.Parse(p.ProxyURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse proxy URL: %w", err)
+	}
+	proxy.User = url.UserPassword("attache", strings.TrimSpace(string(raw)))
+	env := []string{"HTTPS_PROXY=" + proxy.String(), "https_proxy=" + proxy.String()}
+	if p.NoProxy != "" {
+		env = append(env, "NO_PROXY="+p.NoProxy, "no_proxy="+p.NoProxy)
+	}
+	return env, nil
 }
 
 // commandEnv filters environ and then applies the configured variables, which win.
@@ -199,6 +222,11 @@ func (p *Policy) RunShell(ctx context.Context, req ShellRequest) (int, error) {
 	}
 
 	cmd.Env = p.commandEnv(baseEnv)
+	proxyEnv, err := p.proxyEnv()
+	if err != nil && req.Stderr != nil {
+		fmt.Fprintf(req.Stderr, "Continuing without the credential proxy: %v\n", err)
+	}
+	cmd.Env = append(cmd.Env, proxyEnv...)
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Stdin = req.Stdin
 	cmd.Stdout = req.Stdout

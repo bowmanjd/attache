@@ -487,6 +487,55 @@ func TestRunShellAppliesConfiguredEnvFromPolicyFile(t *testing.T) {
 	}
 }
 
+func TestRunShellUsesOnlyTheScriptProxyToken(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "scripts-token")
+	writeTestFile(t, tokenFile, "script-token\n")
+
+	cfg := config.Default()
+	cfg.StateDir = filepath.Join(dir, "state")
+	cfg.Sandbox.Enabled = false
+	cfg.Sandbox.ProxyTokenFile = tokenFile
+	cfg.Pi.ProxyURL = "http://127.0.0.1:8119"
+	cfg.Pi.NoProxy = "localhost"
+	policy := jail.PolicyFromConfig(cfg, "")
+
+	if err := policy.CheckPath(jail.ModeRead, dir, tokenFile); err == nil {
+		t.Error("the script proxy token file is readable by file tools")
+	}
+
+	run := func() (string, string) {
+		var stdout, stderr bytes.Buffer
+		code, err := policy.RunShell(context.Background(), jail.ShellRequest{
+			Cwd:     dir,
+			Command: `echo "$HTTPS_PROXY $https_proxy $NO_PROXY"`,
+			Stdout:  &stdout,
+			Stderr:  &stderr,
+			Environ: []string{"PATH=" + os.Getenv("PATH"), "HTTPS_PROXY=http://attache:agent-token@127.0.0.1:8119"},
+		})
+		if err != nil || code != 0 {
+			t.Fatalf("RunShell = %d, %v", code, err)
+		}
+		return stdout.String(), stderr.String()
+	}
+
+	const proxy = "http://attache:script-token@127.0.0.1:8119"
+	if got, _ := run(); got != proxy+" "+proxy+" localhost\n" {
+		t.Errorf("proxy variables = %q", got)
+	}
+
+	if err := os.Remove(tokenFile); err != nil {
+		t.Fatal(err)
+	}
+	out, stderr := run()
+	if strings.Contains(out, "token") {
+		t.Errorf("a token was passed without the script token file: %q", out)
+	}
+	if !strings.Contains(stderr, "without the credential proxy") {
+		t.Errorf("stderr = %q", stderr)
+	}
+}
+
 func TestRunShellStopsCommandAtTimeout(t *testing.T) {
 	bwrapErr := exec.Command("bwrap", "--ro-bind", "/", "/", "--unshare-user", "--unshare-pid", "--proc", "/proc", "--", "true").Run()
 	for _, sandboxed := range []bool{false, true} {

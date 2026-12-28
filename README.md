@@ -60,8 +60,7 @@ Atty can write scripts and run them with its `bash` tool. Every command runs ins
 - `env`: variables set for shell commands only, for example `PATH` to choose the available languages, or `TMPDIR` and `HOME` to name a writable directory. Commands can read these values, so do not put secrets here.
 - `command_timeout`: the longest any command may run, such as `"15m"`. There is no limit by default.
 - `hidden_paths`: more files and directories to hide. Include sockets that would let a script control something outside the sandbox. End a directory with `/` if it may not exist when Attaché starts.
-
-Commands do not receive the `pi.proxy_url` proxy settings, because that address contains an access token. Atty's own tools still use the proxy.
+- `proxy_token_file`: lets commands use the credential proxy at `pi.proxy_url`, with the token in this file. Commands never receive `pi.proxy_token_file`, the token Atty's own tools use. Commands can read the token they are given, so allow it only what scripts need. Set the certificate variables your languages use, such as `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS`, in `env`.
 
 Keep `/tmp` out of `writable_paths`. Atty's agent process runs outside the sandbox and uses `/tmp`, so a script able to write there might affect it. Use a separate directory.
 
