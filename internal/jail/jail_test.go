@@ -3,6 +3,7 @@ package jail_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -192,7 +193,7 @@ func writeTestFile(t *testing.T, path, content string) {
 	}
 }
 
-func TestFilterEnvStripsSecretsAndPreservesSafeAndProxyVars(t *testing.T) {
+func TestFilterEnvStripsSecretsAndProxyVars(t *testing.T) {
 	input := []string{
 		"PATH=/usr/bin:/bin",
 		"HOME=/home/tester",
@@ -235,9 +236,7 @@ func TestFilterEnvStripsSecretsAndPreservesSafeAndProxyVars(t *testing.T) {
 
 	wantPresent := []string{
 		"PATH", "HOME", "LANG", "LC_ALL", "LC_TIME", "TZ", "TMPDIR",
-		"ATTACHE_MEMBER",
-		"HTTPS_PROXY", "https_proxy", "NODE_USE_ENV_PROXY",
-		"NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "NO_PROXY", "no_proxy",
+		"ATTACHE_MEMBER", "SSL_CERT_FILE",
 	}
 	for _, k := range wantPresent {
 		if _, ok := gotMap[k]; !ok {
@@ -246,6 +245,8 @@ func TestFilterEnvStripsSecretsAndPreservesSafeAndProxyVars(t *testing.T) {
 	}
 
 	wantStripped := []string{
+		"HTTPS_PROXY", "https_proxy", "NODE_USE_ENV_PROXY",
+		"NODE_EXTRA_CA_CERTS", "NO_PROXY", "no_proxy",
 		"ATTACHE_AGENT_TOKEN",
 		"ATTACHE_INTERNAL_URL",
 		"CREDENTIALS_DIRECTORY",
@@ -300,7 +301,7 @@ func TestRunShellDisabledSandboxStillFiltersEnvAndRejectsHiddenCwd(t *testing.T)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0 (stderr=%s)", code, stderr.String())
 	}
-	want := "member=alice proxy=http://attache:tok@127.0.0.1:8119 token= internal= cred=\n"
+	want := "member=alice proxy= token= internal= cred=\n"
 	if stdout.String() != want {
 		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
 	}
@@ -436,7 +437,7 @@ echo "ENV_CAMOFOX=${CAMOFOX_ACCESS_KEY:-}"
 		"SECRET_DIR_COUNT=0",
 		"SECRET_DIR_MODE=700",
 		"ENV_MEMBER=alice",
-		"ENV_PROXY=http://attache:tok@127.0.0.1:8119",
+		"ENV_PROXY=\n",
 		"ENV_TOKEN=\n",
 		"ENV_CAMOFOX=\n",
 	} {
@@ -452,6 +453,75 @@ echo "ENV_CAMOFOX=${CAMOFOX_ACCESS_KEY:-}"
 	time.Sleep(150 * time.Millisecond)
 	if pgrepOut, err := exec.Command("pgrep", "-f", marker).CombinedOutput(); err == nil && len(bytes.TrimSpace(pgrepOut)) > 0 {
 		t.Errorf("background job %q survived jail-shell exit: %s", marker, string(pgrepOut))
+	}
+}
+
+func TestRunShellAppliesConfiguredEnvFromPolicyFile(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.StateDir = filepath.Join(dir, "state")
+	cfg.Sandbox.Enabled = false
+	cfg.Sandbox.Env = map[string]string{"TMPDIR": "/scratch/tmp", "PIP_NO_INDEX": "1"}
+
+	policyFile := filepath.Join(dir, "jail-policy.json")
+	if err := jail.WritePolicyFile(policyFile, jail.PolicyFromConfig(cfg, "")); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := jail.LoadPolicyFile(policyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout bytes.Buffer
+	code, err := policy.RunShell(context.Background(), jail.ShellRequest{
+		Cwd:     dir,
+		Command: `echo "$TMPDIR $PIP_NO_INDEX"`,
+		Stdout:  &stdout,
+		Environ: []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=/tmp"},
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("RunShell = %d, %v", code, err)
+	}
+	if got, want := stdout.String(), "/scratch/tmp 1\n"; got != want {
+		t.Fatalf("stdout = %q, want %q", got, want)
+	}
+}
+
+func TestRunShellStopsCommandAtTimeout(t *testing.T) {
+	bwrapErr := exec.Command("bwrap", "--ro-bind", "/", "/", "--unshare-user", "--unshare-pid", "--proc", "/proc", "--", "true").Run()
+	for _, sandboxed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sandboxed=%t", sandboxed), func(t *testing.T) {
+			if sandboxed && bwrapErr != nil {
+				t.Skipf("bwrap unavailable: %v", bwrapErr)
+			}
+			dir := t.TempDir()
+			cfg := config.Default()
+			cfg.StateDir = filepath.Join(dir, "state")
+			cfg.Sandbox.Enabled = sandboxed
+			cfg.Sandbox.CommandTimeout = config.Duration{Duration: 300 * time.Millisecond}
+			policy := jail.PolicyFromConfig(cfg, "")
+
+			var stdout, stderr bytes.Buffer
+			start := time.Now()
+			code, err := policy.RunShell(context.Background(), jail.ShellRequest{
+				Cwd:     dir,
+				Command: "echo started; exec sleep 30",
+				Stdout:  &stdout,
+				Stderr:  &stderr,
+			})
+			if err != nil {
+				t.Fatalf("RunShell error = %v", err)
+			}
+			if code != 124 {
+				t.Errorf("exit code = %d, want 124", code)
+			}
+			if elapsed := time.Since(start); elapsed > 10*time.Second {
+				t.Errorf("command ran for %s after a 300ms limit", elapsed)
+			}
+			if !strings.Contains(stdout.String(), "started") || !strings.Contains(stderr.String(), "300ms limit") {
+				t.Errorf("stdout = %q, stderr = %q", stdout.String(), stderr.String())
+			}
+		})
 	}
 }
 

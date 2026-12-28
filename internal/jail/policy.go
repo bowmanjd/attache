@@ -29,6 +29,9 @@ type Policy struct {
 	HiddenFiles   []string `json:"hidden_files"`
 	HiddenDirs    []string `json:"hidden_dirs"`
 	HiddenGlobs   []string `json:"hidden_globs"`
+
+	Env            map[string]string `json:"env,omitempty"`
+	CommandTimeout config.Duration   `json:"command_timeout,omitempty"`
 }
 
 // PolicyFromConfig expands config templates and builds the default + configured path policy.
@@ -38,7 +41,9 @@ func PolicyFromConfig(cfg *config.Config, configPath string) *Policy {
 	}
 
 	p := &Policy{
-		Enabled: cfg.Sandbox.Enabled,
+		Enabled:        cfg.Sandbox.Enabled,
+		Env:            cfg.Sandbox.Env,
+		CommandTimeout: cfg.Sandbox.CommandTimeout,
 	}
 
 	members := collectMembers(cfg)

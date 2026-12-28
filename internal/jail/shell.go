@@ -5,12 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 )
+
+// timeoutExitCode matches the coreutils timeout command.
+const timeoutExitCode = 124
 
 type ShellRequest struct {
 	Cwd         string
@@ -25,8 +31,8 @@ type ShellRequest struct {
 
 // FilterEnv builds a strict allowlisted environment for jailed shell commands,
 // stripping ATTACHE_AGENT_TOKEN, ATTACHE_INTERNAL_URL, CREDENTIALS_DIRECTORY,
-// and all gateway secrets while preserving standard baseline, ATTACHE_MEMBER,
-// and oblivigate proxy variables.
+// and all gateway secrets while preserving the standard baseline and ATTACHE_MEMBER.
+// Proxy variables are stripped too, because the proxy URL contains an access token.
 func FilterEnv(environ []string) []string {
 	out := make([]string, 0, len(environ))
 	for _, entry := range environ {
@@ -41,16 +47,29 @@ func FilterEnv(environ []string) []string {
 	return out
 }
 
+// commandEnv filters environ and then applies the configured variables, which win.
+func (p *Policy) commandEnv(environ []string) []string {
+	filtered := FilterEnv(environ)
+	out := make([]string, 0, len(filtered)+len(p.Env))
+	for _, entry := range filtered {
+		k, _, _ := strings.Cut(entry, "=")
+		if _, configured := p.Env[k]; !configured {
+			out = append(out, entry)
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(p.Env)) {
+		out = append(out, k+"="+p.Env[k])
+	}
+	return out
+}
+
 func isAllowedShellEnv(k string) bool {
 	if strings.HasPrefix(k, "LC_") {
 		return true
 	}
 	switch k {
 	case "PATH", "HOME", "LANG", "TZ", "TMPDIR", "TERM", "USER", "LOGNAME",
-		"ATTACHE_MEMBER",
-		"HTTPS_PROXY", "https_proxy",
-		"NODE_USE_ENV_PROXY", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
-		"NO_PROXY", "no_proxy":
+		"ATTACHE_MEMBER", "SSL_CERT_FILE":
 		return true
 	}
 	return false
@@ -155,7 +174,13 @@ func (p *Policy) RunShell(ctx context.Context, req ShellRequest) (int, error) {
 	if baseEnv == nil {
 		baseEnv = os.Environ()
 	}
-	filteredEnv := FilterEnv(baseEnv)
+
+	limit := p.CommandTimeout.Duration
+	if limit > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, limit)
+		defer cancel()
+	}
 
 	var cmd *exec.Cmd
 	if p.Enabled {
@@ -173,12 +198,19 @@ func (p *Policy) RunShell(ctx context.Context, req ShellRequest) (int, error) {
 		cmd.Dir = absCwd
 	}
 
-	cmd.Env = filteredEnv
+	cmd.Env = p.commandEnv(baseEnv)
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Stdin = req.Stdin
 	cmd.Stdout = req.Stdout
 	cmd.Stderr = req.Stderr
 
 	if err := cmd.Run(); err != nil {
+		if limit > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if req.Stderr != nil {
+				fmt.Fprintf(req.Stderr, "\nCommand stopped: it ran longer than the %s limit.\n", limit)
+			}
+			return timeoutExitCode, nil
+		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			return exitErr.ExitCode(), nil

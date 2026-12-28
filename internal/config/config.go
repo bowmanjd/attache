@@ -124,6 +124,10 @@ type SandboxConfig struct {
 	Enabled       bool     `json:"enabled"`
 	WritablePaths []string `json:"writable_paths,omitempty"`
 	HiddenPaths   []string `json:"hidden_paths,omitempty"`
+	// Env is set for shell commands only. Commands can read it, so never put secrets here.
+	Env map[string]string `json:"env,omitempty"`
+	// CommandTimeout stops any shell command that runs longer. Zero means no limit.
+	CommandTimeout Duration `json:"command_timeout,omitempty"`
 }
 
 type AttachmentsConfig struct {

@@ -53,6 +53,18 @@ attache show conv_123   # show one by ID
 - Long tool inputs and results are shortened. `--full` prints them whole, and `--json` prints everything as JSON.
 - For voice Conversations, the header lists the Home Assistant conversation IDs, which also appear in Home Assistant's Assist pipeline runs.
 
+## Shell Commands and Scripts
+
+Atty can write scripts and run them with its `bash` tool. Every command runs inside `bubblewrap`: the filesystem is read-only except for `sandbox.writable_paths`, and files holding credentials are hidden. Commands do have network access. These settings under `sandbox` in the JSON configuration control the rest:
+
+- `env`: variables set for shell commands only, for example `PATH` to choose the available languages, or `TMPDIR` and `HOME` to name a writable directory. Commands can read these values, so do not put secrets here.
+- `command_timeout`: the longest any command may run, such as `"15m"`. There is no limit by default.
+- `hidden_paths`: more files and directories to hide. Include sockets that would let a script control something outside the sandbox. End a directory with `/` if it may not exist when Attaché starts.
+
+Commands do not receive the `pi.proxy_url` proxy settings, because that address contains an access token. Atty's own tools still use the proxy.
+
+Keep `/tmp` out of `writable_paths`. Atty's agent process runs outside the sandbox and uses `/tmp`, so a script able to write there might affect it. Use a separate directory.
+
 ## Customizing Prompts
 
 The default prompts are the Markdown files in `internal/prompts/defaults/`, embedded in the binary. To change them, set `prompts_dir` in the JSON configuration and put files with the same names in that directory. A prompt without a file there uses its default.
