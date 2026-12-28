@@ -28,6 +28,7 @@ Then open `http://127.0.0.1:8085` in a browser. Data is stored in `./attache-sta
 
 - `attache serve [--config path] [--dev-member name]`: start the gateway and web UI.
 - `attache token <create-bridge|list|revoke> [flags]`: manage API tokens directly against the SQLite database.
+- `attache show [flags] [conversation]`: print a Conversation with its thinking, tool calls and tool results. See [Reading Conversation History](#reading-conversation-history).
 - `attache ask [flags] [prompt]`: send a prompt via the HTTP API (`ATTACHE_URL`, `ATTACHE_TOKEN`) and stream the response.
 - `attache conversations [flags]`: list Conversations accessible to the configured API token.
 - `attache status [flags]`: show identity and model status from the running gateway.
@@ -35,6 +36,21 @@ Then open `http://127.0.0.1:8085` in a browser. Data is stored in `./attache-sta
 - `attache prompts list DIR`: show which prompts DIR overrides, the variables each prompt accepts, and any invalid files (nonzero exit status if there are any).
 - `attache prompts export DIR`: write the default prompts into DIR without replacing existing files.
 - `attache jail-shell` and `attache check-path`: internal sandbox helpers invoked by `attache-secret-guard.ts`.
+
+## Reading Conversation History
+
+The service log holds little besides warnings. To see what Atty did, run `attache show` on the machine that runs Attaché. It reads the database and agent session files directly and changes nothing, so it needs no API token, but it does need read access to the state directory. It can show every Member's Conversations.
+
+```sh
+attache show --state-dir /var/lib/attache            # list recent Conversations
+attache show --state-dir /var/lib/attache --last     # show the newest one
+attache show --state-dir /var/lib/attache conv_123   # show one by ID
+```
+
+- Besides an ID, `show` accepts the Conversation's web address, a voice task ID, or a Home Assistant conversation ID.
+- Messages, thinking and tool calls appear in time order, including those from turns that were stopped or are still running.
+- Long tool inputs and results are shortened. `--full` prints them whole, and `--json` prints everything as JSON.
+- For voice Conversations, the header lists the Home Assistant conversation IDs, which also appear in Home Assistant's Assist pipeline runs.
 
 ## Customizing Prompts
 

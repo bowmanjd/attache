@@ -65,7 +65,7 @@ func run(args []string) error {
 
 func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: attache <serve|jail-shell|check-path|token|ask|conversations|status|model|prompts> [flags]")
+		return errors.New("usage: attache <serve|jail-shell|check-path|token|show|ask|conversations|status|model|prompts> [flags]")
 	}
 	switch args[0] {
 	case "serve":
@@ -76,6 +76,8 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return runCheckPath(args[1:])
 	case "token":
 		return runToken(args[1:], stdout, stderr)
+	case "show":
+		return runShow(args[1:], stdout, stderr)
 	case "ask":
 		return runAsk(args[1:], stdin, stdout, stderr)
 	case "conversations":

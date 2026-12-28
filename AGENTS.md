@@ -8,7 +8,7 @@ Read @AGENTS.local.md before starting work. The file is personal, untracked, and
 
 ## Repository Layout
 
-- `cmd/attache/`: single binary entrypoint (`serve`, `jail-shell`, `check-path`, `token`, `ask`, `conversations`, `status`, `model`).
+- `cmd/attache/`: single binary entrypoint (`serve`, `jail-shell`, `check-path`, `token`, `show`, `ask`, `conversations`, `status`, `model`).
 - `internal/config/`: JSON configuration parsing, validation, `{member}` path template expansion, and `--dev-member` loopback guard.
 - `internal/prompts/`: every prompt sent to a model, as Markdown in `defaults/`, with overrides from `prompts_dir`. Put new prompt text here, not in Go strings.
 - `internal/store/`: `modernc.org/sqlite` WAL persistence, schema migrations for all 14 gateway tables, external-content FTS5 search, cursor pagination, and attachments.

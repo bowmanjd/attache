@@ -179,6 +179,30 @@ func Open(dbPath string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
+// OpenReadOnly opens an existing database without creating, migrating or writing it,
+// so it is safe beside a running gateway and for a user who may only read the files.
+func OpenReadOnly(dbPath string) (*Store, error) {
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil, err
+	}
+	params := "mode=ro&_pragma=busy_timeout(5000)"
+	// With no gateway running there is no -wal file, and SQLite cannot create one
+	// in a directory it may not write to. "immutable" tells it not to try.
+	if _, err := os.Stat(dbPath + "-wal"); errors.Is(err, os.ErrNotExist) {
+		params += "&immutable=1"
+	}
+	db, err := sql.Open("sqlite", fmt.Sprintf("file:%s?%s", url.PathEscape(dbPath), params))
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
+	}
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
+	}
+	return &Store{db: db}, nil
+}
+
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
@@ -309,6 +333,32 @@ func (s *Store) GetConversation(ctx context.Context, id string) (Conversation, e
 	}
 	conv.Participants = parts
 	return conv, nil
+}
+
+// ListRecentConversations returns every Member's Conversations, archived ones
+// included, most recently updated first. It has no access checks.
+func (s *Store) ListRecentConversations(ctx context.Context, limit int) ([]Conversation, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, owner, title, title_source, origin, voice_satellite_id,
+		       agent_file_path, model_override, thinking_level, group_reply_mode,
+		       archived_at, created_at, updated_at
+		FROM conversations
+		ORDER BY updated_at DESC, rowid DESC
+		LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list recent conversations: %w", err)
+	}
+	defer rows.Close()
+
+	convs := make([]Conversation, 0)
+	for rows.Next() {
+		conv, err := scanConversation(rows)
+		if err != nil {
+			return nil, err
+		}
+		convs = append(convs, conv)
+	}
+	return convs, rows.Err()
 }
 
 func (s *Store) ListParticipants(ctx context.Context, conversationID string) ([]string, error) {

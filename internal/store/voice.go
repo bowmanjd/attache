@@ -318,6 +318,29 @@ func (s *Store) GetVoiceBindingByConversationID(ctx context.Context, conversatio
 	return vb, err
 }
 
+// ListVoiceBindings returns every Home Assistant conversation tied to a Conversation, oldest first.
+func (s *Store) ListVoiceBindings(ctx context.Context, conversationID string) ([]VoiceBinding, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT ha_conversation_id, satellite_id, conversation_id, is_stub, updated_at
+		FROM voice_bindings
+		WHERE conversation_id = ?
+		ORDER BY updated_at`, conversationID)
+	if err != nil {
+		return nil, fmt.Errorf("list voice_bindings: %w", err)
+	}
+	defer rows.Close()
+
+	bindings := make([]VoiceBinding, 0)
+	for rows.Next() {
+		vb, err := scanVoiceBinding(rows)
+		if err != nil {
+			return nil, err
+		}
+		bindings = append(bindings, vb)
+	}
+	return bindings, rows.Err()
+}
+
 func (s *Store) SetVoiceBindingStub(ctx context.Context, haConversationID string, isStub bool) error {
 	haID := strings.TrimSpace(haConversationID)
 	if haID == "" {

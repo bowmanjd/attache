@@ -90,6 +90,9 @@
         };
         users.groups.attache = {};
 
+        # For commands run on the host, such as `attache show`.
+        environment.systemPackages = [cfg.package];
+
         systemd.services.attache = {
           description = "Attaché agent gateway";
           wantedBy = ["multi-user.target"];
