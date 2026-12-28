@@ -22,6 +22,7 @@ import (
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
+	"github.com/bowmanjd/attache/internal/history"
 	"github.com/bowmanjd/attache/internal/httpapi"
 	"github.com/bowmanjd/attache/internal/models"
 	"github.com/bowmanjd/attache/internal/prompts"
@@ -252,6 +253,7 @@ func newLiveVoiceTestEnv(t *testing.T, spillTimeout time.Duration) *liveVoiceTes
 		Hub:            hub,
 		Voice:          voiceSvc,
 		Research:       env.research,
+		History:        history.New(st),
 		AgentCallbacks: mgr,
 	})
 	mux := http.NewServeMux()

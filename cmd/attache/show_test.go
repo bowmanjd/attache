@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bowmanjd/attache/internal/history"
 	"github.com/bowmanjd/attache/internal/store"
 )
 
@@ -136,12 +137,12 @@ func TestShowFindsConversation(t *testing.T) {
 			t.Errorf("show %s: %v", target, err)
 			continue
 		}
-		var got shownConversation
+		var got history.History
 		if err := json.Unmarshal([]byte(out), &got); err != nil {
 			t.Fatal(err)
 		}
-		if got.Conversation.ID != convID || len(got.History) != 8 {
-			t.Errorf("show %s = %s with %d entries, want %s with 8", target, got.Conversation.ID, len(got.History), convID)
+		if got.Conversation.ID != convID || len(got.Entries) != 8 {
+			t.Errorf("show %s = %s with %d entries, want %s with 8", target, got.Conversation.ID, len(got.Entries), convID)
 		}
 	}
 

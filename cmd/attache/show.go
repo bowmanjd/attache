@@ -10,28 +10,13 @@ import (
 	"os"
 	"strings"
 	"text/tabwriter"
-	"time"
-	"unicode/utf8"
 
-	"github.com/bowmanjd/attache/internal/agent"
+	"github.com/bowmanjd/attache/internal/history"
 	"github.com/bowmanjd/attache/internal/store"
 )
 
 // maxShownRunes is how much of each tool input or result is printed without --full.
 const maxShownRunes = 1500
-
-// historyEntry is either a Message or an agent step.
-type historyEntry struct {
-	Message *store.Message `json:"message,omitempty"`
-	Step    *agent.Step    `json:"step,omitempty"`
-}
-
-type shownConversation struct {
-	Conversation  store.Conversation   `json:"conversation"`
-	VoiceBindings []store.VoiceBinding `json:"voice_bindings"`
-	StepsError    string               `json:"steps_error,omitempty"`
-	History       []historyEntry       `json:"history"`
-}
 
 func runShow(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("show", flag.ContinueOnError)
@@ -95,12 +80,15 @@ func runShow(args []string, stdout, stderr io.Writer) error {
 		}
 		target = recent[0].ID
 	}
-	conv, err = findConversation(ctx, st, target)
+	conv, err = history.Find(ctx, st, target)
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("no Conversation matches %q; run attache show without one to list recent Conversations", target)
+	}
 	if err != nil {
 		return err
 	}
 
-	shown, err := loadHistory(ctx, st, conv)
+	shown, err := history.Load(ctx, st, conv)
 	if err != nil {
 		return err
 	}
@@ -139,79 +127,7 @@ func listRecent(ctx context.Context, st *store.Store, limit int, asJSON bool, st
 	return tw.Flush()
 }
 
-func findConversation(ctx context.Context, st *store.Store, target string) (store.Conversation, error) {
-	id := target
-	if _, after, ok := strings.Cut(target, "/c/"); ok {
-		id = after
-		if end := strings.IndexAny(id, "/?#"); end >= 0 {
-			id = id[:end]
-		}
-	}
-	conv, err := st.GetConversation(ctx, id)
-	if !errors.Is(err, store.ErrNotFound) {
-		return conv, err
-	}
-	if task, err := st.GetVoiceTask(ctx, id); err == nil {
-		return st.GetConversation(ctx, task.ConversationID)
-	} else if !errors.Is(err, store.ErrNotFound) {
-		return store.Conversation{}, err
-	}
-	if binding, err := st.GetVoiceBinding(ctx, id); err == nil {
-		return st.GetConversation(ctx, binding.ConversationID)
-	} else if !errors.Is(err, store.ErrNotFound) {
-		return store.Conversation{}, err
-	}
-	return store.Conversation{}, fmt.Errorf("no Conversation matches %q; run attache show without one to list recent Conversations", target)
-}
-
-func loadHistory(ctx context.Context, st *store.Store, conv store.Conversation) (shownConversation, error) {
-	shown := shownConversation{Conversation: conv}
-	msgs, err := st.ListAllMessages(ctx, conv.ID)
-	if err != nil {
-		return shown, err
-	}
-	if shown.VoiceBindings, err = st.ListVoiceBindings(ctx, conv.ID); err != nil {
-		return shown, err
-	}
-	var steps []agent.Step
-	if conv.AgentFilePath != nil && *conv.AgentFilePath != "" {
-		if steps, err = agent.ReadAllSteps(*conv.AgentFilePath); err != nil {
-			shown.StepsError = err.Error()
-		}
-	}
-	shown.History = mergeHistory(msgs, steps)
-	return shown, nil
-}
-
-// mergeHistory puts steps between the Messages they belong with.
-func mergeHistory(msgs []store.Message, steps []agent.Step) []historyEntry {
-	history := make([]historyEntry, 0, len(msgs)+len(steps))
-	next := 0
-	for i := range msgs {
-		at := parseTime(msgs[i].CreatedAt)
-		if msgs[i].SenderKind == "agent" {
-			// Message times have no fractions of a second, so an answer can look
-			// older than the steps that led to it.
-			at = at.Add(time.Second)
-		}
-		for next < len(steps) && parseTime(steps[next].Timestamp).Before(at) {
-			history = append(history, historyEntry{Step: &steps[next]})
-			next++
-		}
-		history = append(history, historyEntry{Message: &msgs[i]})
-	}
-	for ; next < len(steps); next++ {
-		history = append(history, historyEntry{Step: &steps[next]})
-	}
-	return history
-}
-
-func parseTime(s string) time.Time {
-	t, _ := time.Parse(time.RFC3339, s)
-	return t
-}
-
-func printHistory(w io.Writer, shown shownConversation, full bool) {
+func printHistory(w io.Writer, shown history.History, full bool) {
 	conv := shown.Conversation
 	fmt.Fprintf(w, "Conversation: %s\n", conv.ID)
 	fmt.Fprintf(w, "Title: %s\n", conv.Title)
@@ -232,51 +148,11 @@ func printHistory(w io.Writer, shown shownConversation, full bool) {
 		fmt.Fprintf(w, "Thinking and tool calls are missing: %s\n", shown.StepsError)
 	}
 
-	for _, entry := range shown.History {
-		if m := entry.Message; m != nil {
-			fmt.Fprintf(w, "\n=== %s %s", m.CreatedAt, m.SenderDisplayName)
-			if !m.SentToAgent {
-				fmt.Fprint(w, " (not sent to the agent)")
-			}
-			fmt.Fprintf(w, "\n%s\n", strings.TrimRight(m.BodyMarkdown, "\n"))
-			for _, att := range m.Attachments {
-				fmt.Fprintf(w, "[attachment %s, %s, %d bytes]\n", att.ID, att.MimeType, att.SizeBytes)
-			}
-			continue
-		}
-		printStep(w, *entry.Step, full)
+	format := history.Format{MaxTool: maxShownRunes, MoreHint: "; use --full"}
+	if full {
+		format.MaxTool = 0
 	}
-}
-
-func printStep(w io.Writer, step agent.Step, full bool) {
-	if step.Kind != agent.StepToolCall {
-		fmt.Fprintf(w, "\n--- %s %s\n%s\n", step.Timestamp, step.Kind, step.Text)
-		return
+	for _, entry := range shown.Entries {
+		format.Write(w, entry)
 	}
-	fmt.Fprintf(w, "\n--- %s tool: %s\n", step.Timestamp, step.ToolName)
-	if step.Input != nil {
-		var input strings.Builder
-		enc := json.NewEncoder(&input)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(step.Input); err == nil {
-			fmt.Fprintf(w, "input: %s\n", shorten(strings.TrimSpace(input.String()), full))
-		}
-	}
-	label := "result"
-	if step.IsError {
-		label = "error"
-	}
-	output := strings.TrimRight(step.Output, "\n")
-	if output == "" {
-		output = "(empty or not finished)"
-	}
-	fmt.Fprintf(w, "%s: %s\n", label, shorten(output, full))
-}
-
-func shorten(s string, full bool) string {
-	extra := utf8.RuneCountInString(s) - maxShownRunes
-	if full || extra <= 0 {
-		return s
-	}
-	return fmt.Sprintf("%s\n[%d more characters; use --full]", string([]rune(s)[:maxShownRunes]), extra)
 }

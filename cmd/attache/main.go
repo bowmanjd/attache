@@ -23,6 +23,7 @@ import (
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
+	"github.com/bowmanjd/attache/internal/history"
 	"github.com/bowmanjd/attache/internal/httpapi"
 	"github.com/bowmanjd/attache/internal/jail"
 	"github.com/bowmanjd/attache/internal/prompts"
@@ -395,6 +396,7 @@ func runServe(args []string, stderr io.Writer) error {
 		Voice:          voiceSvc,
 		Browser:        browserSvc,
 		Research:       researchSvc,
+		History:        history.New(st),
 		AgentCallbacks: mgr,
 	})
 	ui, err := web.New(web.Options{

@@ -16,6 +16,7 @@ Read @AGENTS.local.md before starting work. The file is personal, untracked, and
 - `internal/events/`: typed Attaché event bus, SSE hub, boot-prefixed monotonic ring buffer, `Last-Event-ID` replay, and `resync`.
 - `internal/chat/`: Conversation orchestration, message persistence, slash-command routing, streaming coordination, and turn lifecycle.
 - `internal/research/`: long work the agent starts with its `start_research` tool. Each task is an ordinary web Conversation, plus notification, cancelling, and resuming after a restart.
+- `internal/history/`: reads past Conversations with their steps, for `attache show` and for the agent's `search_conversations` and `read_conversation` tools.
 - `internal/httpapi/`: standard-library `net/http` JSON REST API, `/api/v1/events` SSE stream, and dev-mode proxy-header guard.
 - `internal/web/`: Go `html/template`, `embed.FS`, `goldmark` + `chroma` Markdown rendering (raw HTML escaped by default), ~10 Hz trailing-block `<hx-partial>` streaming, and vendored htmx 4 (`hx-sse`).
 

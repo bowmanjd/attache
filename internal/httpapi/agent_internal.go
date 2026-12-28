@@ -75,6 +75,7 @@ func (s *Server) registerInternalAgentRoutes(mux *http.ServeMux) {
 	s.RegisterAgentRoute(mux, "POST /internal/agent/voice/end-conversation", s.handleAgentVoiceEndConversation)
 	s.RegisterAgentRoute(mux, "POST /internal/agent/voice/identify-speaker", s.handleAgentVoiceIdentifySpeaker)
 	s.registerResearchRoutes(mux)
+	s.registerHistoryRoutes(mux)
 }
 
 func (s *Server) handleAgentBootstrap(w http.ResponseWriter, r *http.Request) {

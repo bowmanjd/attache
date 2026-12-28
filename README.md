@@ -7,7 +7,7 @@ Attaché is a standalone Go gateway, HTTP and Server-Sent Events API, and server
 - Single-Member and shared `household` Conversations backed by SQLite WAL storage, external-content FTS5 search, cursor pagination, archive and hard-delete flows, on-demand tool-step inspection from `pi` session files, and derived Markdown transcripts.
 - Server-rendered Go `html/template` and htmx 4 (`hx-sse`) web interface with server-side Markdown and syntax highlighting, ~10 Hz trailing-block streaming, image attachments, and an offline-aware PWA with Web Push notifications.
 - Multi-Member authentication via OpenID Connect (30-day session cookies), scoped Member and bridge API tokens, and a dedicated Home Assistant voice bearer token isolated to voice routes.
-- Process-level secret boundary using `attache jail-shell` (`bubblewrap`) and `attache check-path`, plus six embedded TypeScript extensions (`attache-secret-guard`, `attache-models`, `attache-web-search`, `attache-home-assistant`, `attache-browser`, `attache-voice`).
+- Process-level secret boundary using `attache jail-shell` (`bubblewrap`) and `attache check-path`, plus eight embedded TypeScript extensions (`attache-secret-guard`, `attache-models`, `attache-research`, `attache-history`, `attache-web-search`, `attache-home-assistant`, `attache-browser`, `attache-voice`).
 - Shared local model router coordination with busy detection, vision capability checks, and explicit confirmation before interrupting a busy model.
 - Group chat orchestration with a sender debounce window and an optional small evaluator model that decides when Atty should join.
 - Home Assistant voice integration offering both background delegation (`/api/v1/voice/*`) with serialized per-satellite announcements and live spoken conversation (`/v1/models`, `/v1/chat/completions`) with speaker handoff, home-slot return, and spoken or button stops.
@@ -71,6 +71,15 @@ Ask Atty, in the web chat or by voice, to research something in depth or to tell
 - To cancel, ask Atty in any Conversation, or open the research and press stop. A voice satellite's stop button and stop phrases do not affect it.
 - One research task runs at a time, which leaves a local model free to answer other people.
 - If Attaché restarts, unfinished research continues, up to twice.
+
+## Asking About Past Conversations
+
+Ask Atty about something from an earlier conversation, in the web chat or by voice, such as "What did you find out about heat pumps last week?" or "Why did you turn off the lights yesterday?" Atty has two tools for this:
+
+- `search_conversations` finds Conversations by words, dates, or both. It searches titles and messages, but not thinking or tool calls. Conversations with more of the words, and rarer ones, come first.
+- `read_conversation` reads one of them, with the thinking and tool calls if asked.
+
+Both cover every Member's Conversations, including archived ones, no matter who is asking. Dates and times use the time zone of the machine that runs Attaché.
 
 ## NixOS Module
 
