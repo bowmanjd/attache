@@ -165,9 +165,7 @@ func (s *Service) StartAttachmentCleanup(interval time.Duration) {
 				interval = 10 * time.Millisecond
 			}
 		}
-		s.bgWG.Add(1)
-		go func() {
-			defer s.bgWG.Done()
+		s.goRun(func() {
 			_, _ = s.PurgeOrphanAttachments(s.bgCtx, time.Now().UTC())
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
@@ -179,7 +177,7 @@ func (s *Service) StartAttachmentCleanup(interval time.Duration) {
 					_, _ = s.PurgeOrphanAttachments(s.bgCtx, now.UTC())
 				}
 			}
-		}()
+		})
 	})
 }
 

@@ -96,9 +96,7 @@ func (s *Service) announceTopic(convID, prompt, section, detail, text string, cu
 		return
 	}
 	started := s.activity[convID]
-	s.bgWG.Add(1)
-	go func() {
-		defer s.bgWG.Done()
+	s.goRun(func() {
 		status := phrases.WithTopic(section, s.requestTopic(endpoint, prompt, text))
 		conv, err := s.store.GetConversation(s.bgCtx, convID)
 
@@ -111,7 +109,7 @@ func (s *Service) announceTopic(convID, prompt, section, detail, text string, cu
 		}
 		s.streamStatus[convID] = status
 		s.publishConvEvent(s.bgCtx, events.TypeAnswerStatus, convID, conv.Participants, map[string]any{"status": status, "tool": "", "detail": detail})
-	}()
+	})
 }
 
 func (s *Service) requestTopic(endpoint, prompt, text string) string {

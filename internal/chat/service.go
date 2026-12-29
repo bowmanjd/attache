@@ -103,6 +103,8 @@ type Service struct {
 	bgCtx       context.Context
 	bgCancel    context.CancelFunc
 	bgWG        sync.WaitGroup
+	bgMu        sync.Mutex
+	bgClosed    bool
 	cleanupOnce sync.Once
 	group       *groupCoordinator
 
@@ -166,8 +168,25 @@ func (s *Service) Close() {
 	if s.group != nil {
 		s.group.close()
 	}
+	s.bgMu.Lock()
+	s.bgClosed = true
+	s.bgMu.Unlock()
 	s.bgCancel()
 	s.bgWG.Wait()
+}
+
+// goRun runs fn in the background, or drops it once Close has begun.
+func (s *Service) goRun(fn func()) {
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if s.bgClosed {
+		return
+	}
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		fn()
+	}()
 }
 
 func (s *Service) SetAgentManager(mgr *agent.Manager) {
@@ -190,13 +209,11 @@ func (s *Service) dispatchPush(fn func(ctx context.Context)) {
 	if s == nil || s.push == nil {
 		return
 	}
-	s.bgWG.Add(1)
-	go func() {
-		defer s.bgWG.Done()
+	s.goRun(func() {
 		pushCtx, cancel := context.WithTimeout(s.bgCtx, 15*time.Second)
 		defer cancel()
 		fn(pushCtx)
-	}()
+	})
 }
 
 func (s *Service) RosterMembers() []config.MemberEntry {
@@ -946,7 +963,7 @@ func (s *Service) MessageSteps(ctx context.Context, memberID, conversationID str
 	if msg.ConversationID != conversationID {
 		return nil, ErrNotFound
 	}
-	if msg.SenderKind != "agent" {
+	if msg.SenderKind != "agent" || (msg.SourcePlatform != nil && *msg.SourcePlatform == sourceReminder) {
 		return []agent.Step{}, nil
 	}
 	if conv.AgentFilePath == nil || *conv.AgentFilePath == "" {
@@ -1431,6 +1448,8 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 		helpRequested := s.push != nil && s.push.ConsumeAnswerSuppression(conv.ID)
 		if s.push != nil && !helpRequested {
 			convCopy := conv
+			// Decide now, because the end of this turn also ends a research task.
+			convCopy.Participants = s.push.AnswerRecipients(ctx, conv)
 			msgCopy := msg
 			s.dispatchPush(func(pctx context.Context) {
 				s.push.NotifyAgentAnswer(pctx, convCopy, msgCopy)
@@ -1656,9 +1675,7 @@ func (s *Service) maybeStartAutoTitle(ctx context.Context, conv store.Conversati
 	modelName := strings.TrimSpace(s.cfg.Models.TitleModel)
 	convID := conv.ID
 
-	s.bgWG.Add(1)
-	go func() {
-		defer s.bgWG.Done()
+	s.goRun(func() {
 		generated, err := s.requestAutoTitle(s.bgCtx, endpoint, modelName, firstUser, assistantReply)
 		if err != nil || generated == "" {
 			return
@@ -1673,7 +1690,7 @@ func (s *Service) maybeStartAutoTitle(ctx context.Context, conv store.Conversati
 		}
 		s.syncTranscript(s.bgCtx, updatedConv)
 		s.publishConvEvent(ctx, events.TypeConversationUpdated, updatedConv.ID, updatedConv.Participants, updatedConv)
-	}()
+	})
 }
 
 func (s *Service) requestAutoTitle(ctx context.Context, endpoint, model, userMsg, assistantMsg string) (string, error) {

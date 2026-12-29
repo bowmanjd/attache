@@ -35,6 +35,12 @@ type ServiceCaller interface {
 	CallService(ctx context.Context, domain, service string, payload map[string]any) error
 }
 
+// NotificationChoice says which phone apps a Member wants to be notified in.
+type NotificationChoice interface {
+	UsesApp(ctx context.Context, member string) bool
+	UsesPhone(ctx context.Context, member string) bool
+}
+
 type Options struct {
 	Config *config.Config
 	Roster *config.MemberRoster
@@ -43,7 +49,9 @@ type Options struct {
 	Push   *push.Service
 	// HomeAssistant may be nil, which turns off Home Assistant app notifications.
 	HomeAssistant ServiceCaller
-	SettleDelay   time.Duration
+	// Choice may be nil, which notifies people in both apps.
+	Choice      NotificationChoice
+	SettleDelay time.Duration
 }
 
 type Service struct {
@@ -53,6 +61,7 @@ type Service struct {
 	chat          *chat.Service
 	push          *push.Service
 	homeAssistant ServiceCaller
+	choice        NotificationChoice
 	prompts       *prompts.Library
 	settleDelay   time.Duration
 
@@ -117,13 +126,40 @@ func New(opts Options) *Service {
 		chat:          opts.Chat,
 		push:          opts.Push,
 		homeAssistant: opts.HomeAssistant,
+		choice:        opts.Choice,
 		prompts:       prompts.New(opts.Config.PromptsDir),
 		settleDelay:   delay,
 		ctx:           ctx,
 		cancel:        cancel,
 	}
 	opts.Chat.SetTurnObserver(s.turnEnded)
+	if s.push != nil && s.choice != nil {
+		s.push.SetAnswerRecipients(s.answerRecipients)
+	}
 	return s
+}
+
+// answerRecipients leaves out people who chose the Home Assistant app for the
+// end of research. Every other answer goes to every Participant.
+func (s *Service) answerRecipients(ctx context.Context, conv store.Conversation) []string {
+	task, err := s.store.GetResearchTask(ctx, conv.ID)
+	if err != nil || !task.Active() {
+		return conv.Participants
+	}
+	return s.appUsers(ctx, conv)
+}
+
+func (s *Service) appUsers(ctx context.Context, conv store.Conversation) []string {
+	if s.choice == nil {
+		return conv.Participants
+	}
+	var out []string
+	for _, member := range conv.Participants {
+		if s.choice.UsesApp(ctx, member) {
+			out = append(out, member)
+		}
+	}
+	return out
 }
 
 // Close stops watching. Research that is still running is left marked as
@@ -374,6 +410,7 @@ func (s *Service) fail(task store.ResearchTask) {
 	const text = "The research stopped before it finished. Tap to see how far it got."
 	if conv, err := s.store.GetConversation(s.ctx, task.ConversationID); err == nil {
 		ctx, cancel := context.WithTimeout(s.ctx, notifyTimeout)
+		conv.Participants = s.appUsers(ctx, conv)
 		s.push.NotifyAgentAnswer(ctx, conv, store.Message{BodyMarkdown: text})
 		cancel()
 	}
@@ -431,7 +468,7 @@ func (s *Service) notifyPhones(task store.ResearchTask, text string) {
 	}
 	for _, member := range conv.Participants {
 		action := s.phoneAction(member)
-		if action == "" {
+		if action == "" || (s.choice != nil && !s.choice.UsesPhone(s.ctx, member)) {
 			continue
 		}
 		if muted, err := s.store.IsParticipantMuted(s.ctx, conv.ID, member); err == nil && muted {

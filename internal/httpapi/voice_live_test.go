@@ -25,6 +25,7 @@ import (
 	"github.com/bowmanjd/attache/internal/history"
 	"github.com/bowmanjd/attache/internal/httpapi"
 	"github.com/bowmanjd/attache/internal/models"
+	"github.com/bowmanjd/attache/internal/notify"
 	"github.com/bowmanjd/attache/internal/prompts"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/research"
@@ -44,6 +45,7 @@ type liveVoiceTestEnv struct {
 	agent         *agent.Manager
 	chat          *chat.Service
 	push          *push.Service
+	notify        *notify.Service
 	research      *research.Service
 	researchOpts  research.Options
 	voice         *voice.Service
@@ -236,7 +238,11 @@ func newLiveVoiceTestEnv(t *testing.T, spillTimeout time.Duration) *liveVoiceTes
 		Hub:    hub,
 	})
 
+	env.notify = notify.New(notify.Options{
+		Config: cfg, Roster: roster, Store: st, Chat: chatSvc, Push: pushSvc, HomeAssistant: voiceSvc.Announcer(),
+	})
 	env.researchOpts = research.Options{
+		Choice:        env.notify,
 		Config:        cfg,
 		Roster:        roster,
 		Store:         st,

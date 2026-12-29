@@ -23,6 +23,7 @@ const (
 	defaultBusyRetryDelay  = 2 * time.Second
 	defaultMaxBusyRetries  = 2
 	maxQueuedPerSatellite  = 64
+	maxIdleWait            = 2 * time.Minute
 )
 
 type AnnouncerConfig struct {
@@ -168,6 +169,32 @@ func (a *Announcer) AnnounceProgress(satelliteID, message string) {
 	a.enqueue(satelliteID, announcement{message: message, progress: true})
 }
 
+// AnnounceWhenIdle waits, for up to maxIdleWait, until nobody is using the
+// satellite and then announces message.
+func (a *Announcer) AnnounceWhenIdle(satelliteID, message string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return
+	}
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		deadline := time.Now().Add(maxIdleWait)
+		for !a.satelliteIdle(a.ctx, satelliteID) && time.Now().Before(deadline) {
+			select {
+			case <-a.ctx.Done():
+				return
+			case <-time.After(a.busyRetryDelay):
+			}
+		}
+		a.Announce(satelliteID, message)
+	}()
+}
+
 func (a *Announcer) enqueue(satelliteID string, item announcement) {
 	if a == nil || a.baseURL == "" {
 		return
@@ -272,18 +299,28 @@ func (a *Announcer) runSatelliteWorker(satID string, q *satelliteQueue) {
 // satelliteIdle reports false when Home Assistant does not say, so a missing
 // permission silences progress phrases instead of interrupting people.
 func (a *Announcer) satelliteIdle(ctx context.Context, satID string) bool {
-	_, body, err := a.requestWithAuthRetry(ctx, http.MethodGet, a.baseURL+"/api/states/"+url.PathEscape(satID), nil)
-	var entity struct {
-		State string `json:"state"`
-	}
-	if err == nil {
-		err = json.Unmarshal(body, &entity)
-	}
+	state, err := a.SatelliteState(ctx, satID)
 	if err != nil {
 		slog.Warn("could not read satellite state", "satellite_id", satID, "error", err)
 		return false
 	}
-	return entity.State == "idle"
+	return state == "idle"
+}
+
+// SatelliteState returns the entity's state, such as "idle" or "unavailable".
+func (a *Announcer) SatelliteState(ctx context.Context, satID string) (string, error) {
+	if a == nil || a.baseURL == "" {
+		return "", errors.New("home assistant url is not configured")
+	}
+	_, body, err := a.requestWithAuthRetry(ctx, http.MethodGet, a.baseURL+"/api/states/"+url.PathEscape(satID), nil)
+	if err != nil {
+		return "", err
+	}
+	var entity struct {
+		State string `json:"state"`
+	}
+	err = json.Unmarshal(body, &entity)
+	return entity.State, err
 }
 
 func (a *Announcer) sendAnnouncement(ctx context.Context, satID string, item announcement) error {

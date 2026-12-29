@@ -31,6 +31,7 @@ const (
 	KindAgentAnswer        = "agent_answer"
 	KindBrowserHelpRequest = "browser_help_request"
 	KindParticipantAdded   = "participant_added"
+	KindReminder           = "reminder"
 )
 
 var (
@@ -72,6 +73,9 @@ type Service struct {
 	ttl        int
 	publicKey  string
 	privateKey string
+
+	// answerRecipients, when set, picks who hears about an answer.
+	answerRecipients func(ctx context.Context, conv store.Conversation) []string
 
 	mu                 sync.Mutex
 	suppressNextAnswer map[string]bool
@@ -123,6 +127,20 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		privateKey:         priv,
 		suppressNextAnswer: make(map[string]bool),
 	}, nil
+}
+
+// SetAnswerRecipients sets the function behind AnswerRecipients. Call it before
+// the server starts.
+func (s *Service) SetAnswerRecipients(fn func(ctx context.Context, conv store.Conversation) []string) {
+	s.answerRecipients = fn
+}
+
+// AnswerRecipients returns the Participants to notify about an answer in conv.
+func (s *Service) AnswerRecipients(ctx context.Context, conv store.Conversation) []string {
+	if s == nil || s.answerRecipients == nil {
+		return conv.Participants
+	}
+	return s.answerRecipients(ctx, conv)
 }
 
 func (s *Service) PublicKey() string {
@@ -342,10 +360,29 @@ func (s *Service) consumeAnswerSuppression(convID string) bool {
 	return false
 }
 
-func (s *Service) deliver(ctx context.Context, conv store.Conversation, recipients []string, payload Payload) {
+// NotifyReminder sends a message that a script asked for and returns the Members
+// it reached. Each one stays a separate notification, unlike chat messages.
+func (s *Service) NotifyReminder(ctx context.Context, conv store.Conversation, recipients []string, msg store.Message) map[string]bool {
+	if s == nil {
+		return nil
+	}
+	payload := buildPayload(KindReminder, conv, "Atty", previewText(msg.BodyMarkdown))
+	payload.Title = "Atty"
+	payload.Tag = fmt.Sprintf("attache-msg-%d", msg.ID)
+	return s.deliver(ctx, conv, recipients, payload)
+}
+
+// deliver returns the Members with at least one device that got the notification
+// or is showing the Conversation.
+func (s *Service) deliver(ctx context.Context, conv store.Conversation, recipients []string, payload Payload) map[string]bool {
+	reached := make(map[string]bool)
 	rawPayload, err := json.Marshal(payload)
 	if err != nil {
-		return
+		return reached
+	}
+	urgency := webpush.UrgencyNormal
+	if payload.Kind == KindReminder {
+		urgency = webpush.UrgencyHigh // a sleeping phone may hold back anything less
 	}
 
 	seenMember := make(map[string]struct{}, len(recipients))
@@ -377,14 +414,18 @@ func (s *Service) deliver(ctx context.Context, conv store.Conversation, recipien
 
 		for _, sub := range subs {
 			if _, suppressed := activeSubs[sub.ID]; suppressed {
+				reached[memberID] = true
 				continue
 			}
-			s.sendOne(ctx, sub, rawPayload)
+			if s.sendOne(ctx, sub, rawPayload, urgency) {
+				reached[memberID] = true
+			}
 		}
 	}
+	return reached
 }
 
-func (s *Service) sendOne(ctx context.Context, sub store.PushSubscription, payload []byte) {
+func (s *Service) sendOne(ctx context.Context, sub store.PushSubscription, payload []byte, urgency webpush.Urgency) bool {
 	resp, err := webpush.SendNotificationWithContext(ctx, payload, &webpush.Subscription{
 		Endpoint: sub.Endpoint,
 		Keys: webpush.Keys{
@@ -395,6 +436,7 @@ func (s *Service) sendOne(ctx context.Context, sub store.PushSubscription, paylo
 		HTTPClient:      s.httpClient,
 		Subscriber:      s.subscriber,
 		TTL:             s.ttl,
+		Urgency:         urgency,
 		VAPIDPublicKey:  s.publicKey,
 		VAPIDPrivateKey: s.privateKey,
 	})
@@ -405,7 +447,7 @@ func (s *Service) sendOne(ctx context.Context, sub store.PushSubscription, paylo
 			_ = s.store.DeletePushSubscriptionByID(ctx, sub.ID)
 		}
 	}
-	_ = err
+	return err == nil && resp != nil && resp.StatusCode < 300
 }
 
 func buildPayload(kind string, conv store.Conversation, sender, body string) Payload {

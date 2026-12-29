@@ -26,6 +26,7 @@ import (
 	"github.com/bowmanjd/attache/internal/history"
 	"github.com/bowmanjd/attache/internal/httpapi"
 	"github.com/bowmanjd/attache/internal/jail"
+	"github.com/bowmanjd/attache/internal/notify"
 	"github.com/bowmanjd/attache/internal/prompts"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/research"
@@ -66,7 +67,7 @@ func run(args []string) error {
 
 func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: attache <serve|jail-shell|check-path|token|show|ask|conversations|status|model|prompts> [flags]")
+		return errors.New("usage: attache <serve|jail-shell|check-path|notify-user|token|show|ask|conversations|status|model|prompts> [flags]")
 	}
 	switch args[0] {
 	case "serve":
@@ -75,6 +76,8 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return runJailShell(args[1:])
 	case "check-path":
 		return runCheckPath(args[1:])
+	case "notify-user":
+		return runNotifyUser(args[1:], stdin, stdout, stderr)
 	case "token":
 		return runToken(args[1:], stdout, stderr)
 	case "show":
@@ -376,12 +379,19 @@ func runServe(args []string, stderr io.Writer) error {
 		Announcer: voiceSvc.Announcer(),
 	})
 
+	notifyOpts := notify.Options{Config: cfg, Roster: roster, Store: st, Chat: chatSvc, Push: pushSvc}
+	if strings.TrimSpace(cfg.HomeAssistant.URL) != "" {
+		notifyOpts.HomeAssistant = voiceSvc.Announcer()
+	}
+	notifySvc := notify.New(notifyOpts)
+
 	researchOpts := research.Options{
 		Config: cfg,
 		Roster: roster,
 		Store:  st,
 		Chat:   chatSvc,
 		Push:   pushSvc,
+		Choice: notifySvc,
 	}
 	if strings.TrimSpace(cfg.HomeAssistant.URL) != "" {
 		researchOpts.HomeAssistant = voiceSvc.Announcer()
@@ -405,6 +415,7 @@ func runServe(args []string, stderr io.Writer) error {
 		Hub:     hub,
 		Push:    pushSvc,
 		Browser: browserSvc,
+		Notify:  notifySvc,
 	})
 	if err != nil {
 		_ = ln.Close()
@@ -433,6 +444,11 @@ func runServe(args []string, stderr io.Writer) error {
 		close(errCh)
 	}()
 	researchSvc.Resume()
+	if notifySrv, err := notifySvc.Listen(notify.SocketPath(cfg.StateDir)); err != nil {
+		slog.Warn("scripts cannot send notifications", "error", err)
+	} else {
+		defer notifySrv.Close()
+	}
 
 	select {
 	case err := <-errCh:

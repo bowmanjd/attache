@@ -1311,7 +1311,8 @@ func (s *Store) AssistantTurnIndex(ctx context.Context, conversationID string, m
 	var n int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM messages
-		WHERE conversation_id = ? AND sender_kind = 'agent' AND id <= ?`, conversationID, messageID).Scan(&n)
+		WHERE conversation_id = ? AND sender_kind = 'agent' AND id <= ?
+		  AND COALESCE(source_platform, '') <> 'reminder'`, conversationID, messageID).Scan(&n)
 	return n, err
 }
 

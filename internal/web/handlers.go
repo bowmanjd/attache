@@ -22,6 +22,7 @@ import (
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/models"
+	"github.com/bowmanjd/attache/internal/notify"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/thinking"
@@ -35,6 +36,7 @@ type Options struct {
 	Hub      *events.Hub
 	Push     *push.Service
 	Browser  *browser.Service
+	Notify   *notify.Service
 	PageSize int
 }
 
@@ -44,6 +46,7 @@ type Server struct {
 	hub      *events.Hub
 	push     *push.Service
 	browser  *browser.Service
+	notify   *notify.Service
 	pageSize int
 	renderer *Renderer
 	tmpl     *template.Template
@@ -201,6 +204,8 @@ type settingsPageData struct {
 	PushEnabled       bool
 	PushSubscriptions []store.PushSubscription
 	PushError         string
+	Notify            *notifySettingsView
+	NotifyError       string
 }
 
 func New(opts Options) (*Server, error) {
@@ -225,6 +230,7 @@ func New(opts Options) (*Server, error) {
 		chat:     opts.Chat,
 		hub:      opts.Hub,
 		push:     pushSvc,
+		notify:   opts.Notify,
 		browser:  opts.Browser,
 		pageSize: pageSize,
 		renderer: NewRenderer(),
@@ -244,6 +250,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /ui/tokens/{id}/revoke", s.handleRevokeToken)
 	mux.HandleFunc("GET /ui/push/subscriptions", s.handlePushSectionHTML)
 	mux.HandleFunc("POST /ui/push/subscriptions/{id}/delete", s.handleDeletePushSubscriptionUI)
+	mux.HandleFunc("POST /ui/notification-settings", s.handleSaveNotificationSettings)
 	mux.HandleFunc("GET /ui/conversations", s.handleSidebarSearch)
 	mux.HandleFunc("POST /ui/conversations", s.handleCreateConversation)
 	mux.HandleFunc("GET /ui/conversations/{id}/dialogs/{kind}", s.handleConversationDialog)
@@ -678,6 +685,7 @@ func (s *Server) handleSettingsPage(w http.ResponseWriter, r *http.Request) {
 		Tokens:            tokens,
 		PushEnabled:       s.push != nil,
 		PushSubscriptions: pushSubs,
+		Notify:            s.notifyView(r.Context(), member),
 	})
 }
 

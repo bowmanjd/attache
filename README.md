@@ -35,6 +35,7 @@ Then open `http://127.0.0.1:8085` in a browser. Data is stored in `./attache-sta
 - `attache model [flags]`: inspect or switch the active model.
 - `attache prompts list DIR`: show which prompts DIR overrides, the variables each prompt accepts, and any invalid files (nonzero exit status if there are any).
 - `attache prompts export DIR`: write the default prompts into DIR without replacing existing files.
+- `attache notify-user NAME "MESSAGE"`: send a message from a script to a person. See [Notifying People from Scripts](#notifying-people-from-scripts).
 - `attache jail-shell` and `attache check-path`: internal sandbox helpers invoked by `attache-secret-guard.ts`.
 
 ## Reading Conversation History
@@ -64,6 +65,18 @@ Atty can write scripts and run them with its `bash` tool. Every command runs ins
 
 Keep `/tmp` out of `writable_paths`. Atty's agent process runs outside the sandbox and uses `/tmp`, so a script able to write there might affect it. Use a separate directory.
 
+## Notifying People from Scripts
+
+`attache notify-user alice "Take out the trash"` sends a message to a person, or to everyone when the name is `household`. The message is saved in that person's Reminders Conversation. When they reply there, Atty sees what the message said.
+
+- There are three channels: `app` is Attaché's own notifications, `home-assistant` is the Home Assistant app (see [Long Research](#long-research) for its setup), and `satellite` speaks on a voice satellite.
+- Each person chooses their channels on the settings page. A script can also save the choice with `--set app,home-assistant alice` and show it with `--settings alice`. Until someone chooses, both phone apps are used.
+- `--via` picks channels for one message only. `--satellite assist_satellite.kitchen` speaks one message on that satellite only.
+- If the chosen channels all fail, the other phone app is tried. If nobody can be reached, the command says so and exits with status 1, but the message is still saved.
+- A satellite that is in use is given two minutes to finish before the message is spoken. Everyone nearby hears it, so it is never used unless someone chooses it.
+- Home Assistant's phone notifications pass through outside servers. Unlike the note about finished research, these contain the message.
+- The command talks to `runtime/notify.sock` in the state directory, which only the service's own user can open. Set `ATTACHE_NOTIFY_SOCKET` in `sandbox.env` if the command does not know the state directory. It waits up to a minute for Attaché to restart.
+
 ## Customizing Prompts
 
 The default prompts are the Markdown files in `internal/prompts/defaults/`, embedded in the binary. To change them, set `prompts_dir` in the JSON configuration and put files with the same names in that directory. A prompt without a file there uses its default.
@@ -77,7 +90,7 @@ The default prompts are the Markdown files in `internal/prompts/defaults/`, embe
 
 Ask Atty, in the web chat or by voice, to research something in depth or to tell you later. Atty calls its `start_research` tool, which starts a separate Conversation for the work, so the current one stays free. When the research ends, its people are notified with a link to the answer.
 
-- Notifications go to every device on which a person turned them on in Attaché's settings.
+- Notifications go to every device on which a person turned them on in Attaché's settings, unless the person chose only the Home Assistant app there.
 - They can also go through the Home Assistant app. Add `"home_assistant_notify": "notify.mobile_app_<phone>"` to the person's entry in the members file. Home Assistant names this action after the phone, so two phones with the same name share one action and only one of them receives the message. Give each phone its own name in the app first. The message leaves out the answer, because it passes through outside servers.
 - To cancel, ask Atty in any Conversation, or open the research and press stop. A voice satellite's stop button and stop phrases do not affect it.
 - One research task runs at a time, which leaves a local model free to answer other people.

@@ -8,14 +8,15 @@ Read @AGENTS.local.md before starting work. The file is personal, untracked, and
 
 ## Repository Layout
 
-- `cmd/attache/`: single binary entrypoint (`serve`, `jail-shell`, `check-path`, `token`, `show`, `ask`, `conversations`, `status`, `model`).
+- `cmd/attache/`: single binary entrypoint (`serve`, `jail-shell`, `check-path`, `notify-user`, `token`, `show`, `ask`, `conversations`, `status`, `model`).
 - `internal/config/`: JSON configuration parsing, validation, `{member}` path template expansion, and `--dev-member` loopback guard.
 - `internal/prompts/`: every prompt sent to a model, as Markdown in `defaults/`, with overrides from `prompts_dir`. Put new prompt text here, not in Go strings.
-- `internal/store/`: `modernc.org/sqlite` WAL persistence, schema migrations for all 14 gateway tables, external-content FTS5 search, cursor pagination, and attachments.
+- `internal/store/`: `modernc.org/sqlite` WAL persistence, schema migrations for all gateway tables, external-content FTS5 search, cursor pagination, and attachments.
 - `internal/agent/`: the SOLE package in this repository that knows `pi --mode rpc` wire framing and v3 JSONL session files. Exposes Attaché-named events and methods only.
 - `internal/events/`: typed Attaché event bus, SSE hub, boot-prefixed monotonic ring buffer, `Last-Event-ID` replay, and `resync`.
 - `internal/chat/`: Conversation orchestration, message persistence, slash-command routing, streaming coordination, and turn lifecycle.
 - `internal/research/`: long work the agent starts with its `start_research` tool. Each task is an ordinary web Conversation, plus notification, cancelling, and resuming after a restart.
+- `internal/notify/`: messages from scripts to people, each person's choice of channels, and the Unix socket that `attache notify-user` calls.
 - `internal/history/`: reads past Conversations with their steps, for `attache show` and for the agent's `search_conversations` and `read_conversation` tools.
 - `internal/httpapi/`: standard-library `net/http` JSON REST API, `/api/v1/events` SSE stream, and dev-mode proxy-header guard.
 - `internal/web/`: Go `html/template`, `embed.FS`, `goldmark` + `chroma` Markdown rendering (raw HTML escaped by default), ~10 Hz trailing-block `<hx-partial>` streaming, and vendored htmx 4 (`hx-sse`).

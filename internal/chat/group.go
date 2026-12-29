@@ -132,11 +132,9 @@ func (s *Service) scheduleGroupDebounce(conversationID, senderKey, senderName st
 		delete(s.group.timers, key)
 		s.group.mu.Unlock()
 
-		s.bgWG.Add(1)
-		go func() {
-			defer s.bgWG.Done()
+		s.goRun(func() {
 			s.evaluateAndMaybeDispatch(s.bgCtx, conversationID, name, msgIDs, deliv)
-		}()
+		})
 	})
 	s.group.mu.Unlock()
 }
@@ -145,11 +143,9 @@ func (s *Service) evaluateGroupMessageNow(conversationID, senderKey, senderName 
 	prevIDs := s.group.cancelSender(conversationID, senderKey)
 	msgIDs := append(prevIDs, msgID)
 
-	s.bgWG.Add(1)
-	go func() {
-		defer s.bgWG.Done()
+	s.goRun(func() {
 		s.evaluateAndMaybeDispatch(s.bgCtx, conversationID, senderName, msgIDs, delivery)
-	}()
+	})
 }
 
 func (s *Service) evaluateAndMaybeDispatch(ctx context.Context, conversationID, senderName string, batchIDs []int64, delivery string) {

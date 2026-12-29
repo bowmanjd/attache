@@ -160,6 +160,14 @@ CREATE TABLE IF NOT EXISTS research_tasks (
 	completed_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS notification_settings (
+	member_id TEXT PRIMARY KEY,
+	channels TEXT NOT NULL DEFAULT '',
+	satellite_id TEXT NOT NULL DEFAULT '',
+	conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+	updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS voice_bindings (
 	ha_conversation_id TEXT PRIMARY KEY,
 	satellite_id TEXT,
