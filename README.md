@@ -69,7 +69,7 @@ Keep `/tmp` out of `writable_paths`. Atty's agent process runs outside the sandb
 
 `attache notify-user alice "Take out the trash"` sends a message to a person, or to everyone when the name is `household`. The message is saved in that person's Reminders Conversation. When they reply there, Atty sees what the message said.
 
-- There are three channels: `app` is Attaché's own notifications, `home-assistant` is the Home Assistant app (see [Long Research](#long-research) for its setup), and `satellite` speaks on a voice satellite.
+- There are three channels: `app` is Attaché's own notifications, `home-assistant` is the Home Assistant app (see [Long Research](#long-research) for its setup), and `voice` speaks the message on a voice satellite.
 - Each person chooses their channels on the settings page. A script can also save the choice with `--set app,home-assistant alice` and show it with `--settings alice`. Until someone chooses, both phone apps are used.
 - `--via` picks channels for one message only. `--satellite assist_satellite.kitchen` speaks one message on that satellite only.
 - If the chosen channels all fail, the other phone app is tried. If nobody can be reached, the command says so and exits with status 1, but the message is still saved.

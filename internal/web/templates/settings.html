@@ -95,7 +95,7 @@
       <label><input type="checkbox" name="channel" value="app"{{if .Notify.App}} checked{{end}}> The Atty app, on each device enabled above</label>
       <label><input type="checkbox" name="channel" value="home-assistant"{{if .Notify.HomeAssistant}} checked{{end}}> The Home Assistant app</label>
       {{if .Notify.Satellites}}
-      <label><input type="checkbox" name="channel" value="satellite"{{if .Notify.Satellite}} checked{{end}}> A voice satellite, which everyone nearby will hear (not used for research)</label>
+      <label><input type="checkbox" name="channel" value="voice"{{if .Notify.Satellite}} checked{{end}}> A voice satellite, which everyone nearby will hear (not used for research)</label>
       {{end}}
     </fieldset>
     {{if .Notify.Satellites}}

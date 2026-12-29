@@ -146,8 +146,8 @@ func TestReminderOnSatellite(t *testing.T) {
 	env.requireNoPhoneMessage(t)
 
 	// Everyone chose the satellite, but it speaks once.
-	env.choose(t, "alice", notify.ChannelSatellite)
-	env.choose(t, "bob", notify.ChannelSatellite)
+	env.choose(t, "alice", notify.ChannelVoice)
+	env.choose(t, "bob", notify.ChannelVoice)
 	if res := env.send(t, notify.Request{To: "household", Message: "Dinner is ready"}); !res.Reached {
 		t.Fatalf("result = %+v", res)
 	}
@@ -167,7 +167,7 @@ func TestReminderRejectsMistakesWithHelp(t *testing.T) {
 	}{
 		{notify.Request{To: "carol", Message: "x"}, "use one of: alice, bob, or household"},
 		{notify.Request{To: "alice", Message: "  "}, "message is empty"},
-		{notify.Request{To: "alice", Message: "x", Channels: []string{"email"}}, "app, home-assistant, satellite"},
+		{notify.Request{To: "alice", Message: "x", Channels: []string{"email"}}, "app, home-assistant, voice"},
 		{notify.Request{To: "alice", Message: "x", Satellite: "light.kitchen"}, "not a satellite"},
 		{notify.Request{To: "alice", Message: "x", Satellite: testSatellite}, "offline"},
 	} {

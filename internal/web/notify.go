@@ -38,7 +38,7 @@ func (s *Server) notifyView(ctx context.Context, member string) *notifySettingsV
 	view := &notifySettingsView{
 		App:           slices.Contains(settings.Channels, notify.ChannelApp),
 		HomeAssistant: slices.Contains(settings.Channels, notify.ChannelHomeAssistant),
-		Satellite:     slices.Contains(settings.Channels, notify.ChannelSatellite),
+		Satellite:     slices.Contains(settings.Channels, notify.ChannelVoice),
 	}
 	ids := settings.Satellites
 	if settings.Satellite != "" && !slices.Contains(ids, settings.Satellite) {

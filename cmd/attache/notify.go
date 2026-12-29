@@ -22,11 +22,15 @@ import (
 const notifyUsage = `usage:
   notify-user NAME "MESSAGE"                       notify one person, or household for everyone
   notify-user --via CHANNELS NAME "MESSAGE"        use these channels for this message only
-  notify-user --satellite ID NAME "MESSAGE"        say it on this voice satellite, for this message only
+  notify-user --via voice NAME "MESSAGE"           say it out loud, for this message only
+  notify-user --satellite ID NAME "MESSAGE"        say it out loud on this voice satellite
   notify-user --settings NAME                      show how a person is notified
   notify-user --set CHANNELS [--satellite ID] NAME save how a person wants to be notified
 
-CHANNELS is one or more of app, home-assistant and satellite, separated by commas.
+CHANNELS is one or more of these, separated by commas:
+  app             a notification from the Atty app
+  home-assistant  a notification from the Home Assistant app
+  voice           spoken on a voice satellite, where everyone nearby hears it
 Use - as the message to read it from standard input.
 `
 

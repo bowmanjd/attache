@@ -22,7 +22,7 @@ import (
 const (
 	ChannelApp           = "app"
 	ChannelHomeAssistant = "home-assistant"
-	ChannelSatellite     = "satellite"
+	ChannelVoice         = "voice"
 
 	household       = "household"
 	satellitePrefix = "assist_satellite."
@@ -31,12 +31,12 @@ const (
 )
 
 // Channels lists every channel, in the order people see them.
-var Channels = []string{ChannelApp, ChannelHomeAssistant, ChannelSatellite}
+var Channels = []string{ChannelApp, ChannelHomeAssistant, ChannelVoice}
 
 var channelNames = map[string]string{
 	ChannelApp:           "the Atty app",
 	ChannelHomeAssistant: "the Home Assistant app",
-	ChannelSatellite:     "a voice satellite",
+	ChannelVoice:         "a voice satellite",
 }
 
 // ErrInvalid marks a request that the caller can correct.
@@ -146,7 +146,7 @@ func (s *Service) SaveSettings(ctx context.Context, name string, channels []stri
 	if len(channels) == 0 {
 		return Settings{}, fmt.Errorf("%w: choose at least one of: %s", ErrInvalid, strings.Join(Channels, ", "))
 	}
-	if slices.Contains(channels, ChannelSatellite) {
+	if slices.Contains(channels, ChannelVoice) {
 		if satellite, err = s.pickSatellite(ctx, satellite); err != nil {
 			return Settings{}, err
 		}
@@ -249,11 +249,11 @@ func (s *Service) Send(ctx context.Context, req Request) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if req.Satellite != "" && !slices.Contains(override, ChannelSatellite) {
-		override = append(override, ChannelSatellite)
+	if req.Satellite != "" && !slices.Contains(override, ChannelVoice) {
+		override = append(override, ChannelVoice)
 	}
 	overrideSatellite := ""
-	if slices.Contains(override, ChannelSatellite) {
+	if slices.Contains(override, ChannelVoice) {
 		if overrideSatellite, err = s.pickSatellite(ctx, req.Satellite); err != nil {
 			return Result{}, err
 		}
@@ -323,7 +323,7 @@ func (s *Service) deliver(ctx context.Context, conv store.Conversation, msg stor
 			ok = s.push.NotifyReminder(ctx, conv, []string{person}, msg)[person]
 		case ChannelHomeAssistant:
 			ok = s.sendToPhone(ctx, conv, msg, person)
-		case ChannelSatellite:
+		case ChannelVoice:
 			ok = s.speak(ctx, msg, owner, satellite, spoken)
 		}
 		if ok {

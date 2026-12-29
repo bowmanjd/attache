@@ -97,18 +97,18 @@ func TestNotificationChoiceForm(t *testing.T) {
 	}
 
 	code, html = request(http.MethodPost, "/ui/notification-settings", url.Values{
-		"channel": {"home-assistant", "satellite"}, "satellite": {"assist_satellite.kitchen_dot"},
+		"channel": {"home-assistant", "voice"}, "satellite": {"assist_satellite.kitchen_dot"},
 	})
-	if code != http.StatusOK || checked(html) != "home-assistant,satellite" || !strings.Contains(html, "Saved.") {
+	if code != http.StatusOK || checked(html) != "home-assistant,voice" || !strings.Contains(html, "Saved.") {
 		t.Fatalf("save = %d, checked %q: %s", code, checked(html), html)
 	}
-	if _, html = request(http.MethodGet, "/settings", nil); checked(html) != "home-assistant,satellite" {
+	if _, html = request(http.MethodGet, "/settings", nil); checked(html) != "home-assistant,voice" {
 		t.Fatalf("the choice was not kept: %q", checked(html))
 	}
 
 	// Nothing chosen is refused with an explanation, and the old choice stays.
 	if code, html = request(http.MethodPost, "/ui/notification-settings", url.Values{}); code != http.StatusOK ||
-		!strings.Contains(html, "choose at least one") || checked(html) != "home-assistant,satellite" {
+		!strings.Contains(html, "choose at least one") || checked(html) != "home-assistant,voice" {
 		t.Fatalf("empty choice = %d: %s", code, html)
 	}
 	if bob, _ := notifySvc.Settings(context.Background(), "bob"); bob.Chosen {
