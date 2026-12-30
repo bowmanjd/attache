@@ -71,7 +71,8 @@ Keep `/tmp` out of `writable_paths`. Atty's agent process runs outside the sandb
 
 - There are three channels: `app` is Attaché's own notifications, `home-assistant` is the Home Assistant app (see [Long Research](#long-research) for its setup), and `voice` speaks the message on a voice satellite.
 - Each person chooses their channels on the settings page. A script can also save the choice with `--set app,home-assistant alice` and show it with `--settings alice`. Until someone chooses, both phone apps are used.
-- `--via` picks channels for one message only. `--satellite assist_satellite.kitchen` speaks one message on that satellite only.
+- `--via` picks the channels for one message, and `--also` adds channels to the person's own, as in `--also voice`. `--satellite assist_satellite.kitchen` speaks one message on that satellite only.
+- The result names the devices whose push service accepted the message. A device can still hide it, for example when its settings block notifications. Refusals are named too, and logged with the reason.
 - If the chosen channels all fail, the other phone app is tried. If nobody can be reached, the command says so and exits with status 1, but the message is still saved.
 - A satellite that is in use is given two minutes to finish before the message is spoken. Everyone nearby hears it, so it is never used unless someone chooses it.
 - Home Assistant's phone notifications pass through outside servers. Unlike the note about finished research, these contain the message.
@@ -82,7 +83,7 @@ Keep `/tmp` out of `writable_paths`. Atty's agent process runs outside the sandb
 The default prompts are the Markdown files in `internal/prompts/defaults/`, embedded in the binary. To change them, set `prompts_dir` in the JSON configuration and put files with the same names in that directory. A prompt without a file there uses its default.
 
 - Attaché reads the files each time it needs a prompt, so edits need no restart. The `*-system` prompts are the exception for a running agent process: that process keeps the text it started with until it exits after the idle timeout.
-- Files are Go `text/template` templates. `attache prompts list DIR` shows the variables each one accepts, such as `{{.DriverName}}`.
+- Files are Go `text/template` templates. `attache prompts list DIR` shows the variables each one accepts, such as `{{.DriverName}}`. The `*-system` prompts accept `{{.MemberName}}` in a one-person Conversation, `{{.MemberList}}` in a shared one, and `{{.SatelliteID}}` in one that began on a voice satellite. Each is empty when it does not apply.
 - An invalid file is logged and its default used instead.
 - An empty file turns off `voice-live-system`, `voice-delegation-system`, `voice-to-web-notice`, or `web-system`. Every other prompt needs text.
 

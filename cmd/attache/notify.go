@@ -23,10 +23,12 @@ const notifyUsage = `usage:
   notify-user NAME "MESSAGE"                       notify one person, or household for everyone
   notify-user --via CHANNELS NAME "MESSAGE"        use these channels for this message only
   notify-user --via voice NAME "MESSAGE"           say it out loud, for this message only
+  notify-user --also voice NAME "MESSAGE"          use the person's own channels, and say it out loud too
   notify-user --satellite ID NAME "MESSAGE"        say it out loud on this voice satellite
   notify-user --settings NAME                      show how a person is notified
   notify-user --set CHANNELS [--satellite ID] NAME save how a person wants to be notified
 
+Add --satellite ID to --via or --also to choose where it is spoken.
 CHANNELS is one or more of these, separated by commas:
   app             a notification from the Atty app
   home-assistant  a notification from the Home Assistant app
@@ -43,6 +45,7 @@ func runNotifyUser(args []string, stdin io.Reader, stdout, stderr io.Writer) err
 	fs.Usage = func() { fmt.Fprint(stderr, notifyUsage) }
 	socket := fs.String("socket", "", "notification socket (default: ATTACHE_NOTIFY_SOCKET, or the one in the state directory)")
 	via := fs.String("via", "", "channels for this message")
+	also := fs.String("also", "", "channels to add for this message")
 	satellite := fs.String("satellite", "", "voice satellite entity ID")
 	set := fs.String("set", "", "channels to save")
 	show := fs.Bool("settings", false, "show saved settings")
@@ -126,6 +129,9 @@ func runNotifyUser(args []string, stdin io.Reader, stdout, stderr io.Writer) err
 	req := notify.Request{To: words[0], Message: message, Satellite: *satellite}
 	if *via != "" {
 		req.Channels = strings.Split(*via, ",")
+	}
+	if *also != "" {
+		req.Also = strings.Split(*also, ",")
 	}
 	var res notify.Result
 	if err := callSocket(client, http.MethodPost, "/send", req, &res); err != nil {

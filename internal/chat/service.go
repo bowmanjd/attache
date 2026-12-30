@@ -1616,6 +1616,17 @@ func (s *Service) conversationSpec(conv store.Conversation) agent.ConversationSp
 		systemPromptName = "voice-delegation-system"
 	}
 
+	promptVars := prompts.Vars{"MemberName": "", "MemberList": "", "SatelliteID": satID}
+	if len(conv.Participants) > 1 {
+		names := make([]string, len(conv.Participants))
+		for i, p := range conv.Participants {
+			names[i] = s.MemberDisplayName(p)
+		}
+		promptVars["MemberList"] = strings.Join(names, ", ")
+	} else if conv.Owner != "household" {
+		promptVars["MemberName"] = s.MemberDisplayName(conv.Owner)
+	}
+
 	return agent.ConversationSpec{
 		ConversationID:       conv.ID,
 		Owner:                conv.Owner,
@@ -1627,7 +1638,7 @@ func (s *Service) conversationSpec(conv store.Conversation) agent.ConversationSp
 		Provider:             provider,
 		ModelID:              modelID,
 		ThinkingLevel:        piThinking,
-		AppendSystemPrompt:   s.prompts.Render(systemPromptName, nil),
+		AppendSystemPrompt:   s.prompts.Render(systemPromptName, promptVars),
 	}
 }
 

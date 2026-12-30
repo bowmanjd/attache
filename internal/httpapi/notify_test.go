@@ -62,7 +62,7 @@ func TestReminderUsesBothAppsUntilThePersonChooses(t *testing.T) {
 	browser, _ := env.addPushDevice(t, "alice")
 
 	res := env.send(t, notify.Request{To: "Alice", Message: "Take out the trash"})
-	if !res.Reached || !strings.Contains(res.Message, "the Atty app and the Home Assistant app") {
+	if !res.Reached || !strings.Contains(res.Message, "the Atty app (Phone) and the Home Assistant app") {
 		t.Fatalf("result = %+v", res)
 	}
 	got := browser.expectCount(t, 1)[0].Payload
@@ -123,7 +123,7 @@ func TestReminderFallsBackWhenTheChoiceCannotWork(t *testing.T) {
 
 	browser, dev := env.addPushDevice(t, "alice")
 	browser.setStatus(dev.path, http.StatusInternalServerError)
-	if res := env.send(t, notify.Request{To: "alice", Message: "hello"}); !strings.Contains(res.Message, "instead") {
+	if res := env.send(t, notify.Request{To: "alice", Message: "hello"}); !strings.Contains(res.Message, "instead. The Atty app notification failed on Phone.") {
 		t.Fatalf("result after a push failure = %+v", res)
 	}
 
@@ -155,6 +155,45 @@ func TestReminderOnSatellite(t *testing.T) {
 		t.Fatalf("announcement = %+v", a)
 	}
 	env.requireSilentSatellite(t)
+}
+
+func TestReminderNamesEachDevice(t *testing.T) {
+	t.Parallel()
+	env := newLiveVoiceTestEnv(t, 5*time.Second)
+	env.addPushDevice(t, "alice") // accepts
+	browser := newAPIMockPushServer(t)
+	browser.setVAPID(env.push.PublicKey())
+	dev := newAPIPushDevice(t, "Tablet", "/tablet")
+	if _, err := env.push.Subscribe(context.Background(), "alice", push.SubscribeRequest{
+		Label: dev.label, Endpoint: browser.addDevice(dev), P256DH: dev.p256dhB64, Auth: dev.authB64,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	browser.setStatus(dev.path, http.StatusForbidden)
+	res := env.send(t, notify.Request{To: "alice", Message: "hello", Channels: []string{"app"}})
+	if res.Message != "alice: sent to the Atty app (Phone). The Atty app notification failed on Tablet." {
+		t.Fatalf("result = %+v", res)
+	}
+}
+
+func TestReminderAddsVoiceToThePersonsOwnChannels(t *testing.T) {
+	t.Parallel()
+	env := newLiveVoiceTestEnv(t, 5*time.Second)
+	env.satState = "idle"
+	env.choose(t, "alice", notify.ChannelHomeAssistant)
+	res := env.send(t, notify.Request{To: "alice", Message: "Leave now", Also: []string{"voice"}, Satellite: testSatellite})
+	if !strings.Contains(res.Message, "the Home Assistant app and a voice satellite") {
+		t.Fatalf("result = %+v", res)
+	}
+	if a := <-env.announceCh; a.EntityID != testSatellite {
+		t.Fatalf("announcement = %+v", a)
+	}
+	if got := env.phoneMessages(); len(got) != 1 {
+		t.Fatalf("phone notifications = %v", got)
+	}
+	if _, err := env.notify.Send(context.Background(), notify.Request{To: "alice", Message: "x", Channels: []string{"app"}, Also: []string{"voice"}}); !errors.Is(err, notify.ErrInvalid) {
+		t.Fatalf("replacing and adding at once: %v", err)
+	}
 }
 
 func TestReminderRejectsMistakesWithHelp(t *testing.T) {

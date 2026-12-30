@@ -29,6 +29,11 @@ type definition struct {
 	optional bool
 }
 
+// conversationVars describe who and where a Conversation is. MemberName is empty
+// for a shared or household Conversation, MemberList for one with a single person,
+// and SatelliteID for one that did not start on a voice satellite.
+var conversationVars = []string{"MemberName", "MemberList", "SatelliteID"}
+
 var definitions = []definition{
 	{name: "browser-drive-expired", vars: []string{"DriverName"}},
 	{name: "browser-handed-back", vars: []string{"DriverName"}},
@@ -44,15 +49,15 @@ var definitions = []definition{
 	{name: "research-task", vars: []string{"Task"}},
 	{name: "voice-already-on-attache"},
 	{name: "voice-conversation-ended"},
-	{name: "voice-delegation-system", optional: true},
-	{name: "voice-live-system", optional: true},
+	{name: "voice-delegation-system", vars: conversationVars, optional: true},
+	{name: "voice-live-system", vars: conversationVars, optional: true},
 	{name: "voice-returned-home"},
 	{name: "voice-speaker-greeting", vars: []string{"MemberName"}},
 	{name: "voice-speaker-identified", vars: []string{"MemberName"}},
 	{name: "voice-stop-phrases", optional: true},
 	{name: "voice-stopped"},
 	{name: "voice-to-web-notice", optional: true},
-	{name: "web-system", optional: true},
+	{name: "web-system", vars: conversationVars, optional: true},
 }
 
 // Library reads prompts, preferring files in its directory over the defaults.

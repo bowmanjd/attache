@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -360,9 +361,16 @@ func (s *Service) consumeAnswerSuppression(convID string) bool {
 	return false
 }
 
-// NotifyReminder sends a message that a script asked for and returns the Members
-// it reached. Each one stays a separate notification, unlike chat messages.
-func (s *Service) NotifyReminder(ctx context.Context, conv store.Conversation, recipients []string, msg store.Message) map[string]bool {
+// Delivery lists the devices, by label, whose push service accepted or refused a
+// notification. Accepted does not mean that the device showed it.
+type Delivery struct {
+	Accepted []string
+	Refused  []string
+}
+
+// NotifyReminder sends a message that a script asked for and returns what
+// happened on each Member's devices. Each one stays a separate notification, unlike chat messages.
+func (s *Service) NotifyReminder(ctx context.Context, conv store.Conversation, recipients []string, msg store.Message) map[string]Delivery {
 	if s == nil {
 		return nil
 	}
@@ -372,13 +380,12 @@ func (s *Service) NotifyReminder(ctx context.Context, conv store.Conversation, r
 	return s.deliver(ctx, conv, recipients, payload)
 }
 
-// deliver returns the Members with at least one device that got the notification
-// or is showing the Conversation.
-func (s *Service) deliver(ctx context.Context, conv store.Conversation, recipients []string, payload Payload) map[string]bool {
-	reached := make(map[string]bool)
+// deliver counts a device that is showing the Conversation as accepted.
+func (s *Service) deliver(ctx context.Context, conv store.Conversation, recipients []string, payload Payload) map[string]Delivery {
+	out := make(map[string]Delivery)
 	rawPayload, err := json.Marshal(payload)
 	if err != nil {
-		return reached
+		return out
 	}
 	urgency := webpush.UrgencyNormal
 	if payload.Kind == KindReminder {
@@ -412,17 +419,17 @@ func (s *Service) deliver(ctx context.Context, conv store.Conversation, recipien
 			continue
 		}
 
+		var devices Delivery
 		for _, sub := range subs {
-			if _, suppressed := activeSubs[sub.ID]; suppressed {
-				reached[memberID] = true
-				continue
-			}
-			if s.sendOne(ctx, sub, rawPayload, urgency) {
-				reached[memberID] = true
+			if _, suppressed := activeSubs[sub.ID]; suppressed || s.sendOne(ctx, sub, rawPayload, urgency) {
+				devices.Accepted = append(devices.Accepted, sub.Label)
+			} else {
+				devices.Refused = append(devices.Refused, sub.Label)
 			}
 		}
+		out[memberID] = devices
 	}
-	return reached
+	return out
 }
 
 func (s *Service) sendOne(ctx context.Context, sub store.PushSubscription, payload []byte, urgency webpush.Urgency) bool {
@@ -440,14 +447,27 @@ func (s *Service) sendOne(ctx context.Context, sub store.PushSubscription, paylo
 		VAPIDPublicKey:  s.publicKey,
 		VAPIDPrivateKey: s.privateKey,
 	})
-	if resp != nil {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
-			_ = s.store.DeletePushSubscriptionByID(ctx, sub.ID)
+	if err != nil {
+		// A request error repeats the endpoint, which lets anyone reach the device.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
 		}
+		slog.Warn("could not send a notification", "member", sub.MemberID, "device", sub.Label, "error", err)
+		return false
 	}
-	return err == nil && resp != nil && resp.StatusCode < 300
+	reason, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
+	_ = resp.Body.Close()
+	if resp.StatusCode < 300 {
+		return true
+	}
+	expired := resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound
+	if expired {
+		_ = s.store.DeletePushSubscriptionByID(ctx, sub.ID)
+	}
+	slog.Warn("a notification was refused", "member", sub.MemberID, "device", sub.Label,
+		"status", resp.StatusCode, "reason", strings.TrimSpace(string(reason)), "device_removed", expired)
+	return false
 }
 
 func buildPayload(kind string, conv store.Conversation, sender, body string) Payload {

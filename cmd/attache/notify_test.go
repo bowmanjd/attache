@@ -101,6 +101,9 @@ func TestNotifyUserCommand(t *testing.T) {
 		t.Fatalf("messages = %q", got)
 	}
 
+	if _, err := call("", "--also", "voice", "alice", "x"); err == nil || !strings.Contains(err.Error(), "Home Assistant is not set up") {
+		t.Fatalf("--also did not reach the gateway: %v", err)
+	}
 	if out, err := call("", "--set", "app", "alice"); err != nil || !strings.Contains(out, "alice is notified by: app\n") {
 		t.Fatalf("set: %q, %v", out, err)
 	}

@@ -83,13 +83,15 @@ func New(opts Options) *Service {
 	}
 }
 
-// Request is one message. Channels and Satellite replace the person's own
-// choice for this message only.
+// Request is one message. Channels replaces the person's own choice for this
+// message only.
 type Request struct {
 	To        string   `json:"to"`
 	Message   string   `json:"message"`
 	Channels  []string `json:"channels,omitempty"`
 	Satellite string   `json:"satellite,omitempty"`
+	// Also adds channels to the person's own instead of replacing them.
+	Also []string `json:"also,omitempty"`
 }
 
 // Result says what happened, in sentences for the agent to read.
@@ -112,6 +114,11 @@ type Settings struct {
 func (s *Service) member(name string) (string, error) {
 	entry, ok := s.roster.LookupMember(name)
 	if !ok {
+		for _, m := range s.roster.Members {
+			if strings.EqualFold(m.DisplayName, strings.TrimSpace(name)) {
+				return m.Name, nil
+			}
+		}
 		return "", fmt.Errorf("%w: unknown person %q; use one of: %s", ErrInvalid, name, strings.Join(s.roster.Names(), ", "))
 	}
 	return entry.Name, nil
@@ -249,11 +256,22 @@ func (s *Service) Send(ctx context.Context, req Request) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if req.Satellite != "" && !slices.Contains(override, ChannelVoice) {
-		override = append(override, ChannelVoice)
+	also, err := checkChannels(req.Also)
+	if err != nil {
+		return Result{}, err
+	}
+	if len(override) > 0 && len(also) > 0 {
+		return Result{}, fmt.Errorf("%w: choose channels to use or channels to add, not both", ErrInvalid)
+	}
+	if req.Satellite != "" && !slices.Contains(override, ChannelVoice) && !slices.Contains(also, ChannelVoice) {
+		if len(also) > 0 {
+			also = append(also, ChannelVoice)
+		} else {
+			override = append(override, ChannelVoice)
+		}
 	}
 	overrideSatellite := ""
-	if slices.Contains(override, ChannelVoice) {
+	if slices.Contains(override, ChannelVoice) || slices.Contains(also, ChannelVoice) {
 		if overrideSatellite, err = s.pickSatellite(ctx, req.Satellite); err != nil {
 			return Result{}, err
 		}
@@ -282,9 +300,17 @@ func (s *Service) Send(ctx context.Context, req Request) (Result, error) {
 			if err != nil {
 				return Result{}, err
 			}
-			channels, satellite = saved.Channels, saved.Satellite
+			channels = saved.Channels
+			if satellite == "" {
+				satellite = saved.Satellite
+			}
+			for _, channel := range also {
+				if !slices.Contains(channels, channel) {
+					channels = append(slices.Clone(channels), channel)
+				}
+			}
 		}
-		if muted, err := s.store.IsParticipantMuted(ctx, conv.ID, person); err == nil && muted && len(override) == 0 {
+		if muted, err := s.store.IsParticipantMuted(ctx, conv.ID, person); err == nil && muted && len(override)+len(also) == 0 {
 			lines = append(lines, s.chat.MemberDisplayName(person)+" muted these messages, so it was only saved in Attaché.")
 			continue
 		}
@@ -315,27 +341,36 @@ func (s *Service) record(ctx context.Context, owner, text string) (store.Convers
 // deliver tries the chosen channels. If none works, it tries the phone apps that
 // were not chosen, because a missed reminder is worse than one in the wrong app.
 func (s *Service) deliver(ctx context.Context, conv store.Conversation, msg store.Message, owner, person string, channels []string, satellite string, spoken map[string]bool) (string, bool) {
-	var worked []string
+	var worked, refused []string
 	try := func(channel string) {
-		ok := false
+		ok, where := false, channelNames[channel]
 		switch channel {
 		case ChannelApp:
-			ok = s.push.NotifyReminder(ctx, conv, []string{person}, msg)[person]
+			devices := s.push.NotifyReminder(ctx, conv, []string{person}, msg)[person]
+			ok = len(devices.Accepted) > 0
+			where += " (" + strings.Join(devices.Accepted, ", ") + ")"
+			refused = devices.Refused
 		case ChannelHomeAssistant:
 			ok = s.sendToPhone(ctx, conv, msg, person)
 		case ChannelVoice:
 			ok = s.speak(ctx, msg, owner, satellite, spoken)
 		}
 		if ok {
-			worked = append(worked, channelNames[channel])
+			worked = append(worked, where)
 		}
 	}
 	for _, channel := range channels {
 		try(channel)
 	}
-	name := s.chat.MemberDisplayName(person)
+	note := func(line string) string {
+		line = s.chat.MemberDisplayName(person) + ": " + line
+		if len(refused) > 0 {
+			line += " The Atty app notification failed on " + strings.Join(refused, ", ") + "."
+		}
+		return line
+	}
 	if len(worked) > 0 {
-		return fmt.Sprintf("%s: sent to %s.", name, strings.Join(worked, " and ")), true
+		return note("sent to " + strings.Join(worked, " and ") + "."), true
 	}
 	for _, channel := range []string{ChannelApp, ChannelHomeAssistant} {
 		if !slices.Contains(channels, channel) {
@@ -343,9 +378,9 @@ func (s *Service) deliver(ctx context.Context, conv store.Conversation, msg stor
 		}
 	}
 	if len(worked) > 0 {
-		return fmt.Sprintf("%s: the chosen channel did not work, so it was sent to %s instead.", name, strings.Join(worked, " and ")), true
+		return note("the chosen channel did not work, so it was sent to " + strings.Join(worked, " and ") + " instead."), true
 	}
-	return fmt.Sprintf("%s: saved in Attaché, but no notification could be sent. They can turn notifications on in Attaché's settings.", name), false
+	return note("saved in Attaché, but no notification could be sent. They can turn notifications on in Attaché's settings."), false
 }
 
 func (s *Service) sendToPhone(ctx context.Context, conv store.Conversation, msg store.Message, person string) bool {
