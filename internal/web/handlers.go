@@ -265,6 +265,8 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /ui/presence", s.handleUIPresence)
 	mux.HandleFunc("GET /ui/conversations/{id}/messages", s.handleOlderMessages)
 	mux.HandleFunc("GET /ui/conversations/{id}/messages/{msg_id}/steps", s.handleMessageStepsHTML)
+	mux.HandleFunc("GET /ui/conversations/{id}/messages/{msg_id}/delete", s.handleDeleteTurnDialog)
+	mux.HandleFunc("POST /ui/conversations/{id}/messages/{msg_id}/delete", s.handleDeleteTurn)
 	mux.HandleFunc("POST /ui/conversations/{id}/messages", s.handlePostMessage)
 	mux.HandleFunc("POST /ui/conversations/{id}/model", s.handleSetConversationModel)
 	mux.HandleFunc("POST /ui/conversations/{id}/abort", s.handleAbort)
@@ -1606,6 +1608,14 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 				if html != "" {
 					writeSSEHTML(w, rc, evt.ID, html)
 				}
+
+			case events.TypeMessagesDeleted:
+				if evt.ConversationID != activeConvID {
+					continue
+				}
+				resetStream()
+				html := s.renderResyncPartials(r.Context(), member, profile, activeConvID, activeBrowserProfile, browserPanelCollapsible)
+				writeSSEHTML(w, rc, evt.ID, html+s.renderSentHistoryPartial(r.Context(), member, activeConvID))
 
 			case events.TypeAnswerDelta:
 				if evt.ConversationID != activeConvID {

@@ -913,6 +913,8 @@ func (s *Service) hardDeleteConversation(ctx context.Context, conv store.Convers
 		return err
 	}
 
+	s.eraseDeleted(ctx, conversationID)
+
 	if agentFilePath != "" {
 		_ = os.Remove(agentFilePath)
 	}
@@ -1673,9 +1675,10 @@ func (s *Service) maybeStartAutoTitle(ctx context.Context, conv store.Conversati
 		return
 	}
 	var firstUser string
+	var firstUserID int64
 	for _, m := range msgs {
-		if m.SenderKind == "member" || m.SenderKind == "outside" {
-			firstUser = m.BodyMarkdown
+		if fromPerson(m) {
+			firstUser, firstUserID = m.BodyMarkdown, m.ID
 			break
 		}
 	}
@@ -1689,6 +1692,10 @@ func (s *Service) maybeStartAutoTitle(ctx context.Context, conv store.Conversati
 	s.goRun(func() {
 		generated, err := s.requestAutoTitle(s.bgCtx, endpoint, modelName, firstUser, assistantReply)
 		if err != nil || generated == "" {
+			return
+		}
+		// The message may have been deleted while the title was being written.
+		if _, err := s.store.GetMessage(s.bgCtx, firstUserID); err != nil {
 			return
 		}
 		updated, err := s.store.UpdateConversationAutoTitle(s.bgCtx, convID, generated)

@@ -1,4 +1,11 @@
 class AttacheComposer extends HTMLElement {
+  readSentHistory() {
+    this.sentHistory = [...this.querySelectorAll(".sent-history li")]
+      .map((li) => li.textContent.trim())
+      .filter(Boolean);
+    this.historyIndex = -1;
+  }
+
   connectedCallback() {
     this.form = this.querySelector("form");
     this.input = this.querySelector("textarea");
@@ -9,10 +16,10 @@ class AttacheComposer extends HTMLElement {
 
     this.pending = 0;
     this.menuIndex = 0;
-    this.sentHistory = [...this.querySelectorAll(".sent-history li")]
-      .map((li) => li.textContent.trim())
-      .filter(Boolean);
-    this.historyIndex = -1;
+    this.readSentHistory();
+    // The server sends a new list after messages are deleted.
+    const sentList = this.querySelector(".sent-history");
+    if (sentList) new MutationObserver(() => this.readSentHistory()).observe(sentList, { childList: true });
     this.pendingText = "";
 
     const filesInp = this.querySelector('input[data-upload="files"]');

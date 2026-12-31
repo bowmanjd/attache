@@ -54,6 +54,16 @@ attache show conv_123   # show one by ID
 - Long tool inputs and results are shortened. `--full` prints them whole, and `--json` prints everything as JSON.
 - For voice Conversations, the header lists the Home Assistant conversation IDs, which also appear in Home Assistant's Assist pipeline runs.
 
+## Deleting Messages
+
+The 🗑️ button on a message deletes the turn it belongs to, for example after someone pasted a password. A turn is what Atty was sent at one time, plus everything Atty thought, did and answered. A message that Atty has not been sent is deleted alone. The dialog lists the messages before deleting them. `DELETE /api/v1/conversations/{id}/messages/{msg_id}/turn` does the same.
+
+- The owner of a Conversation can delete any turn in it. Others can delete turns that contain a message they wrote. Anyone can delete turns in household Conversations.
+- The turn is erased from the database, the agent session file, the transcript and the images on disk, and Atty no longer remembers it. A title made from the turn is replaced.
+- Atty must have finished answering first.
+- Summaries that Atty made of earlier messages are kept, and so are later messages that repeat something from the turn. To find such copies, paste the secret into the dialog. After deleting, Attaché looks for that exact text in all Conversations, agent session files and transcripts, and in `sandbox.writable_paths`. It lists where the text remains, without storing or repeating it. Images are not searched.
+- Attaché cannot remove copies from backups, from notifications already sent, or from other services such as Home Assistant and the model server. Change a leaked secret even after deleting it.
+
 ## Shell Commands and Scripts
 
 Atty can write scripts and run them with its `bash` tool. Every command runs inside `bubblewrap`: the filesystem is read-only except for `sandbox.writable_paths`, and files holding credentials are hidden. Commands do have network access. These settings under `sandbox` in the JSON configuration control the rest:

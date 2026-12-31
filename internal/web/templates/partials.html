@@ -52,6 +52,64 @@
 </form>
 {{end}}
 
+{{define "dialog_delete_turn"}}
+{{$url := printf "/ui/conversations/%s/messages/%d/delete" .ConversationID .MessageID}}
+<form method="post" action="{{$url}}" hx-post="{{$url}}" hx-target="#confirm-dialog" hx-swap="innerHTML">
+  <h3>Delete {{if eq (len .Messages) 1}}this message{{else}}these {{len .Messages}} messages{{end}}?</h3>
+  {{if .Error}}<p class="banner" data-variant="danger" role="alert">{{.Error}}</p>{{end}}
+  <ul class="deleted-messages">
+    {{range .Messages}}
+    <li><strong>{{.SenderDisplayName}}</strong> {{.Excerpt}}</li>
+    {{end}}
+  </ul>
+  {{if .WithSteps}}<p>This also deletes what Atty thought and did to answer, for everyone in the chat. Atty will not remember it.</p>{{end}}
+  <label>
+    <span>If this is about a password or other secret, paste it here to find other copies</span>
+    <input type="text" name="find" autocomplete="off" autocapitalize="off" spellcheck="false">
+  </label>
+  <div class="toolbar">
+    <button type="button" data-dialog-close>Cancel</button>
+    <button type="submit" data-variant="danger">Delete</button>
+  </div>
+</form>
+{{end}}
+
+{{define "dialog_cannot_delete_turn"}}
+<div class="dialog-stack">
+  <h3>You cannot delete this</h3>
+  <p>{{.}}</p>
+  <div class="toolbar">
+    <button type="button" data-variant="primary" data-dialog-close autofocus>Close</button>
+  </div>
+</div>
+{{end}}
+
+{{define "dialog_turn_deleted"}}
+<div class="dialog-stack">
+  <h3>Deleted</h3>
+  {{if .Searched}}
+  {{if .Found}}
+  <p>The secret is still in these places:</p>
+  <ul class="deleted-messages">
+    {{range .Found}}
+    <li>
+      {{if .Path}}<code>{{.Path}}</code>
+      {{else}}{{if .ConversationID}}<a href="/c/{{.ConversationID}}">{{.Title}}</a>{{else}}A chat you cannot open{{end}}: {{range $i, $p := .Places}}{{if $i}}, {{end}}{{$p}}{{end}}{{end}}
+    </li>
+    {{end}}
+  </ul>
+  {{else if not .Incomplete}}
+  <p>No other copies were found in Attaché.</p>
+  {{end}}
+  {{if .Incomplete}}<p class="notice" data-variant="warning">Not everything could be searched, so there may be more copies.</p>{{end}}
+  <p>Change the secret anyway. Backups and notifications already sent may still contain it.</p>
+  {{end}}
+  <div class="toolbar">
+    <button type="button" data-variant="primary" data-dialog-close autofocus>Close</button>
+  </div>
+</div>
+{{end}}
+
 {{define "presence_bar"}}
 <p id="presence-bar" class="presence" role="status"{{if not .Others}} hidden{{end}}>Viewing: {{.OthersText}}</p>
 {{end}}
@@ -301,6 +359,7 @@
   <header>
     <strong>{{.SenderDisplayName}}</strong>
     <time datetime="{{.CreatedAt}}">{{.CreatedAt}}</time>
+    <button type="button" data-variant="ghost" hx-get="/ui/conversations/{{.ConversationID}}/messages/{{.ID}}/delete" hx-target="#confirm-dialog" hx-swap="innerHTML" aria-label="Delete" title="Delete">🗑️</button>
   </header>
   {{if .ToolSummary}}
   <details class="tool-trace" hx-get="/ui/conversations/{{.ConversationID}}/messages/{{.ID}}/steps" hx-trigger="toggle[this.open] once" hx-target="#msg-steps-{{.ID}}" hx-swap="innerHTML">

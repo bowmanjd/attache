@@ -17,13 +17,14 @@ var ErrStreamNotFound = errors.New("stream not found")
 
 const DefaultPresenceGrace = 10 * time.Second
 
-// All 14 Attaché SSE event types.
+// All 15 Attaché SSE event types.
 const (
 	TypeConnected           = "connected"
 	TypeMessageCreated      = "message_created"
 	TypeAnswerDelta         = "answer_delta"
 	TypeAnswerStatus        = "answer_status"
 	TypeMessageCompleted    = "message_completed"
+	TypeMessagesDeleted     = "messages_deleted"
 	TypeTurnAborted         = "turn_aborted"
 	TypeTurnError           = "turn_error"
 	TypeQueueChanged        = "queue_changed"
@@ -161,6 +162,14 @@ func (h *Hub) Publish(evt Event) Event {
 	}
 
 	return evt
+}
+
+// Forget removes a Conversation's past events, so they are no longer sent to
+// streams that reconnect. Publish an event afterwards that makes those streams refresh.
+func (h *Hub) Forget(conversationID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.ring = slices.DeleteFunc(h.ring, func(evt Event) bool { return evt.ConversationID == conversationID })
 }
 
 // Subscribe opens a new SSE subscription, replaying missed events from the ring
