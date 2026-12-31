@@ -56,7 +56,7 @@ attache show conv_123   # show one by ID
 
 ## Deleting Messages
 
-The 🗑️ button on a message deletes the turn it belongs to, for example after someone pasted a password. A turn is what Atty was sent at one time, plus everything Atty thought, did and answered. A message that Atty has not been sent is deleted alone. The dialog lists the messages before deleting them. `DELETE /api/v1/conversations/{id}/messages/{msg_id}/turn` does the same.
+Delete in the ⋮ menu of a message deletes the turn it belongs to, for example after someone pasted a password. A turn is what Atty was sent at one time, plus everything Atty thought, did and answered. A message that Atty has not been sent is deleted alone. The dialog lists the messages before deleting them. `DELETE /api/v1/conversations/{id}/messages/{msg_id}/turn` does the same.
 
 - The owner of a Conversation can delete any turn in it. Others can delete turns that contain a message they wrote. Anyone can delete turns in household Conversations.
 - The turn is erased from the database, the agent session file, the transcript and the images on disk, and Atty no longer remembers it. A title made from the turn is replaced.

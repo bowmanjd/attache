@@ -359,7 +359,10 @@
   <header>
     <strong>{{.SenderDisplayName}}</strong>
     <time datetime="{{.CreatedAt}}">{{.CreatedAt}}</time>
-    <button type="button" data-variant="ghost" hx-get="/ui/conversations/{{.ConversationID}}/messages/{{.ID}}/delete" hx-target="#confirm-dialog" hx-swap="innerHTML" aria-label="Delete" title="Delete">🗑️</button>
+    <button type="button" data-variant="ghost" popovertarget="message-menu-{{.ID}}" aria-label="Message actions" title="Message actions">⋮</button>
+    <menu id="message-menu-{{.ID}}" class="menu" popover>
+      <li><button type="button" popovertarget="message-menu-{{.ID}}" hx-get="/ui/conversations/{{.ConversationID}}/messages/{{.ID}}/delete" hx-target="#confirm-dialog" hx-swap="innerHTML">🗑️ Delete</button></li>
+    </menu>
   </header>
   {{if .ToolSummary}}
   <details class="tool-trace" hx-get="/ui/conversations/{{.ConversationID}}/messages/{{.ID}}/steps" hx-trigger="toggle[this.open] once" hx-target="#msg-steps-{{.ID}}" hx-swap="innerHTML">

@@ -48,7 +48,7 @@ func TestDeleteTurnDialogUpdatesOpenPagesAndReportsCopies(t *testing.T) {
 	path := fmt.Sprintf("/ui/conversations/%s/messages/%d/delete", conv.ID, msgs[2].ID)
 
 	if _, page := env.do(t, "alice", http.MethodGet, "/c/"+conv.ID, nil, false); !strings.Contains(page, `hx-get="`+path+`"`) {
-		t.Error("the message has no delete button")
+		t.Error("the message menu has no Delete")
 	}
 	resp, dialog := env.do(t, "alice", http.MethodGet, path, nil, true)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(dialog, "Delete these 2 messages?") || !strings.Contains(dialog, ">Delete</button>") {
