@@ -494,24 +494,23 @@ func TestSpawnPassesAgentDirExtensionsSkillsProxyEnvAndStripsGatewaySecrets(t *t
 
 	doneCh := make(chan agent.Event, 4)
 	mgr := agent.NewManager(agent.ManagerConfig{
-		Binary:           exe,
-		SessionsDir:      filepath.Join(dir, "sessions"),
-		Extensions:       []string{filepath.Join(dir, "ext1.ts"), filepath.Join(dir, "ext2.ts")},
-		Skills:           []string{filepath.Join(dir, "skills")},
-		Tools:            "read,bash,edit,write,grep,find,ls",
-		InternalURL:      "http://127.0.0.1:8085",
-		AttacheBinary:    "/usr/local/bin/attache",
-		JailPolicyPath:   filepath.Join(dir, "jail-policy.json"),
-		WebSearchURL:     "http://127.0.0.1:5335",
-		WebSearchMode:    "tavily",
-		HomeAssistantURL: "https://ha.example.test",
-		ProxyURL:         "http://127.0.0.1:8119",
-		ProxyTokenFile:   tokenFile,
-		CAFile:           "/run/oblivigate/ca.pem",
-		CABundleFile:     "/run/oblivigate/ca-bundle.pem",
-		NoProxy:          "localhost,127.0.0.1,::1",
-		IdleTimeout:      5 * time.Minute,
-		ShutdownGrace:    2 * time.Second,
+		Binary:         exe,
+		SessionsDir:    filepath.Join(dir, "sessions"),
+		Extensions:     []string{filepath.Join(dir, "ext1.ts"), filepath.Join(dir, "ext2.ts")},
+		Skills:         []string{filepath.Join(dir, "skills")},
+		Tools:          "read,bash,edit,write,grep,find,ls",
+		InternalURL:    "http://127.0.0.1:8085",
+		AttacheBinary:  "/usr/local/bin/attache",
+		JailPolicyPath: filepath.Join(dir, "jail-policy.json"),
+		WebSearchURL:   "http://127.0.0.1:5335",
+		WebSearchMode:  "tavily",
+		ProxyURL:       "http://127.0.0.1:8119",
+		ProxyTokenFile: tokenFile,
+		CAFile:         "/run/oblivigate/ca.pem",
+		CABundleFile:   "/run/oblivigate/ca-bundle.pem",
+		NoProxy:        "localhost,127.0.0.1,::1",
+		IdleTimeout:    5 * time.Minute,
+		ShutdownGrace:  2 * time.Second,
 		ExtraEnv: []string{
 			fakepi.EnvHelperMode + "=1",
 			"FAKE_PI_LOG=" + logPath,
@@ -604,9 +603,6 @@ func TestSpawnPassesAgentDirExtensionsSkillsProxyEnvAndStripsGatewaySecrets(t *t
 	}
 	if childEnv["ATTACHE_WEB_SEARCH_URL"] != "http://127.0.0.1:5335" || childEnv["ATTACHE_WEB_SEARCH_MODE"] != "tavily" {
 		t.Errorf("web search env = %q / %q", childEnv["ATTACHE_WEB_SEARCH_URL"], childEnv["ATTACHE_WEB_SEARCH_MODE"])
-	}
-	if childEnv["ATTACHE_HA_URL"] != "https://ha.example.test" {
-		t.Errorf("ATTACHE_HA_URL = %q", childEnv["ATTACHE_HA_URL"])
 	}
 	wantProxy := "http://attache:ogt1.test.token@127.0.0.1:8119"
 	if childEnv["HTTPS_PROXY"] != wantProxy || childEnv["https_proxy"] != wantProxy {

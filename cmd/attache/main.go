@@ -269,9 +269,8 @@ func runServe(args []string, stderr io.Writer) error {
 	}
 
 	embeddedExts, err := extensions.Materialize(filepath.Join(runtimeDir, "extensions"), extensions.Options{
-		WebSearchEnabled:     strings.TrimSpace(cfg.WebSearch.URL) != "",
-		HomeAssistantEnabled: strings.TrimSpace(cfg.HomeAssistant.URL) != "",
-		BrowserEnabled:       cfg.HasBrowserProfiles(roster),
+		WebSearchEnabled: strings.TrimSpace(cfg.WebSearch.URL) != "",
+		BrowserEnabled:   cfg.HasBrowserProfiles(roster),
 	})
 	if err != nil {
 		return err
@@ -337,28 +336,27 @@ func runServe(args []string, stderr io.Writer) error {
 	chatSvc.SetPushService(pushSvc)
 
 	mgr := agent.NewManager(agent.ManagerConfig{
-		Binary:           cfg.Pi.Binary,
-		SessionsDir:      cfg.SessionsDir(),
-		Extensions:       extList,
-		VoiceExtension:   voiceExtPath,
-		Skills:           skills,
-		Tools:            cfg.Pi.Tools,
-		Provider:         cfg.Pi.Provider,
-		Model:            cfg.Pi.Model,
-		APIKey:           cfg.Pi.APIKey,
-		InternalURL:      "http://" + ln.Addr().String(),
-		AttacheBinary:    selfExe,
-		JailPolicyPath:   jailPolicyPath,
-		WebSearchURL:     strings.TrimSpace(cfg.WebSearch.URL),
-		WebSearchMode:    strings.TrimSpace(cfg.WebSearch.Mode),
-		HomeAssistantURL: strings.TrimSpace(cfg.HomeAssistant.URL),
-		ProxyURL:         cfg.Pi.ProxyURL,
-		ProxyTokenFile:   cfg.Pi.ProxyTokenFile,
-		CAFile:           cfg.Pi.CAFile,
-		CABundleFile:     cfg.Pi.CABundleFile,
-		NoProxy:          cfg.Pi.NoProxy,
-		IdleTimeout:      cfg.Pi.IdleTimeout.Duration,
-		OnEvent:          chatSvc.HandleAgentEvent,
+		Binary:         cfg.Pi.Binary,
+		SessionsDir:    cfg.SessionsDir(),
+		Extensions:     extList,
+		VoiceExtension: voiceExtPath,
+		Skills:         skills,
+		Tools:          cfg.Pi.Tools,
+		Provider:       cfg.Pi.Provider,
+		Model:          cfg.Pi.Model,
+		APIKey:         cfg.Pi.APIKey,
+		InternalURL:    "http://" + ln.Addr().String(),
+		AttacheBinary:  selfExe,
+		JailPolicyPath: jailPolicyPath,
+		WebSearchURL:   strings.TrimSpace(cfg.WebSearch.URL),
+		WebSearchMode:  strings.TrimSpace(cfg.WebSearch.Mode),
+		ProxyURL:       cfg.Pi.ProxyURL,
+		ProxyTokenFile: cfg.Pi.ProxyTokenFile,
+		CAFile:         cfg.Pi.CAFile,
+		CABundleFile:   cfg.Pi.CABundleFile,
+		NoProxy:        cfg.Pi.NoProxy,
+		IdleTimeout:    cfg.Pi.IdleTimeout.Duration,
+		OnEvent:        chatSvc.HandleAgentEvent,
 	})
 	chatSvc.SetAgentManager(mgr)
 	chatSvc.StartAttachmentCleanup(0)

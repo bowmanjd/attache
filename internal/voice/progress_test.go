@@ -46,8 +46,8 @@ func TestProgressMentionsEachToolOnceThenRepeats(t *testing.T) {
 	if got := p.next(time.Hour); got != "I'm still working on that." {
 		t.Errorf("second search: %q", got)
 	}
-	p.toolStarted("ha_states")
-	if got := p.next(time.Hour); got != "I'm checking on the house now." {
+	p.toolStarted("browser_click")
+	if got := p.next(time.Hour); got != "I'm using the web browser now." {
 		t.Errorf("tool matched by prefix: %q", got)
 	}
 	p.toolStarted("end_conversation")

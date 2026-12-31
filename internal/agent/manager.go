@@ -123,31 +123,30 @@ type CallbackScope struct {
 }
 
 type ManagerConfig struct {
-	Binary           string
-	SessionsDir      string
-	Extensions       []string
-	VoiceExtension   string
-	Skills           []string
-	Tools            string
-	Provider         string
-	Model            string
-	APIKey           string
-	InternalURL      string
-	AttacheBinary    string
-	JailPolicyPath   string
-	WebSearchURL     string
-	WebSearchMode    string
-	HomeAssistantURL string
-	ProxyURL         string
-	ProxyToken       string
-	ProxyTokenFile   string
-	CAFile           string
-	CABundleFile     string
-	NoProxy          string
-	IdleTimeout      time.Duration
-	ShutdownGrace    time.Duration
-	ExtraEnv         []string
-	OnEvent          func(Event)
+	Binary         string
+	SessionsDir    string
+	Extensions     []string
+	VoiceExtension string
+	Skills         []string
+	Tools          string
+	Provider       string
+	Model          string
+	APIKey         string
+	InternalURL    string
+	AttacheBinary  string
+	JailPolicyPath string
+	WebSearchURL   string
+	WebSearchMode  string
+	ProxyURL       string
+	ProxyToken     string
+	ProxyTokenFile string
+	CAFile         string
+	CABundleFile   string
+	NoProxy        string
+	IdleTimeout    time.Duration
+	ShutdownGrace  time.Duration
+	ExtraEnv       []string
+	OnEvent        func(Event)
 }
 
 // Manager coordinates per-Conversation agent child processes.
@@ -776,9 +775,6 @@ func (m *Manager) buildChildEnv(spec ConversationSpec, token string) []string {
 			mode = "tavily"
 		}
 		env = append(env, "ATTACHE_WEB_SEARCH_MODE="+mode)
-	}
-	if m.cfg.HomeAssistantURL != "" {
-		env = append(env, "ATTACHE_HA_URL="+m.cfg.HomeAssistantURL)
 	}
 
 	proxyToken := m.cfg.ProxyToken
