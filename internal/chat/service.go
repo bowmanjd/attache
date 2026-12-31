@@ -950,20 +950,28 @@ func (s *Service) ListMessagesPage(ctx context.Context, memberID, conversationID
 	return s.store.ListMessagesPage(ctx, conversationID, opts)
 }
 
-func (s *Service) MessageSteps(ctx context.Context, memberID, conversationID string, messageID int64) ([]agent.Step, error) {
+func (s *Service) conversationMessage(ctx context.Context, memberID, conversationID string, messageID int64) (store.Conversation, store.Message, error) {
 	conv, err := s.GetConversation(ctx, memberID, conversationID)
 	if err != nil {
-		return nil, err
+		return store.Conversation{}, store.Message{}, err
 	}
 	msg, err := s.store.GetMessage(ctx, messageID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, ErrNotFound
-		}
-		return nil, err
+	if errors.Is(err, store.ErrNotFound) || (err == nil && msg.ConversationID != conv.ID) {
+		return store.Conversation{}, store.Message{}, ErrNotFound
 	}
-	if msg.ConversationID != conversationID {
-		return nil, ErrNotFound
+	return conv, msg, err
+}
+
+// GetMessage returns one Message of a Conversation that the Member can open.
+func (s *Service) GetMessage(ctx context.Context, memberID, conversationID string, messageID int64) (store.Message, error) {
+	_, msg, err := s.conversationMessage(ctx, memberID, conversationID, messageID)
+	return msg, err
+}
+
+func (s *Service) MessageSteps(ctx context.Context, memberID, conversationID string, messageID int64) ([]agent.Step, error) {
+	conv, msg, err := s.conversationMessage(ctx, memberID, conversationID, messageID)
+	if err != nil {
+		return nil, err
 	}
 	if msg.SenderKind != "agent" || (msg.SourcePlatform != nil && *msg.SourcePlatform == sourceReminder) {
 		return []agent.Step{}, nil

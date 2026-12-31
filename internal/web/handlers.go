@@ -265,6 +265,8 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /ui/presence", s.handleUIPresence)
 	mux.HandleFunc("GET /ui/conversations/{id}/messages", s.handleOlderMessages)
 	mux.HandleFunc("GET /ui/conversations/{id}/messages/{msg_id}/steps", s.handleMessageStepsHTML)
+	mux.HandleFunc("GET /ui/conversations/{id}/messages/{msg_id}/markdown", s.handleMessageMarkdown)
+	mux.HandleFunc("POST /ui/conversations/{id}/messages/{msg_id}/branch", s.handleBranchConversation)
 	mux.HandleFunc("GET /ui/conversations/{id}/messages/{msg_id}/delete", s.handleDeleteTurnDialog)
 	mux.HandleFunc("POST /ui/conversations/{id}/messages/{msg_id}/delete", s.handleDeleteTurn)
 	mux.HandleFunc("POST /ui/conversations/{id}/messages", s.handlePostMessage)

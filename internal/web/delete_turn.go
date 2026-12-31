@@ -26,6 +26,11 @@ type deletedMessageView struct {
 	Excerpt           string
 }
 
+type problemDialog struct {
+	Title string
+	Text  string
+}
+
 type turnDeletedDialog struct {
 	Searched   bool
 	Found      []chat.FoundText
@@ -107,7 +112,10 @@ func (s *Server) writeDeleteTurnError(w http.ResponseWriter, r *http.Request, er
 	case errors.Is(err, chat.ErrNotFound):
 		http.NotFound(w, r)
 	case errors.Is(err, chat.ErrForbidden):
-		s.writeDialog(w, http.StatusForbidden, "dialog_cannot_delete_turn", "Only the owner of this chat or someone who wrote one of these messages can delete them.")
+		s.writeDialog(w, http.StatusForbidden, "dialog_problem", problemDialog{
+			Title: "You cannot delete this",
+			Text:  "Only the owner of this chat or someone who wrote one of these messages can delete them.",
+		})
 	default:
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}

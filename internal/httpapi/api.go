@@ -107,6 +107,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/conversations/{id}/messages", s.handleListMessages)
 	mux.HandleFunc("GET /api/v1/conversations/{id}/messages/{msg_id}/steps", s.handleMessageSteps)
 	mux.HandleFunc("DELETE /api/v1/conversations/{id}/messages/{msg_id}/turn", s.handleDeleteTurn)
+	mux.HandleFunc("POST /api/v1/conversations/{id}/messages/{msg_id}/branch", s.handleBranchConversation)
 	mux.HandleFunc("POST /api/v1/conversations/{id}/messages", s.handleCreateMessage)
 	mux.HandleFunc("POST /api/v1/conversations/{id}/abort", s.handleAbort)
 	mux.HandleFunc("POST /api/v1/conversations/{id}/compact", s.handleCompact)
@@ -550,6 +551,24 @@ func (s *Server) handleDeleteTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted_message_ids": ids})
+}
+
+func (s *Server) handleBranchConversation(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	msgID, err := strconv.ParseInt(r.PathValue("msg_id"), 10, 64)
+	if err != nil || msgID <= 0 {
+		WriteError(w, http.StatusBadRequest, "invalid_input", "msg_id must be a positive integer", nil)
+		return
+	}
+	conv, err := s.chat.BranchConversation(r.Context(), member, r.PathValue("id"), msgID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, conv)
 }
 
 func (s *Server) handleCreateMessage(w http.ResponseWriter, r *http.Request) {

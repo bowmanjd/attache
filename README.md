@@ -54,6 +54,16 @@ attache show conv_123   # show one by ID
 - Long tool inputs and results are shortened. `--full` prints them whole, and `--json` prints everything as JSON.
 - For voice Conversations, the header lists the Home Assistant conversation IDs, which also appear in Home Assistant's Assist pipeline runs.
 
+## Copying, Exporting and Branching
+
+The ⋮ menu of a message offers these actions besides Delete:
+
+- Copy text copies the message as it reads on the page, and Copy Markdown copies its source.
+- Export to file downloads the Markdown source as a `.md` file.
+- Branch in new chat starts a Conversation that continues from that message. `POST /api/v1/conversations/{id}/messages/{msg_id}/branch` does the same.
+
+A branch holds copies of everything up to the end of the message's turn, meaning Atty's answer and what Atty did for it. Atty remembers those turns, and the original Conversation does not change. Only the person who branches takes part in the new Conversation, even if the original is shared, and Atty follows that person's instructions there. Deleting a message in one of the two Conversations leaves the copy in the other.
+
 ## Deleting Messages
 
 Delete in the ⋮ menu of a message deletes the turn it belongs to, for example after someone pasted a password. A turn is what Atty was sent at one time, plus everything Atty thought, did and answered. A message that Atty has not been sent is deleted alone. The dialog lists the messages before deleting them. `DELETE /api/v1/conversations/{id}/messages/{msg_id}/turn` does the same.

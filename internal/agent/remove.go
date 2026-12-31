@@ -72,29 +72,39 @@ func RemoveTurns(conversationFilePath string, belongs func(at time.Time, prompt 
 		return 0, nil
 	}
 
+	content, err := withoutEntries(entries, parents, newParent)
+	if err != nil {
+		return 0, err
+	}
+	return count, replaceFile(conversationFilePath, content, info.Mode().Perm())
+}
+
+// withoutEntries writes entries as a file, leaving out the removed ones. removed
+// maps the ID of each such entry to its closest remaining ancestor.
+func withoutEntries(entries []fileEntry, parents, removed map[string]string) ([]byte, error) {
 	var out bytes.Buffer
 	for _, e := range entries {
-		if _, gone := newParent[e.id]; gone && e.id != "" {
+		if _, gone := removed[e.id]; gone && e.id != "" {
 			continue
 		}
 		changes := make(map[string]any)
-		if ancestor, gone := newParent[e.parent]; gone && e.parent != "" {
+		if ancestor, gone := removed[e.parent]; gone && e.parent != "" {
 			changes["parentId"] = nil
 			if ancestor != "" {
 				changes["parentId"] = ancestor
 			}
 		}
-		if _, gone := newParent[e.keptFrom]; gone && e.keptFrom != "" {
-			changes["firstKeptEntryId"] = firstRemaining(e, parents, newParent)
+		if _, gone := removed[e.keptFrom]; gone && e.keptFrom != "" {
+			changes["firstKeptEntryId"] = firstRemaining(e, parents, removed)
 		}
 		line, err := withFields(e.raw, changes)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		out.Write(line)
 		out.WriteByte('\n')
 	}
-	return count, replaceFile(conversationFilePath, out.Bytes(), info.Mode().Perm())
+	return out.Bytes(), nil
 }
 
 // holdsTurnContent is false for entries that record settings, which later turns

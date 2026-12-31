@@ -74,10 +74,10 @@
 </form>
 {{end}}
 
-{{define "dialog_cannot_delete_turn"}}
+{{define "dialog_problem"}}
 <div class="dialog-stack">
-  <h3>You cannot delete this</h3>
-  <p>{{.}}</p>
+  <h3>{{.Title}}</h3>
+  <p>{{.Text}}</p>
   <div class="toolbar">
     <button type="button" data-variant="primary" data-dialog-close autofocus>Close</button>
   </div>
@@ -361,6 +361,12 @@
     <time datetime="{{.CreatedAt}}">{{.CreatedAt}}</time>
     <button type="button" data-variant="ghost" popovertarget="message-menu-{{.ID}}" aria-label="Message actions" title="Message actions">⋮</button>
     <menu id="message-menu-{{.ID}}" class="menu" popover>
+      {{if .BodyHTML}}
+      <li><button type="button" popovertarget="message-menu-{{.ID}}" data-copy-message="text">📝 Copy text</button></li>
+      <li><button type="button" popovertarget="message-menu-{{.ID}}" data-copy-message="markdown" data-url="/ui/conversations/{{.ConversationID}}/messages/{{.ID}}/markdown">📋 Copy Markdown</button></li>
+      <li><a href="/ui/conversations/{{.ConversationID}}/messages/{{.ID}}/markdown" download>💾 Export to file</a></li>
+      {{end}}
+      <li><button type="button" popovertarget="message-menu-{{.ID}}" hx-post="/ui/conversations/{{.ConversationID}}/messages/{{.ID}}/branch" hx-target="#confirm-dialog" hx-swap="innerHTML">🌿 Branch in new chat</button></li>
       <li><button type="button" popovertarget="message-menu-{{.ID}}" hx-get="/ui/conversations/{{.ConversationID}}/messages/{{.ID}}/delete" hx-target="#confirm-dialog" hx-swap="innerHTML">🗑️ Delete</button></li>
     </menu>
   </header>
