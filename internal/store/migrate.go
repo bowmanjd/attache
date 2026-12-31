@@ -87,3 +87,44 @@ func migrateThinkingLevels(ctx context.Context, db *sql.DB) error {
 	}
 	return tx.Commit()
 }
+
+// migrateSecureDelete makes the search indexes erase deleted text, and erases
+// text that earlier deletions left in the database file.
+func migrateSecureDelete(ctx context.Context, db *sql.DB) error {
+	var applied bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 3)`).Scan(&applied); err != nil {
+		return err
+	}
+	if applied {
+		return nil
+	}
+
+	// VACUUM cannot run in a transaction. It may renumber the rows of conversations,
+	// which conversations_fts refers to, so the indexes are rebuilt after it.
+	if _, err := db.ExecContext(ctx, `VACUUM`); err != nil {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, stmt := range []string{
+		`INSERT INTO messages_fts(messages_fts, rank) VALUES ('secure-delete', 1)`,
+		`INSERT INTO conversations_fts(conversations_fts, rank) VALUES ('secure-delete', 1)`,
+		`INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')`,
+		`INSERT INTO conversations_fts(conversations_fts) VALUES ('rebuild')`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (3, ?)`, NowRFC3339()); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	return err
+}

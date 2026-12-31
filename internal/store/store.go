@@ -147,7 +147,7 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("create db directory: %w", err)
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)", url.PathEscape(dbPath))
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=secure_delete(ON)", url.PathEscape(dbPath))
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
@@ -174,6 +174,11 @@ func Open(dbPath string) (*Store, error) {
 	if err := migrateThinkingLevels(context.Background(), db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("schema migration 2: %w", err)
+	}
+
+	if err := migrateSecureDelete(context.Background(), db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("schema migration 3: %w", err)
 	}
 
 	return &Store{db: db}, nil
