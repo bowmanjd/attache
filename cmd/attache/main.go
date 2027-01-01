@@ -35,6 +35,7 @@ import (
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/voice"
 	"github.com/bowmanjd/attache/internal/web"
+	"github.com/bowmanjd/attache/internal/websearch"
 )
 
 type exitError struct {
@@ -86,6 +87,8 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return runResearch(args[1:], stdin, stdout, stderr)
 	case "browser":
 		return runBrowser(args[1:], stdin, stdout, stderr)
+	case "web":
+		return runWeb(args[1:], stdout, stderr)
 	case "token":
 		return runToken(args[1:], stdout, stderr)
 	case "show":
@@ -276,9 +279,7 @@ func runServe(args []string, stderr io.Writer) error {
 		return err
 	}
 
-	embeddedExts, err := extensions.Materialize(filepath.Join(runtimeDir, "extensions"), extensions.Options{
-		WebSearchEnabled: strings.TrimSpace(cfg.WebSearch.URL) != "",
-	})
+	embeddedExts, err := extensions.Materialize(filepath.Join(runtimeDir, "extensions"))
 	if err != nil {
 		return err
 	}
@@ -301,6 +302,9 @@ func runServe(args []string, stderr io.Writer) error {
 	var unusable []string
 	if !cfg.HasBrowserProfiles(roster) {
 		unusable = append(unusable, "browser")
+	}
+	if strings.TrimSpace(cfg.WebSearch.URL) == "" {
+		unusable = append(unusable, "web")
 	}
 	if err := skills.Materialize(cfg.DefaultSkillsDir(), unusable...); err != nil {
 		return err
@@ -364,8 +368,6 @@ func runServe(args []string, stderr io.Writer) error {
 		InternalURL:    "http://" + ln.Addr().String(),
 		AttacheBinary:  selfExe,
 		JailPolicyPath: jailPolicyPath,
-		WebSearchURL:   strings.TrimSpace(cfg.WebSearch.URL),
-		WebSearchMode:  strings.TrimSpace(cfg.WebSearch.Mode),
 		ProxyURL:       cfg.Pi.ProxyURL,
 		ProxyTokenFile: cfg.Pi.ProxyTokenFile,
 		CAFile:         cfg.Pi.CAFile,
@@ -422,6 +424,7 @@ func runServe(args []string, stderr io.Writer) error {
 		Browser:        browserSvc,
 		Research:       researchSvc,
 		History:        history.New(st),
+		WebSearch:      websearch.New(cfg.WebSearch),
 		AgentCallbacks: mgr,
 	})
 	mgr.SetCommandHandler(api.ServeAgentCommand)

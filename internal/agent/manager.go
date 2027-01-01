@@ -71,7 +71,7 @@ type Event struct {
 	Delta                string
 	StatusText           string
 	ToolName             string // set on EventAnswerStatus when a tool starts, and on EventToolFinished
-	ToolCommand          string // set on EventAnswerStatus when the tool is a shell command
+	ToolCommand          string // set with ToolName when the tool is a shell command
 	ToolOutput           string // set on EventToolFinished, which is not sent for failed tools
 	FinalText            string
 	ErrorMessage         string
@@ -140,8 +140,6 @@ type ManagerConfig struct {
 	InternalURL    string
 	AttacheBinary  string
 	JailPolicyPath string
-	WebSearchURL   string
-	WebSearchMode  string
 	ProxyURL       string
 	ProxyToken     string
 	ProxyTokenFile string
@@ -844,14 +842,6 @@ func (m *Manager) buildChildEnv(spec ConversationSpec, token string) []string {
 	if m.cfg.JailPolicyPath != "" {
 		env = append(env, "ATTACHE_JAIL_POLICY="+m.cfg.JailPolicyPath)
 	}
-	if m.cfg.WebSearchURL != "" {
-		env = append(env, "ATTACHE_WEB_SEARCH_URL="+m.cfg.WebSearchURL)
-		mode := strings.TrimSpace(m.cfg.WebSearchMode)
-		if mode == "" {
-			mode = "tavily"
-		}
-		env = append(env, "ATTACHE_WEB_SEARCH_MODE="+mode)
-	}
 
 	proxyToken := m.cfg.ProxyToken
 	if m.cfg.ProxyTokenFile != "" {
@@ -934,6 +924,7 @@ type actor struct {
 	textBuf           strings.Builder
 	tools             []string
 	toolCallIDs       []string
+	toolCommands      map[string]string // by tool call ID, for tools that are running
 	entryIDs          []string
 	hasThinking       bool
 	thinkingBuf       strings.Builder
@@ -1263,13 +1254,17 @@ func (a *actor) handleRecord(raw []byte) {
 		if te.ToolCallID != "" {
 			a.toolCallIDs = append(a.toolCallIDs, te.ToolCallID)
 		}
+		command, _ := te.Args.Command.(string)
+		if a.toolCommands == nil {
+			a.toolCommands = make(map[string]string)
+		}
+		a.toolCommands[te.ToolCallID] = command
 		a.lastActive = time.Now()
 		a.stateMu.Unlock()
 		status := "Running tool..."
 		if te.ToolName != "" {
 			status = fmt.Sprintf("Using %s...", te.ToolName)
 		}
-		command, _ := te.Args.Command.(string)
 		a.mgr.emit(Event{
 			ConversationID: a.conversationID,
 			Kind:           EventAnswerStatus,
@@ -1279,20 +1274,24 @@ func (a *actor) handleRecord(raw []byte) {
 		})
 
 	case "tool_execution_end":
-		a.stateMu.Lock()
-		a.lastActive = time.Now()
-		a.stateMu.Unlock()
 		var te struct {
-			ToolName string `json:"toolName"`
-			IsError  bool   `json:"isError"`
-			Result   struct {
+			ToolCallID string `json:"toolCallId"`
+			ToolName   string `json:"toolName"`
+			IsError    bool   `json:"isError"`
+			Result     struct {
 				Content []struct {
 					Type string `json:"type"`
 					Text string `json:"text"`
 				} `json:"content"`
 			} `json:"result"`
 		}
-		if err := json.Unmarshal(raw, &te); err != nil || te.IsError {
+		err := json.Unmarshal(raw, &te)
+		a.stateMu.Lock()
+		a.lastActive = time.Now()
+		command := a.toolCommands[te.ToolCallID]
+		delete(a.toolCommands, te.ToolCallID)
+		a.stateMu.Unlock()
+		if err != nil || te.IsError {
 			return
 		}
 		var output strings.Builder
@@ -1305,6 +1304,7 @@ func (a *actor) handleRecord(raw []byte) {
 			ConversationID: a.conversationID,
 			Kind:           EventToolFinished,
 			ToolName:       te.ToolName,
+			ToolCommand:    command,
 			ToolOutput:     output.String(),
 		})
 

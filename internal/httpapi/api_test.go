@@ -586,12 +586,12 @@ func TestOnDemandToolStepsEndpointWithoutLiveAgent(t *testing.T) {
 		if st.Kind == agent.StepThinking && st.Text != "" {
 			sawThinking = true
 		}
-		if st.Kind == agent.StepToolCall && st.ToolName == "web_search" && strings.Contains(st.Output, "TOOL weather check") {
+		if st.Kind == agent.StepToolCall && st.ToolName == "bash" && strings.Contains(st.Output, "TOOL weather check") {
 			sawTool = true
 		}
 	}
 	if !sawThinking || !sawTool {
-		t.Fatalf("expected thinking and web_search steps, got %+v", stepsResp.Steps)
+		t.Fatalf("expected thinking and bash steps, got %+v", stepsResp.Steps)
 	}
 
 	// Non-agent message returns empty steps; unknown message returns 404.

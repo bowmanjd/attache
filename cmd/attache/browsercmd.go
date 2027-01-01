@@ -33,11 +33,8 @@ const browserUsage = `usage:
 Without TEXT, type reads it from standard input. Add --tab ID to use another tab.
 `
 
-// A longer tool result would be cut by the agent, which keeps only its end.
-const (
-	maxSnapshotBytes = 40_000
-	maxSnapshotLines = 1_500
-)
+// The agent keeps only the last 50 kB of a command's output.
+const maxSnapshotBytes = 40_000
 
 func runBrowser(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	action, args := splitAction(args)
@@ -98,7 +95,7 @@ func runBrowser(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 			return err
 		}
 		fmt.Fprintf(stdout, "URL: %s\nTab: %s\n\n", res.URL, res.TabID)
-		return printSnapshot(stdout, res.Snapshot, *start, *all)
+		return printPart(stdout, res.Snapshot, *start, *all, maxSnapshotBytes, "attache browser snapshot")
 
 	case "click":
 		tabFlag()
@@ -282,24 +279,4 @@ func savePicture(words []string, picture []byte) (string, error) {
 	}
 	_, err = f.Write(picture)
 	return f.Name(), errors.Join(err, f.Close())
-}
-
-func printSnapshot(w io.Writer, text string, start int, all bool) error {
-	lines := strings.SplitAfter(strings.TrimSuffix(text, "\n"), "\n")
-	if start < 1 || start > len(lines) {
-		return fmt.Errorf("the page has lines 1 to %d", len(lines))
-	}
-	end, size := start-1, 0
-	for end < len(lines) && (all || end == start-1 || (size+len(lines[end]) <= maxSnapshotBytes && end-start+1 < maxSnapshotLines)) {
-		size += len(lines[end])
-		end++
-	}
-	if _, err := fmt.Fprintln(w, strings.TrimSuffix(strings.Join(lines[start-1:end], ""), "\n")); err != nil {
-		return err
-	}
-	if end < len(lines) {
-		_, err := fmt.Fprintf(w, "\n[Lines %d to %d of %d. Continue with --start %d, or search the whole page with: attache browser snapshot --all | grep -i WORD]\n", start, end, len(lines), end+1)
-		return err
-	}
-	return nil
 }

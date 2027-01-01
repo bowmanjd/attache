@@ -1,6 +1,6 @@
 ---
 name: browser
-description: Use a real web browser with the attache browser command, where people can already be signed in. Use it for pages that need a click, a form, a sign-in or JavaScript, or when someone asks for the browser. Not for pages that a plain web fetch can read.
+description: Use a real web browser with the attache browser command, where people can already be signed in. Use it for pages that need a click, a form, a sign-in or JavaScript, or when someone asks for the browser. Not for pages that "attache web fetch" can read.
 ---
 
 # Browser
@@ -35,7 +35,7 @@ Then say briefly what you need and end your turn. You will be told when they han
 
 ## In a scheduled script
 
-A scheduled job belongs to no conversation, so add `--for NAME` to each command to say whose browser to use, or `--for household` for the shared one. Use a person's browser only for a job that person asked for. Scripts cannot ask for help, so have the script notify the person if it meets a sign-in page.
+A scheduled job belongs to no conversation, so add `--for NAME` to each command to say whose browser to use, or `--for household` for the shared one. Scripts cannot ask for help, so have the script notify the person if it meets a sign-in page.
 
 Every command exits with an error if it fails, so start the script with `set -e`. References can differ from run to run, so find them in the snapshot:
 

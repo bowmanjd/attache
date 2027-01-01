@@ -1422,7 +1422,7 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 		s.noteThinking(conv.ID, evt.Delta)
 
 	case agent.EventToolFinished:
-		s.noteToolResult(conv.ID, evt.ToolName, evt.ToolOutput)
+		s.noteToolResult(conv.ID, progress.Activity(evt.ToolName, evt.ToolCommand), evt.ToolOutput)
 
 	case agent.EventQueueChanged:
 		s.publishConvEvent(ctx, events.TypeQueueChanged, conv.ID, conv.Participants, map[string]any{

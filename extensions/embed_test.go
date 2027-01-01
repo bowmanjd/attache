@@ -9,55 +9,21 @@ import (
 	"github.com/bowmanjd/attache/extensions"
 )
 
-func TestMaterializeActivatesExtensionsStrictlyFromConfig(t *testing.T) {
-	dir := t.TempDir()
-
-	// Default: secret-guard and models are always enabled.
-	paths, err := extensions.Materialize(dir, extensions.Options{})
+func TestMaterializeWritesTheSharedExtensions(t *testing.T) {
+	paths, err := extensions.Materialize(t.TempDir())
 	if err != nil {
-		t.Fatalf("Materialize default: %v", err)
+		t.Fatal(err)
 	}
 	if len(paths) != 2 || filepath.Base(paths[0]) != "attache-secret-guard.ts" || filepath.Base(paths[1]) != "attache-models.ts" {
-		t.Fatalf("default extensions = %v, want [attache-secret-guard.ts, attache-models.ts]", paths)
+		t.Fatalf("extensions = %v, want [attache-secret-guard.ts, attache-models.ts]", paths)
 	}
-
-	// Enable web_search.
-	pathsAll, err := extensions.Materialize(dir, extensions.Options{
-		WebSearchEnabled: true,
-	})
-	if err != nil {
-		t.Fatalf("Materialize all: %v", err)
-	}
-	if len(pathsAll) != 3 {
-		t.Fatalf("got %d extensions (%v), want 3", len(pathsAll), pathsAll)
-	}
-	if filepath.Base(pathsAll[0]) != "attache-secret-guard.ts" {
-		t.Errorf("first extension = %s, want attache-secret-guard.ts first", pathsAll[0])
-	}
-
-	wantBases := map[string]bool{
-		"attache-secret-guard.ts": false,
-		"attache-models.ts":       false,
-		"attache-web-search.ts":   false,
-	}
-	for _, p := range pathsAll {
-		base := filepath.Base(p)
-		wantBases[base] = true
+	for _, p := range paths {
 		raw, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatalf("read materialized %s: %v", p, err)
+		if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
+			t.Errorf("%s is empty: %v", p, err)
 		}
-		text := string(raw)
-		if len(strings.TrimSpace(text)) == 0 {
-			t.Errorf("%s is empty", base)
-		}
-		if strings.Contains(text, "/srv/") || strings.Contains(text, "/var/lib/attache") {
-			t.Errorf("%s must not contain deployment-specific hardcoded filesystem paths", base)
-		}
-	}
-	for name, seen := range wantBases {
-		if !seen {
-			t.Errorf("missing expected extension %s", name)
+		if strings.Contains(string(raw), "/srv/") || strings.Contains(string(raw), "/var/lib/attache") {
+			t.Errorf("%s must not contain paths of one deployment", p)
 		}
 	}
 }

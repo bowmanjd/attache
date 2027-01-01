@@ -9,8 +9,9 @@ import (
 
 func TestActivityNamesAttachesOwnCommands(t *testing.T) {
 	for _, tc := range []struct{ tool, command, want string }{
-		{"bash", "attache browser open https://example.org && attache browser snapshot", "attache browser"},
-		{"bash", "cd /tmp\nattache  history search soup", "attache history"},
+		{"bash", "attache browser open https://example.org && attache browser snapshot", "attache browser open"},
+		{"bash", "cd /tmp\nattache  history search soup", "attache history search"},
+		{"bash", "attache research --help", "attache research"},
 		{"bash", "ls /var/lib/attache | head", "bash"},
 		{"bash", "", "bash"},
 		{"read", "attache browser", "read"},
@@ -24,11 +25,11 @@ func TestActivityNamesAttachesOwnCommands(t *testing.T) {
 func TestStatusUsesThePhraseForEachActivity(t *testing.T) {
 	p := progress.Parse(prompts.New("").Render("progress-phrases", nil))
 	for tool, want := range map[string]string{
-		"":                 "I'm thinking about that now.",
-		"web_search":       "I'm searching the web now.",
-		"attache browser":  "I'm using the web browser now.",
-		"switch_model":     "I'm working on that now.",
-		"some_future_tool": "I'm working on that now.",
+		"":                      "I'm thinking about that now.",
+		"attache web search":    "I'm searching the web now.",
+		"attache browser click": "I'm using the web browser now.",
+		"switch_model":          "I'm working on that now.",
+		"some_future_tool":      "I'm working on that now.",
 	} {
 		if got := p.Status(tool, "fallback"); got != want {
 			t.Errorf("Status(%q) = %q, want %q", tool, got, want)

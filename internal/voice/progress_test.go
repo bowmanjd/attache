@@ -38,15 +38,15 @@ func TestProgressMentionsEachToolOnceThenRepeats(t *testing.T) {
 	if got := p.next(time.Hour); got != "I'm thinking about that now." {
 		t.Errorf("before any tool: %q", got)
 	}
-	p.toolStarted("web_search")
+	p.toolStarted("attache web search")
 	if got := p.next(time.Hour); got != "I'm searching the web now." {
 		t.Errorf("first search: %q", got)
 	}
-	p.toolStarted("web_search")
+	p.toolStarted("attache web search")
 	if got := p.next(time.Hour); got != "I'm still working on that." {
 		t.Errorf("second search: %q", got)
 	}
-	p.toolStarted("attache browser")
+	p.toolStarted("attache browser click")
 	if got := p.next(time.Hour); got != "I'm using the web browser now." {
 		t.Errorf("tool matched by prefix: %q", got)
 	}
@@ -64,7 +64,7 @@ func TestProgressDoesNotRepeatWhatAttyJustSaid(t *testing.T) {
 	p := newLiveProgress(defaultProgressSections(), time.Hour)
 	defer p.timer.Stop()
 	p.answerArrived()
-	p.toolStarted("web_search")
+	p.toolStarted("attache web search")
 	if got := p.next(time.Hour); got != "I'm still working on that." {
 		t.Errorf("after Atty spoke: %q", got)
 	}

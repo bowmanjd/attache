@@ -45,10 +45,11 @@ func Parse(text string) Phrases {
 	return sections
 }
 
-var ownCommand = regexp.MustCompile(`\battache\s+[a-z]+`)
+var ownCommand = regexp.MustCompile(`\battache(?:\s+[a-z][a-z-]*){1,2}`)
 
-// Activity names what a tool is doing. For a shell command that runs attache
-// with a subcommand, that is both words, and otherwise it is the tool's name.
+// Activity names what a tool is doing. For a shell command that runs attache,
+// that is the start of the command, such as "attache web search", and otherwise
+// it is the tool's name.
 func Activity(tool, command string) string {
 	if tool == "bash" {
 		if own := ownCommand.FindString(command); own != "" {

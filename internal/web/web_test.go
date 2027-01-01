@@ -406,8 +406,8 @@ func TestWebSearchPaginationArchiveDeleteAndOnDemandToolSteps(t *testing.T) {
 	stepsBytes, _ := io.ReadAll(stepsResp.Body)
 	stepsResp.Body.Close()
 	stepsHTML := string(stepsBytes)
-	if !strings.Contains(stepsHTML, "Planning a web search.") || !strings.Contains(stepsHTML, "web_search") {
-		t.Fatalf("steps HTML missing thinking or web_search details:\n%s", stepsHTML)
+	if !strings.Contains(stepsHTML, "Planning a web search.") || !strings.Contains(stepsHTML, "attache web search") {
+		t.Fatalf("steps HTML missing thinking or command details:\n%s", stepsHTML)
 	}
 
 	// Rename and Archive via UI endpoints, then verify sidebar live search finds archived Conversation.

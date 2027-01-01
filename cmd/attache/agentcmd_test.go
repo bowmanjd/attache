@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +26,7 @@ import (
 	"github.com/bowmanjd/attache/internal/localsocket"
 	"github.com/bowmanjd/attache/internal/research"
 	"github.com/bowmanjd/attache/internal/store"
+	"github.com/bowmanjd/attache/internal/websearch"
 )
 
 type commandEnv struct {
@@ -72,7 +75,12 @@ func newCommandEnv(t *testing.T) *commandEnv {
 	researchSvc := research.New(research.Options{
 		Config: cfg, Roster: roster, Store: st, Chat: chatSvc, SettleDelay: 50 * time.Millisecond,
 	})
+	searchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"results":[{"title":"Pea soup","url":"https://soup.test","content":"Boil\n the peas."}]}`)
+	}))
+	t.Cleanup(searchSrv.Close)
 	api := httpapi.New(httpapi.Options{
+		WebSearch: websearch.New(config.WebSearchConfig{URL: searchSrv.URL}),
 		DevMember: "alice", Chat: chatSvc, Hub: hub, Research: researchSvc, History: history.New(st), AgentCallbacks: mgr,
 	})
 	mgr.SetCommandHandler(api.ServeAgentCommand)

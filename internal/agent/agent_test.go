@@ -450,12 +450,12 @@ func TestToolExecutionTraceTokenAndCloseConversation(t *testing.T) {
 		if st.Kind == agent.StepThinking && st.Text != "" {
 			sawThinking = true
 		}
-		if st.Kind == agent.StepToolCall && st.ToolName == "web_search" && st.Output != "" {
+		if st.Kind == agent.StepToolCall && st.ToolName == "bash" && st.Output != "" {
 			sawTool = true
 		}
 	}
 	if !sawThinking || !sawTool {
-		t.Fatalf("expected thinking and web_search tool call steps, got %+v", steps)
+		t.Fatalf("expected thinking and bash tool call steps, got %+v", steps)
 	}
 }
 
@@ -502,8 +502,6 @@ func TestSpawnPassesAgentDirExtensionsSkillsProxyEnvAndStripsGatewaySecrets(t *t
 		InternalURL:    "http://127.0.0.1:8085",
 		AttacheBinary:  "/usr/local/bin/attache",
 		JailPolicyPath: filepath.Join(dir, "jail-policy.json"),
-		WebSearchURL:   "http://127.0.0.1:5335",
-		WebSearchMode:  "tavily",
 		ProxyURL:       "http://127.0.0.1:8119",
 		ProxyTokenFile: tokenFile,
 		CAFile:         "/run/oblivigate/ca.pem",
@@ -600,9 +598,6 @@ func TestSpawnPassesAgentDirExtensionsSkillsProxyEnvAndStripsGatewaySecrets(t *t
 	}
 	if childEnv["ATTACHE_JAIL_POLICY"] != filepath.Join(dir, "jail-policy.json") {
 		t.Errorf("ATTACHE_JAIL_POLICY = %q", childEnv["ATTACHE_JAIL_POLICY"])
-	}
-	if childEnv["ATTACHE_WEB_SEARCH_URL"] != "http://127.0.0.1:5335" || childEnv["ATTACHE_WEB_SEARCH_MODE"] != "tavily" {
-		t.Errorf("web search env = %q / %q", childEnv["ATTACHE_WEB_SEARCH_URL"], childEnv["ATTACHE_WEB_SEARCH_MODE"])
 	}
 	wantProxy := "http://attache:ogt1.test.token@127.0.0.1:8119"
 	if childEnv["HTTPS_PROXY"] != wantProxy || childEnv["https_proxy"] != wantProxy {

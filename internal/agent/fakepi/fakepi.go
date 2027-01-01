@@ -665,32 +665,32 @@ func (s *fakeState) runTurn(prompt string) {
 			},
 		})
 		toolCallID := "call_" + randomID()
-		args := map[string]any{"query": prompt}
+		args := map[string]any{"command": "attache web search '" + prompt + "'"}
 		s.appendMessagePayload(map[string]any{
 			"role": "assistant",
 			"content": []map[string]any{
 				{"type": "thinking", "thinking": "Planning a web search."},
-				{"type": "toolCall", "id": toolCallID, "name": "web_search", "arguments": args},
+				{"type": "toolCall", "id": toolCallID, "name": "bash", "arguments": args},
 			},
 		})
 		s.writeJSON(map[string]any{
 			"type":       "tool_execution_start",
 			"toolCallId": toolCallID,
-			"toolName":   "web_search",
+			"toolName":   "bash",
 			"args":       args,
 		})
 		time.Sleep(10 * time.Millisecond)
 		s.appendMessagePayload(map[string]any{
 			"role":       "toolResult",
 			"toolCallId": toolCallID,
-			"toolName":   "web_search",
+			"toolName":   "bash",
 			"content":    []map[string]any{{"type": "text", "text": "Search result for " + prompt}},
 			"isError":    false,
 		})
 		s.writeJSON(map[string]any{
 			"type":       "tool_execution_end",
 			"toolCallId": toolCallID,
-			"toolName":   "web_search",
+			"toolName":   "bash",
 			"result":     map[string]any{"content": []map[string]any{{"type": "text", "text": "Search result for " + prompt}}},
 			"isError":    false,
 		})
@@ -777,11 +777,12 @@ func (s *fakeState) runTurn(prompt string) {
 		update("thinking_start", "")
 		update("thinking_delta", strings.Repeat("They want a parsnip soup recipe for tonight. ", 6))
 		time.Sleep(700 * time.Millisecond)
-		s.writeJSON(map[string]any{"type": "tool_execution_start", "toolCallId": "call_ponder", "toolName": "web_search"})
+		s.writeJSON(map[string]any{"type": "tool_execution_start", "toolCallId": "call_ponder", "toolName": "bash",
+			"args": map[string]any{"command": "attache web search 'parsnip soup'"}})
 		time.Sleep(50 * time.Millisecond)
 		results := "1. Roasted parsnips - Example Kitchen\n   URL: https://example.com\n\n2. Rosemary oil"
 		s.writeJSON(map[string]any{
-			"type": "tool_execution_end", "toolCallId": "call_ponder", "toolName": "web_search", "isError": false,
+			"type": "tool_execution_end", "toolCallId": "call_ponder", "toolName": "bash", "isError": false,
 			"result": map[string]any{"content": []map[string]any{{"type": "text", "text": results}}},
 		})
 		time.Sleep(700 * time.Millisecond)
@@ -795,14 +796,15 @@ func (s *fakeState) runTurn(prompt string) {
 	if strings.Contains(prompt, "LIVE_SEARCH") {
 		pre := "Let me look that up for you."
 		s.emitTextDelta(pre)
-		s.writeJSON(map[string]any{"type": "tool_execution_start", "toolCallId": "call_live", "toolName": "web_search"})
+		s.writeJSON(map[string]any{"type": "tool_execution_start", "toolCallId": "call_live", "toolName": "bash",
+			"args": map[string]any{"command": "attache web search answer"}})
 		aborted := false
 		select {
 		case <-s.abortCh:
 			aborted = true
 		case <-time.After(900 * time.Millisecond):
 		}
-		s.writeJSON(map[string]any{"type": "tool_execution_end", "toolCallId": "call_live", "toolName": "web_search"})
+		s.writeJSON(map[string]any{"type": "tool_execution_end", "toolCallId": "call_live", "toolName": "bash"})
 		if aborted {
 			s.finishAssistant(pre, "aborted", true)
 			return

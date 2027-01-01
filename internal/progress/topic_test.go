@@ -42,7 +42,7 @@ func TestDefaultTopicPromptsAndPhrases(t *testing.T) {
 	if got := p.WithTopic("thinking topic", "soup"); got != "I'm still thinking about soup." {
 		t.Errorf("thinking topic = %q", got)
 	}
-	if got := p.WithTopic("web_search found", "soup"); got != "I found results about soup." {
+	if got := p.WithTopic("attache web search found", "soup"); got != "I found results about soup." {
 		t.Errorf("search topic = %q", got)
 	}
 	// "attache *" also matches this name, but has no place for a topic.

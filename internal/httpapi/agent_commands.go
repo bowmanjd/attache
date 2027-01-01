@@ -21,6 +21,7 @@ func (s *Server) agentCommands() http.Handler {
 	mux.HandleFunc("POST /research/start", researchHandler(s, (*research.Service).Start))
 	mux.HandleFunc("POST /research/check", researchHandler(s, (*research.Service).Check))
 	mux.HandleFunc("POST /research/cancel", researchHandler(s, (*research.Service).Cancel))
+	mux.HandleFunc("POST /web/search", s.handleWebSearch)
 	mux.HandleFunc("POST /browser/open", browserHandler(s, (*browser.Service).Navigate))
 	mux.HandleFunc("POST /browser/snapshot", browserHandler(s, (*browser.Service).Snapshot))
 	mux.HandleFunc("POST /browser/click", browserHandler(s, (*browser.Service).Click))
@@ -56,11 +57,13 @@ func (s *Server) serveCommand(w http.ResponseWriter, r *http.Request, scope agen
 }
 
 // ScriptCommands answers commands from scheduled scripts, which belong to no
-// Conversation and name a person instead.
+// Conversation and name a person instead, where it matters.
 func (s *Server) ScriptCommands() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scope := agent.CallbackScope{Origin: "script"}
-		if s.research != nil && r.URL.Path != "/history/search" && r.URL.Path != "/history/read" {
+		// Past conversations and the web are the same for everyone.
+		shared := strings.HasPrefix(r.URL.Path, "/history/") || strings.HasPrefix(r.URL.Path, "/web/")
+		if s.research != nil && !shared {
 			var err error
 			if scope, err = s.research.ScriptScope(r.URL.Query().Get("for")); err != nil {
 				writeServiceError(w, err)

@@ -49,7 +49,7 @@ func TestBrowserCommand(t *testing.T) {
 	}{
 		{"", "open https://example.org", "/browser/open", `{"url":"https://example.org"}`, "HTTP status 404"},
 		{"", "open --new-tab https://example.org", "/browser/tabs", `{"action":"open","url":"https://example.org"}`, "URL: "},
-		{"", "snapshot --tab t1", "/browser/snapshot", `{"tab_id":"t1"}`, "Lines 1 to 1481 of 4001. Continue with --start 1482"},
+		{"", "snapshot --tab t1", "/browser/snapshot", `{"tab_id":"t1"}`, "of 4001. To continue, add --start"},
 		{"", "snapshot --start 4001", "/browser/snapshot", `{}`, "[e9]"},
 		{"", "snapshot --all", "/browser/snapshot", `{}`, "[e9]"},
 		{"", "click e5 --double", "/browser/click", `{"ref":"e5","double_click":true}`, "Clicked e5."},
