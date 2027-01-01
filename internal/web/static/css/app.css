@@ -215,12 +215,12 @@ li > code {
 
   a:hover,
   button:hover,
-  a[aria-current] {
+  [aria-current] {
     background-color: var(--color-surface);
     text-decoration: none;
   }
 
-  a[aria-current] {
+  [aria-current] {
     font-weight: 600;
   }
 }
@@ -331,21 +331,34 @@ li > code {
 }
 
 .model-controls {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-xs);
-  flex-shrink: 0;
+  min-inline-size: 0;
 
-  label {
+  > button {
     display: flex;
-    align-items: center;
+    align-items: baseline;
     gap: var(--space-xs);
-    font-size: 0.85rem;
+    max-inline-size: 100%;
+    white-space: nowrap;
+
+    > :first-child {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    > :last-child {
+      color: var(--color-text-muted);
+    }
+  }
+
+  small {
+    font-size: inherit;
+    font-weight: 300;
     color: var(--color-text-muted);
+  }
+
+  > .menu {
+    position-area: block-start span-inline-start;
+    min-inline-size: anchor-size(inline);
   }
 }
 

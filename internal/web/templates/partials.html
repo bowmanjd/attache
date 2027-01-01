@@ -230,63 +230,38 @@
 {{define "model_controls"}}
 {{if not .ShowModelPicker}}
 <span id="model-controls" hidden></span>
-{{else if .ConversationID}}
-<form id="model-controls" class="model-controls" method="post" action="/ui/conversations/{{.ConversationID}}/model" hx-post="/ui/conversations/{{.ConversationID}}/model" hx-swap="none" hx-trigger="change" hx-status:409="target:#confirm-dialog, swap:innerHTML">
-  {{template "model_fields" .}}
-</form>
 {{else}}
-<fieldset id="model-controls" class="model-controls">
-  {{template "model_fields" .}}
-</fieldset>
+<div id="model-controls" class="model-controls"{{if .ChosenModel}} data-variant="chosen"{{end}}>
+  <button type="button" data-variant="ghost" popovertarget="model-menu" aria-label="Model: {{.ModelLabel}}. Thinking: {{.ThinkingLabel}}" title="Choose model and thinking level">
+    <span>{{.ModelLabel}}</span>
+    <small>{{.ThinkingLabel}}</small>
+    <span aria-hidden="true">▾</span>
+  </button>
+  <section id="model-menu" class="menu" popover aria-label="Model and thinking level">
+    <h2>Model</h2>
+    {{range .Models}}{{template "model_choice" .}}{{end}}
+    {{if .ThinkingLevels}}
+    <hr>
+    <h2>Thinking</h2>
+    {{range .ThinkingLevels}}{{template "model_choice" .}}{{end}}
+    {{end}}
+  </section>
+  {{if not .ConversationID}}
+  <input type="hidden" name="model" value="{{.ChosenModel}}">
+  <input type="hidden" name="thinking" value="{{.ChosenThinking}}">
+  {{end}}
+</div>
 {{end}}
 {{end}}
 
-{{define "model_fields"}}
-  <label>
-    <select name="model" aria-label="Active model"{{if not $.ConversationID}} form="composer-form"{{end}}>
-      {{if or .SharedModels .UnlistedShared}}
-      <optgroup label="For everyone">
-        {{range .SharedModels}}
-        {{- /* In a new chat, an empty value means "keep whichever Shared Model is loaded". */ -}}
-        <option value="{{if or $.ConversationID (ne .Alias $.ActiveModel)}}{{.Alias}}{{end}}"{{if eq .Alias $.ActiveModel}} selected{{end}}>{{.DisplayName}}</option>
-        {{end}}
-        {{if .UnlistedShared}}
-        <option value="{{if $.ConversationID}}shared{{end}}"{{if eq .UnlistedShared $.ActiveModel}} selected{{end}}>{{.UnlistedShared}}</option>
-        {{end}}
-      </optgroup>
-      {{end}}
-      {{if .ConvModels}}
-      <optgroup label="Only this Conversation">
-        {{range .ConvModels}}
-        <option value="{{.Alias}}"{{if eq .Alias $.ActiveModel}} selected{{end}}>{{.DisplayName}}</option>
-        {{end}}
-      </optgroup>
-      {{end}}
-      {{if .ExtModels}}
-      <optgroup label="{{.ExtGroupLabel}}">
-        {{range .ExtModels}}
-        <option value="{{.Alias}}"{{if eq .Alias $.ActiveModel}} selected{{end}}>{{.DisplayName}}</option>
-        {{end}}
-      </optgroup>
-      {{end}}
-    </select>
-  </label>
-  {{if .ShowThinking}}
-  <label>
-    <span title="Thinking level">🧠</span>
-    <select name="thinking" aria-label="Thinking level" title="Thinking level"{{if not $.ConversationID}} form="composer-form"{{end}}>
-      {{range .ThinkingOptions}}
-      <option{{if eq . $.ThinkingLevel}} selected{{end}}>{{.}}</option>
-      {{end}}
-    </select>
-  </label>
-  {{end}}
+{{define "model_choice"}}
+<button type="button" popovertarget="model-menu" {{if .ConversationID}}hx-post="/ui/conversations/{{.ConversationID}}/model" hx-status:409="target:#confirm-dialog, swap:innerHTML"{{else}}hx-get="/ui/new-chat/model"{{end}} hx-vals="{{.Vals}}" hx-swap="none"{{if .Current}} aria-current="true"{{end}}>{{.Label}}{{if .Note}} <small>{{.Note}}</small>{{end}}</button>
 {{end}}
 
 {{define "dialog_shared_model_busy"}}
 {{$url := "/ui/conversations"}}{{if .ConversationID}}{{$url = printf "/ui/conversations/%s/model" .ConversationID}}{{end}}
 <form method="post" action="{{$url}}" hx-post="{{$url}}" hx-swap="none" hx-status:409="target:#confirm-dialog, swap:innerHTML" data-dialog-close-on-submit{{if or .Body .AttachmentIDs}} data-clear-composer{{end}}>
-  <h3>Switch Shared Model?</h3>
+  <h3>Switch to {{.DisplayName}}?</h3>
   <p>The current model is busy. Switching now will interrupt it.</p>
   <input type="hidden" name="model" value="{{.Model}}">
   {{if .Thinking}}<input type="hidden" name="thinking" value="{{.Thinking}}">{{end}}
@@ -321,7 +296,7 @@
       <span>Switch to a vision-capable model</span>
       <select name="switch_model">
         {{range .VisionModels}}
-        <option value="{{.Alias}}">{{.DisplayName}}{{if eq .Kind "shared"}} (For everyone){{end}}</option>
+        <option value="{{.Alias}}">{{.DisplayName}}</option>
         {{end}}
       </select>
     </label>

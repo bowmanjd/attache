@@ -42,6 +42,33 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleNewChatModel shows a choice from the model menu before the Conversation exists.
+func (s *Server) handleNewChatModel(w http.ResponseWriter, r *http.Request) {
+	member, ok := s.requireMember(w, r)
+	if !ok {
+		return
+	}
+	st, err := s.chat.ModelsStateForUI(r.Context(), member, "")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	alias := strings.TrimSpace(r.FormValue("model"))
+	for _, m := range st.Catalog {
+		if m.Alias == alias {
+			st.ConversationModel = m.Alias
+			st.ConversationModelDisplayName = m.DisplayName
+			st.ConversationThinkingLevels = m.ThinkingLevels
+			break
+		}
+	}
+	if level := strings.ToLower(strings.TrimSpace(r.FormValue("thinking"))); thinking.Valid(level) {
+		st.ThinkingLevel = level
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(s.renderModelControlsInto("#model-controls", buildModelControls("", st))))
+}
+
 // newChatForm holds everything needed to repeat a first message after a confirmation dialog.
 type newChatForm struct {
 	Owner         string

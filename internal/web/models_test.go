@@ -252,8 +252,17 @@ func TestWebModelControlsThinkingVisibilityBannerAnd409Dialogs(t *testing.T) {
 	if !strings.Contains(html, `hx-status:409=`) {
 		t.Fatal("expected hx-status:409 attribute on forms")
 	}
-	if strings.Contains(html, `name="thinking"`) {
-		t.Fatal("expected thinking selector to be hidden when active model (smart-pi) has only one level")
+	if strings.Contains(html, "<h2>Thinking</h2>") || !strings.Contains(html, "<small>No think</small>") {
+		t.Fatal("expected No think and no thinking choices when active model (smart-pi) has only one level")
+	}
+	composer := html[strings.Index(html, `id="composer-form"`):]
+	if !strings.Contains(composer, `id="model-controls"`) {
+		t.Fatal("expected #model-controls inside the composer form")
+	}
+	for _, label := range []string{"Medium", "Smart-no-think", "Fast"} {
+		if !strings.Contains(composer, ">"+label+"</button>") {
+			t.Errorf("model menu lacks %s", label)
+		}
 	}
 
 	// 2) Open /ui/events SSE stream before triggering swap to observe shared_model_status banner partials.
@@ -369,7 +378,7 @@ func TestWebModelControlsThinkingVisibilityBannerAnd409Dialogs(t *testing.T) {
 			if strings.Contains(data, "Loading Medium") && strings.Contains(data, "#shared-model-banner") {
 				sawLoadingBanner = true
 			}
-			if strings.Contains(data, "#model-controls") && strings.Contains(data, `name="thinking"`) {
+			if strings.Contains(data, "#model-controls") && strings.Contains(data, "<h2>Thinking</h2>") {
 				sawReadyControls = true
 			}
 		case <-deadline:
@@ -428,5 +437,38 @@ func TestWebModelControlsThinkingVisibilityBannerAnd409Dialogs(t *testing.T) {
 	ssResp.Body.Close()
 	if ssResp.StatusCode != http.StatusOK {
 		t.Fatalf("switch_model + send status = %d, want 200", ssResp.StatusCode)
+	}
+}
+
+func TestNewChatModelMenuRemembersTheChoice(t *testing.T) {
+	srv, _, cleanup := newWebModelsTestServer(t, newWebMockProxy()) // smart-pi is loaded.
+	defer cleanup()
+
+	for _, tc := range []struct {
+		name, query string
+		want, not   []string
+	}{
+		{"another model", "model=fast&thinking=low", []string{"<span>Fast</span>", "<small>No think</small>", `name="model" value="fast"`, `data-variant="chosen"`}, []string{"<h2>Thinking</h2>"}},
+		{"model with thinking levels", "model=medium&thinking=high", []string{"<span>Medium</span>", "<small>High</small>", `name="model" value="medium"`, `name="thinking" value="high"`, "<h2>Thinking</h2>"}, nil},
+		{"the loaded model", "model=smart-pi", []string{"<span>Smart-no-think</span>", `name="model" value=""`}, []string{`data-variant="chosen"`}},
+		{"unknown values", "model=nope&thinking=nope", []string{"<span>Smart-no-think</span>", `name="model" value=""`, `name="thinking" value="medium"`}, nil},
+	} {
+		resp, err := http.Get(srv.URL + "/ui/new-chat/model?" + tc.query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		resp.Body.Close()
+		for _, s := range tc.want {
+			if !strings.Contains(buf.String(), s) {
+				t.Errorf("%s: response lacks %q:\n%s", tc.name, s, buf.String())
+			}
+		}
+		for _, s := range tc.not {
+			if strings.Contains(buf.String(), s) {
+				t.Errorf("%s: response contains %q", tc.name, s)
+			}
+		}
 	}
 }

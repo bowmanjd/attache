@@ -84,17 +84,24 @@ type historyLoaderData struct {
 
 type modelControlsView struct {
 	ConversationID  string
-	ActiveModel     string
-	ActiveLabel     string
-	UnlistedShared  string
-	SharedModels    []models.CatalogModel
-	ConvModels      []models.CatalogModel
-	ExtModels       []models.CatalogModel
-	ExtGroupLabel   string
+	ModelLabel      string
+	ThinkingLabel   string
+	Models          []modelChoice
+	ThinkingLevels  []modelChoice
 	ShowModelPicker bool
-	ThinkingLevel   string
-	ThinkingOptions []string
-	ShowThinking    bool
+	// ChosenModel and ChosenThinking are sent with the first message of a new chat.
+	// An empty ChosenModel keeps whichever Shared Model is loaded.
+	ChosenModel    string
+	ChosenThinking string
+}
+
+// modelChoice is one button in the model menu. Vals holds the JSON parameters it sends.
+type modelChoice struct {
+	ConversationID string
+	Label          string
+	Note           string
+	Current        bool
+	Vals           string
 }
 
 type modelBannerView struct {
@@ -271,6 +278,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /ui/conversations/{id}/messages/{msg_id}/delete", s.handleDeleteTurn)
 	mux.HandleFunc("POST /ui/conversations/{id}/messages", s.handlePostMessage)
 	mux.HandleFunc("POST /ui/conversations/{id}/model", s.handleSetConversationModel)
+	mux.HandleFunc("GET /ui/new-chat/model", s.handleNewChatModel)
 	mux.HandleFunc("POST /ui/conversations/{id}/abort", s.handleAbort)
 	mux.HandleFunc("POST /ui/browser/{profile}/drive", s.handleBrowserDriveUI)
 	mux.HandleFunc("POST /ui/browser/{profile}/hand-back", s.handleBrowserHandBackUI)
@@ -2008,16 +2016,25 @@ func (s *Server) renderStopButtonPartial(convID string, visible bool) string {
 		hiddenAttr = " hidden"
 	}
 	return fmt.Sprintf(
-		`<hx-partial hx-target="#stop-button" hx-swap="outerHTML"><button id="stop-button" type="button" data-variant="danger" hx-post="/ui/conversations/%s/abort" hx-swap="none"%s>Stop</button></hx-partial>`,
+		`<hx-partial hx-target="#stop-button" hx-swap="outerHTML"><button id="stop-button" type="button" data-variant="danger" aria-label="Stop" title="Stop" hx-post="/ui/conversations/%s/abort" hx-swap="none"%s>■</button></hx-partial>`,
 		template.HTMLEscapeString(convID),
 		hiddenAttr,
 	)
 }
 
 func (s *Server) renderModelControlsPartial(convID string, st chat.ModelsState) string {
+	target := "#model-controls"
+	if convID == "" {
+		// Keep a model that was already picked for the first message.
+		target += `:not([data-variant='chosen'])`
+	}
+	return s.renderModelControlsInto(target, buildModelControls(convID, st))
+}
+
+func (s *Server) renderModelControlsInto(target string, v modelControlsView) string {
 	var buf bytes.Buffer
-	_ = s.tmpl.ExecuteTemplate(&buf, "model_controls", buildModelControls(convID, st))
-	return `<hx-partial hx-target="#model-controls" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
+	_ = s.tmpl.ExecuteTemplate(&buf, "model_controls", v)
+	return `<hx-partial hx-target="` + target + `" hx-swap="outerMorph">` + buf.String() + `</hx-partial>`
 }
 
 func (s *Server) renderModelBannerPartial(banner modelBannerView) string {
@@ -2027,52 +2044,74 @@ func (s *Server) renderModelBannerPartial(banner modelBannerView) string {
 }
 
 func buildModelControls(convID string, st chat.ModelsState) modelControlsView {
-	v := modelControlsView{
-		ConversationID: convID,
-		ActiveModel:    st.ConversationModel,
-		ActiveLabel:    st.ConversationModelDisplayName,
-		ThinkingLevel:  st.ThinkingLevel,
+	active := st.ConversationModel
+	if active == "" {
+		active = st.SharedModel
 	}
-	if v.ActiveModel == "" {
-		v.ActiveModel = st.SharedModel
+	label := st.ConversationModelDisplayName
+	if label == "" {
+		label = st.SharedModelDisplayName
 	}
-	if v.ActiveLabel == "" {
-		v.ActiveLabel = v.ActiveModel
+	if label == "" {
+		label = active
 	}
-	v.ThinkingLevel = thinking.Normalize(v.ThinkingLevel)
-
-	var matchedShared bool
-	for _, entry := range st.Catalog {
-		switch entry.Kind {
-		case "shared":
-			v.SharedModels = append(v.SharedModels, entry)
-			if strings.EqualFold(entry.Alias, st.SharedModel) || (entry.Preset != "" && strings.EqualFold(entry.Preset, st.LoadedPreset)) {
-				matchedShared = true
-			}
-		case "extension":
-			v.ExtModels = append(v.ExtModels, entry)
-			if v.ExtGroupLabel == "" && entry.Source != "" {
-				v.ExtGroupLabel = entry.Source
-			}
-		default:
-			v.ConvModels = append(v.ConvModels, entry)
-		}
-	}
-	if v.ExtGroupLabel == "" {
-		v.ExtGroupLabel = "Extension models"
-	}
-	if st.SmartProxyConfigured && st.SharedModel != "" && !matchedShared {
-		v.UnlistedShared = st.SharedModel
-	}
-	v.ShowModelPicker = len(st.Catalog) > 0 || v.UnlistedShared != "" || v.ActiveModel != ""
-
 	levels := st.ConversationThinkingLevels
 	if len(levels) == 0 {
 		levels = st.ThinkingLevels
 	}
-	v.ThinkingOptions = levels
-	v.ShowThinking = len(levels) > 1
+	level := thinking.Normalize(st.ThinkingLevel)
+	shown := level
+	if len(levels) == 1 {
+		shown = levels[0]
+	}
+
+	v := modelControlsView{
+		ConversationID: convID,
+		ModelLabel:     label,
+		ThinkingLabel:  thinking.Label(shown),
+	}
+	addModel := func(value, label, note string, current bool) {
+		v.Models = append(v.Models, modelChoice{
+			ConversationID: convID,
+			Label:          label,
+			Note:           note,
+			Current:        current,
+			Vals:           choiceVals(map[string]string{"model": value, "thinking": level}),
+		})
+	}
+	sharedListed := false
+	for _, entry := range st.Catalog {
+		if entry.Kind == "shared" && (strings.EqualFold(entry.Alias, st.SharedModel) || (entry.Preset != "" && strings.EqualFold(entry.Preset, st.LoadedPreset))) {
+			sharedListed = true
+		}
+		addModel(entry.Alias, entry.DisplayName, entry.Source, entry.Alias == active)
+	}
+	if st.SmartProxyConfigured && st.SharedModel != "" && !sharedListed {
+		addModel("shared", st.SharedModel, "", st.SharedModel == active)
+	}
+	v.ShowModelPicker = len(v.Models) > 0 || active != ""
+
+	if len(levels) > 1 {
+		for _, l := range levels {
+			vals := map[string]string{"thinking": l}
+			if convID == "" {
+				vals["model"] = active
+			}
+			v.ThinkingLevels = append(v.ThinkingLevels, modelChoice{ConversationID: convID, Label: thinking.Label(l), Current: l == level, Vals: choiceVals(vals)})
+		}
+	}
+	if convID == "" {
+		if active != st.SharedModel {
+			v.ChosenModel = active
+		}
+		v.ChosenThinking = level
+	}
 	return v
+}
+
+func choiceVals(vals map[string]string) string {
+	b, _ := json.Marshal(vals)
+	return string(b)
 }
 
 func buildModelBannerFromState(st chat.ModelsState) modelBannerView {

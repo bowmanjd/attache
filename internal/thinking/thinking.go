@@ -23,6 +23,19 @@ func Normalize(level string) string {
 	return norm
 }
 
+// Label returns the name of a level as shown to people.
+func Label(level string) string {
+	switch level {
+	case "":
+		return ""
+	case "off":
+		return "No think"
+	case "xhigh":
+		return "Extra high"
+	}
+	return strings.ToUpper(level[:1]) + level[1:]
+}
+
 func Valid(level string) bool {
 	return slices.Contains(Levels, level)
 }

@@ -48,8 +48,10 @@ class AttacheComposer extends HTMLElement {
     });
 
     this.form.addEventListener("submit", (e) => { if (!this.canSubmit()) e.preventDefault(); });
-    this.form.addEventListener("htmx:before:request", () => { this.pendingText = this.input.value.trim(); });
+    // Buttons inside the form, such as Stop, send requests of their own.
+    this.form.addEventListener("htmx:before:request", (e) => { if (e.target === this.form) this.pendingText = this.input.value.trim(); });
     this.form.addEventListener("htmx:after:request", (e) => {
+      if (e.target !== this.form) return;
       const status = e.detail?.ctx?.response?.status ?? 200;
       const body = e.detail?.ctx?.text ?? "";
       if (status >= 200 && status < 400 && !body.includes('role="alert"')) {
