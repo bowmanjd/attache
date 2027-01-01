@@ -76,7 +76,7 @@ func newCommandEnv(t *testing.T) *commandEnv {
 		DevMember: "alice", Chat: chatSvc, Hub: hub, Research: researchSvc, History: history.New(st), AgentCallbacks: mgr,
 	})
 	mgr.SetCommandHandler(api.ServeAgentCommand)
-	scripts, err := localsocket.Listen(filepath.Join(dir, "scripts.sock"), api.ScriptCommands())
+	scripts, err := localsocket.Listen(filepath.Join(dir, "scripts.sock"), scriptRoutes(http.NotFoundHandler(), api.ScriptCommands()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,6 +168,10 @@ func TestHistoryAndResearchCommands(t *testing.T) {
 
 func TestScheduledScriptCommands(t *testing.T) {
 	env := newCommandEnv(t)
+	// This test environment has no browser, but the request must get as far as finding that out.
+	if _, err := command("", "browser", "tabs", "--for", "alice"); err == nil || !strings.Contains(err.Error(), "not configured") {
+		t.Fatalf("browser from a script = %v", err)
+	}
 	otters, _ := env.converse(t, "bob", "Sea animals", "Do otters hold paws?")
 
 	if out, err := command("", "history", "search", "otters"); err != nil || !strings.Contains(out, otters) {

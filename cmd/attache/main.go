@@ -460,10 +460,7 @@ func runServe(args []string, stderr io.Writer) error {
 		close(errCh)
 	}()
 	researchSvc.Resume()
-	scripts := http.NewServeMux()
-	scripts.Handle("/", notifySvc.Handler())
-	scripts.Handle("/history/", api.ScriptCommands())
-	scripts.Handle("/research/", api.ScriptCommands())
+	scripts := scriptRoutes(notifySvc.Handler(), api.ScriptCommands())
 	if scriptSrv, err := localsocket.Listen(notify.SocketPath(cfg.StateDir), scripts); err != nil {
 		slog.Warn("scripts cannot reach Attaché", "error", err)
 	} else {
@@ -492,4 +489,14 @@ func runServe(args []string, stderr io.Writer) error {
 		_ = srv.Shutdown(shutCtx)
 		return nil
 	}
+}
+
+// scriptRoutes joins what scheduled scripts can ask for on one socket. Whatever
+// is not a notification is a command, so a new command needs no change here.
+func scriptRoutes(notifications, commands http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/send", notifications)
+	mux.Handle("/settings/", notifications)
+	mux.Handle("/", commands)
+	return mux
 }
