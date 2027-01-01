@@ -255,7 +255,7 @@
 {{end}}
 
 {{define "model_choice"}}
-<button type="button" popovertarget="model-menu" {{if .ConversationID}}hx-post="/ui/conversations/{{.ConversationID}}/model" hx-status:409="target:#confirm-dialog, swap:innerHTML"{{else}}hx-get="/ui/new-chat/model"{{end}} hx-vals="{{.Vals}}" hx-swap="none"{{if .Current}} aria-current="true"{{end}}>{{.Label}}{{if .Note}} <small>{{.Note}}</small>{{end}}</button>
+<button type="button" popovertarget="model-menu" {{if .ConversationID}}hx-post="/ui/conversations/{{.ConversationID}}/model" hx-status:409="target:#confirm-dialog, swap:innerHTML"{{else}}hx-get="/ui/new-chat/model"{{end}} hx-vals="{{.Vals}}" hx-swap="none"{{if .Current}} aria-current="true"{{end}}>{{.Label}}{{if .Note}} <small>{{.Note}}</small>{{end}}{{if eq .Status "loaded"}} <small data-variant="loaded">● Loaded</small>{{else if eq .Status "loading"}} <small>Loading…</small>{{end}}</button>
 {{end}}
 
 {{define "dialog_shared_model_busy"}}

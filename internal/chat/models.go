@@ -117,45 +117,28 @@ func (s *Service) modelsStateInternal(ctx context.Context, memberID, conversatio
 		if len(extModels) > 0 {
 			st.Catalog = append(st.Catalog, extModels...)
 		}
-		s.populateConversationModelFields(&st, conv)
+		s.populateConversationModelFields(ctx, &st, memberID, conv)
+	} else if memberID != "" {
+		st.ThinkingLevel = s.DefaultThinkingLevel(ctx, memberID, activeModel(st, store.Conversation{}))
 	}
 
 	return st, nil
 }
 
-func (s *Service) populateConversationModelFields(st *ModelsState, conv store.Conversation) {
-	st.ThinkingLevel = conv.ThinkingLevel
-	if st.ThinkingLevel == "" {
-		st.ThinkingLevel = thinking.Default
-	}
-
-	if conv.ModelOverride != nil && strings.TrimSpace(*conv.ModelOverride) != "" {
-		ov := strings.TrimSpace(*conv.ModelOverride)
-		st.ConversationModel = ov
-		st.ConversationModelDisplayName = ov
+func (s *Service) populateConversationModelFields(ctx context.Context, st *ModelsState, memberID string, conv store.Conversation) {
+	model := activeModel(*st, conv)
+	st.ConversationModel = model.Alias
+	st.ConversationModelDisplayName = model.DisplayName
+	st.ConversationModelKind = model.Kind
+	st.ConversationSupportsImages = model.SupportsImages
+	st.ConversationThinkingLevels = model.ThinkingLevels
+	if conv.ModelOverride == nil {
 		st.ConversationModelKind = "conversation"
-		st.ConversationThinkingLevels = slices.Clone(thinking.Standard)
-
-		if resolved, ok := findModelInSlice(st.Catalog, ov); ok {
-			st.ConversationModel = resolved.Alias
-			st.ConversationModelDisplayName = resolved.DisplayName
-			st.ConversationModelKind = resolved.Kind
-			st.ConversationSupportsImages = resolved.SupportsImages
-			st.ConversationThinkingLevels = resolved.ThinkingLevels
+		if st.SmartProxyConfigured {
+			st.ConversationModelKind = "shared"
 		}
-		return
 	}
-
-	// Following the Shared Model.
-	st.ConversationModel = st.SharedModel
-	st.ConversationModelDisplayName = st.SharedModelDisplayName
-	if st.SmartProxyConfigured {
-		st.ConversationModelKind = "shared"
-	} else {
-		st.ConversationModelKind = "conversation"
-	}
-	st.ConversationSupportsImages = st.SupportsImages
-	st.ConversationThinkingLevels = st.ThinkingLevels
+	st.ThinkingLevel = s.thinkingLevel(ctx, memberID, conv, model)
 }
 
 func (s *Service) extensionModelsForConversation(ctx context.Context, conv store.Conversation, baseCatalog []models.CatalogModel, allowSpawn bool) []models.CatalogModel {
@@ -235,10 +218,10 @@ func (s *Service) SetConversationModel(ctx context.Context, memberID, conversati
 	if err != nil {
 		return store.Conversation{}, err
 	}
-	return s.applyConversationModelChange(ctx, conv, modelAlias, thinkingLevel, force, true)
+	return s.applyConversationModelChange(ctx, memberID, conv, modelAlias, thinkingLevel, force)
 }
 
-func (s *Service) applyConversationModelChange(ctx context.Context, conv store.Conversation, modelAlias, thinkingLevel string, force bool, pushToAgent bool) (store.Conversation, error) {
+func (s *Service) applyConversationModelChange(ctx context.Context, memberID string, conv store.Conversation, modelAlias, thinkingLevel string, force bool) (store.Conversation, error) {
 	level := strings.ToLower(strings.TrimSpace(thinkingLevel))
 	if level != "" && !thinking.Valid(level) {
 		return store.Conversation{}, fmt.Errorf("%w: invalid thinking level %q", ErrInvalidInput, thinkingLevel)
@@ -249,12 +232,12 @@ func (s *Service) applyConversationModelChange(ctx context.Context, conv store.C
 		return store.Conversation{}, err
 	}
 	extModels := s.extensionModelsForConversation(ctx, conv, st.Catalog, false)
+	previous := s.resolveActiveModelForConversation(ctx, conv, extModels)
 
 	alias := strings.TrimSpace(modelAlias)
 	var override *string
 	setModel := false
 	var targetProvider, targetModelID string
-	var resolvedTarget *models.CatalogModel
 
 	if alias != "" {
 		setModel = true
@@ -278,7 +261,6 @@ func (s *Service) applyConversationModelChange(ctx context.Context, conv store.C
 					return store.Conversation{}, fmt.Errorf("%w: %s", models.ErrUnknownModel, alias)
 				}
 			} else {
-				resolvedTarget = &resolved
 				if resolved.Kind == "shared" && s.models.HasSmartProxy() {
 					if _, err := s.models.SwitchSharedModel(ctx, resolved.Alias, force); err != nil {
 						return store.Conversation{}, err
@@ -297,31 +279,51 @@ func (s *Service) applyConversationModelChange(ctx context.Context, conv store.C
 		}
 	}
 
-	if err := s.store.UpdateConversationModel(ctx, conv.ID, override, setModel, level); err != nil {
+	changed := conv
+	if setModel {
+		changed.ModelOverride = override
+	}
+	target := s.resolveActiveModelForConversation(ctx, changed, extModels)
+	levelModel := previous.Alias
+	if conv.ThinkingModel != nil {
+		levelModel = *conv.ThinkingModel
+	}
+	newModel := !strings.EqualFold(levelModel, target.Alias)
+	newLevel := level
+	isVoice := conv.Origin == "voice_live" || conv.Origin == "voice_delegation"
+	if newLevel == "" && newModel && (conv.ThinkingModel != nil || !isVoice) {
+		newLevel = s.DefaultThinkingLevel(ctx, memberID, target)
+	}
+	thinkingModel := ""
+	if newLevel != "" {
+		thinkingModel = target.Alias
+	}
+	if err := s.store.UpdateConversationModel(ctx, conv.ID, override, setModel, newLevel, thinkingModel); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return store.Conversation{}, ErrNotFound
 		}
 		return store.Conversation{}, err
 	}
 
+	s.rememberThinkingLevel(ctx, memberID, target, level)
+
+	if target.Kind == "shared" && (newModel || !strings.EqualFold(previous.Alias, target.Alias)) {
+		mu := s.group.lockFor(conv.ID)
+		mu.Lock()
+		s.closeIdleAgent(ctx, conv.ID)
+		mu.Unlock()
+	}
 	updated, err := s.store.GetConversation(ctx, conv.ID)
 	if err != nil {
 		return store.Conversation{}, err
 	}
 
-	if pushToAgent && s.agent != nil && s.agent.IsRunning(conv.ID) {
+	if s.agent != nil && s.agent.IsRunning(conv.ID) {
 		if setModel && targetProvider != "" && targetModelID != "" {
 			_ = s.agent.SetModel(ctx, conv.ID, targetProvider, targetModelID)
 		}
-		if level != "" {
-			piLevel := level
-			if resolvedTarget != nil {
-				piLevel = models.MapThinkingLevel(*resolvedTarget, level)
-			} else {
-				activeModel := s.resolveActiveModelForConversation(ctx, updated, extModels)
-				piLevel = models.MapThinkingLevel(activeModel, level)
-			}
-			_ = s.agent.SetThinkingLevel(ctx, conv.ID, piLevel)
+		if newLevel != "" {
+			_ = s.agent.SetThinkingLevel(ctx, conv.ID, models.MapThinkingLevel(target, newLevel))
 		}
 	}
 
@@ -334,22 +336,8 @@ func (s *Service) resolveActiveModelForConversation(ctx context.Context, conv st
 	if err != nil {
 		return models.CatalogModel{}
 	}
-	all := append(st.Catalog, extModels...)
-	if conv.ModelOverride != nil && strings.TrimSpace(*conv.ModelOverride) != "" {
-		if m, ok := findModelInSlice(all, *conv.ModelOverride); ok {
-			return m
-		}
-		return models.CatalogModel{Alias: *conv.ModelOverride, ModelID: *conv.ModelOverride}
-	}
-	if m, ok := findModelInSlice(all, st.SharedModel); ok {
-		return m
-	}
-	return models.CatalogModel{
-		Alias:          st.SharedModel,
-		DisplayName:    st.SharedModelDisplayName,
-		SupportsImages: st.SupportsImages,
-		ThinkingLevels: st.ThinkingLevels,
-	}
+	st.Catalog = append(st.Catalog, extModels...)
+	return activeModel(st, conv)
 }
 
 func (s *Service) checkVisionForAttachments(ctx context.Context, conv store.Conversation, attachmentIDs []string) error {
@@ -423,7 +411,7 @@ func (s *Service) handleModelSlashCommand(ctx context.Context, memberID string, 
 		}
 	}
 	if model == "" {
-		return s.postCommandNotice(ctx, conv, "model", s.describeActiveModel(ctx, conv))
+		return s.postCommandNotice(ctx, conv, "model", s.describeActiveModel(ctx, memberID, conv))
 	}
 	updated, err := s.SetConversationModel(ctx, memberID, conv.ID, model, "", force)
 	if level := strings.ToLower(model); errors.Is(err, models.ErrUnknownModel) && thinking.Valid(level) {
@@ -432,7 +420,7 @@ func (s *Service) handleModelSlashCommand(ctx context.Context, memberID string, 
 	if err != nil {
 		return SendMessageResult{}, err
 	}
-	return s.postCommandNotice(ctx, updated, "model", s.describeActiveModel(ctx, updated))
+	return s.postCommandNotice(ctx, updated, "model", s.describeActiveModel(ctx, memberID, updated))
 }
 
 func (s *Service) handleThinkingSlashCommand(ctx context.Context, memberID string, conv store.Conversation, fields []string) (SendMessageResult, error) {
@@ -507,7 +495,7 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 	// Thinking-only update without changing model.
 	if modelRef == "" {
 		active := s.resolveActiveModelForConversation(ctx, conv, extModels)
-		if err := s.store.UpdateConversationModel(ctx, conv.ID, nil, false, level); err != nil {
+		if err := s.store.UpdateConversationModel(ctx, conv.ID, nil, false, level, thinkingModelAfter(conv, active.Alias)); err != nil {
 			return AgentSwitchModelResponse{}, err
 		}
 		updated, err := s.store.GetConversation(ctx, conv.ID)
@@ -530,7 +518,13 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 	// Returning explicitly to "shared".
 	if strings.EqualFold(modelRef, "shared") {
 		boot := s.models.Bootstrap(ctx)
-		if err := s.store.UpdateConversationModel(ctx, conv.ID, nil, true, level); err != nil {
+		following := conv
+		following.ModelOverride = nil
+		active := activeModel(st, following)
+		if level == "" {
+			level = s.defaultForAgentSwitch(ctx, conv, active)
+		}
+		if err := s.store.UpdateConversationModel(ctx, conv.ID, nil, true, level, thinkingModelAfter(conv, active.Alias)); err != nil {
 			return AgentSwitchModelResponse{}, err
 		}
 		updated, err := s.store.GetConversation(ctx, conv.ID)
@@ -539,7 +533,6 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 		}
 		var agentThink string
 		if level != "" {
-			active := s.resolveActiveModelForConversation(ctx, updated, extModels)
 			agentThink = models.MapThinkingLevel(active, level)
 		}
 		return AgentSwitchModelResponse{
@@ -565,6 +558,10 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 		return AgentSwitchModelResponse{}, fmt.Errorf("%w: %s", models.ErrUnknownModel, modelRef)
 	}
 
+	if level == "" {
+		level = s.defaultForAgentSwitch(ctx, conv, resolved)
+	}
+	thinkingModel := thinkingModelAfter(conv, resolved.Alias)
 	var agentThink string
 	if level != "" {
 		agentThink = models.MapThinkingLevel(resolved, level)
@@ -583,7 +580,7 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 			if _, err := s.models.ScheduleDelayedSharedSwitchForConversation(ctx, conv.ID, delay, resolved.Alias, req.Force); err != nil {
 				return AgentSwitchModelResponse{}, err
 			}
-			_ = s.store.UpdateConversationModel(ctx, conv.ID, nil, true, level)
+			_ = s.store.UpdateConversationModel(ctx, conv.ID, nil, true, level, thinkingModel)
 			if updated, err := s.store.GetConversation(ctx, conv.ID); err == nil {
 				s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, updated.Participants, updated)
 			}
@@ -608,7 +605,7 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 		if err != nil {
 			return AgentSwitchModelResponse{}, err
 		}
-		_ = s.store.UpdateConversationModel(ctx, conv.ID, nil, true, level)
+		_ = s.store.UpdateConversationModel(ctx, conv.ID, nil, true, level, thinkingModel)
 		if updated, err := s.store.GetConversation(ctx, conv.ID); err == nil {
 			s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, updated.Participants, updated)
 		}
@@ -633,7 +630,7 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 
 	// Per-Conversation or Member extension model: persist override and instruct extension to update the active model.
 	overrideVal := resolved.Alias
-	if err := s.store.UpdateConversationModel(ctx, conv.ID, &overrideVal, true, level); err != nil {
+	if err := s.store.UpdateConversationModel(ctx, conv.ID, &overrideVal, true, level, thinkingModel); err != nil {
 		return AgentSwitchModelResponse{}, err
 	}
 	if updated, err := s.store.GetConversation(ctx, conv.ID); err == nil {
@@ -690,8 +687,21 @@ func (s *Service) handleAgentModelChanged(ctx context.Context, conv store.Conver
 	if !thinking.Valid(level) {
 		level = ""
 	}
+	if level != "" && conv.ThinkingModel != nil {
+		changed := conv
+		if setModel {
+			changed.ModelOverride = override
+		}
+		// Asking the agent for its models here would wait for the process that sent this event.
+		model := s.resolveActiveModelForConversation(ctx, changed, nil)
+		// The agent reports its own name for the level, and adjusts it when the model changes.
+		// Neither is a choice to remember.
+		if !strings.EqualFold(*conv.ThinkingModel, model.Alias) || level == models.MapThinkingLevel(model, conv.ThinkingLevel) {
+			level = ""
+		}
+	}
 	if setModel || level != "" {
-		_ = s.store.UpdateConversationModel(ctx, conv.ID, override, setModel, level)
+		_ = s.store.UpdateConversationModel(ctx, conv.ID, override, setModel, level, "")
 	}
 	if updated, err := s.store.GetConversation(ctx, conv.ID); err == nil {
 		s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, updated.Participants, updated)

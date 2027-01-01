@@ -21,12 +21,37 @@
       </nav>
     </header>
 
+    {{if .Thinking}}{{template "thinking_section" .}}{{end}}
     {{template "push_section" .}}
     {{if .Notify}}{{template "notify_section" .}}{{end}}
     {{template "token_section" .}}
   </main>
 </body>
 </html>
+
+{{define "thinking_section"}}
+<section id="thinking-section" class="settings-panel">
+  <h2>Thinking levels</h2>
+  <p>Choose how much each model thinks when you start a chat or change models. “Last used” follows the level you picked most recently for that model. You can still change the level in any chat.</p>
+  {{if .Thinking.Error}}
+  <p class="banner" data-variant="danger" role="alert">{{.Thinking.Error}}</p>
+  {{end}}
+  {{if .Thinking.Saved}}
+  <p class="banner" role="status">Saved.</p>
+  {{end}}
+  <form class="thinking-form" method="post" action="/ui/thinking-settings" hx-post="/ui/thinking-settings" hx-target="#thinking-section" hx-swap="outerHTML">
+    {{range .Thinking.Models}}
+    <label>
+      {{.DisplayName}}
+      <select name="{{.Field}}">
+        {{range .Options}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+      </select>
+    </label>
+    {{end}}
+    <button type="submit" data-variant="primary">Save</button>
+  </form>
+</section>
+{{end}}
 
 {{define "push_section"}}
 <section id="push-section" class="settings-panel">

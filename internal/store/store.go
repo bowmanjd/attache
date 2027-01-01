@@ -34,15 +34,17 @@ type Store struct {
 }
 
 type Conversation struct {
-	ID                 string   `json:"id"`
-	Owner              string   `json:"owner"`
-	Title              string   `json:"title"`
-	TitleSource        string   `json:"title_source"`
-	Origin             string   `json:"origin"`
-	VoiceSatelliteID   *string  `json:"voice_satellite_id,omitempty"`
-	AgentFilePath      *string  `json:"-"`
-	ModelOverride      *string  `json:"model_override,omitempty"`
-	ThinkingLevel      string   `json:"thinking_level"`
+	ID               string  `json:"id"`
+	Owner            string  `json:"owner"`
+	Title            string  `json:"title"`
+	TitleSource      string  `json:"title_source"`
+	Origin           string  `json:"origin"`
+	VoiceSatelliteID *string `json:"voice_satellite_id,omitempty"`
+	AgentFilePath    *string `json:"-"`
+	ModelOverride    *string `json:"model_override,omitempty"`
+	ThinkingLevel    string  `json:"thinking_level"`
+	// ThinkingModel is the model ThinkingLevel was chosen for. Nil means any model.
+	ThinkingModel      *string  `json:"-"`
 	GroupReplyMode     string   `json:"group_reply_mode"`
 	ArchivedAt         *string  `json:"archived_at,omitempty"`
 	CreatedAt          string   `json:"created_at"`
@@ -100,6 +102,7 @@ type CreateConversationParams struct {
 	Origin           string
 	VoiceSatelliteID string
 	ThinkingLevel    string
+	ThinkingModel    string
 	GroupReplyMode   string
 	Participants     []string
 	AddedBy          string
@@ -181,6 +184,11 @@ func Open(dbPath string) (*Store, error) {
 	if err := migrateSecureDelete(context.Background(), db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("schema migration 3: %w", err)
+	}
+
+	if err := migrateThinkingModel(context.Background(), db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("schema migration 4: %w", err)
 	}
 
 	return &Store{db: db}, nil
@@ -273,10 +281,10 @@ func (s *Store) CreateConversation(ctx context.Context, p CreateConversationPara
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO conversations (
 			id, owner, title, title_source, origin, voice_satellite_id,
-			thinking_level, group_reply_mode, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			thinking_level, thinking_model, group_reply_mode, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, p.Owner, title, titleSource, origin, nullString(p.VoiceSatelliteID),
-		thinkingLevel, groupMode, now, now,
+		thinkingLevel, nullString(p.ThinkingModel), groupMode, now, now,
 	)
 	if err != nil {
 		return Conversation{}, fmt.Errorf("insert conversation: %w", err)
@@ -321,7 +329,7 @@ func (s *Store) CreateConversation(ctx context.Context, p CreateConversationPara
 func (s *Store) GetConversation(ctx context.Context, id string) (Conversation, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, owner, title, title_source, origin, voice_satellite_id,
-		       agent_file_path, model_override, thinking_level, group_reply_mode,
+		       agent_file_path, model_override, thinking_level, thinking_model, group_reply_mode,
 		       archived_at, created_at, updated_at
 		FROM conversations
 		WHERE id = ?`, id)
@@ -347,7 +355,7 @@ func (s *Store) GetConversation(ctx context.Context, id string) (Conversation, e
 func (s *Store) ListRecentConversations(ctx context.Context, limit int) ([]Conversation, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, owner, title, title_source, origin, voice_satellite_id,
-		       agent_file_path, model_override, thinking_level, group_reply_mode,
+		       agent_file_path, model_override, thinking_level, thinking_model, group_reply_mode,
 		       archived_at, created_at, updated_at
 		FROM conversations
 		ORDER BY updated_at DESC, rowid DESC
@@ -684,7 +692,7 @@ func (s *Store) ListConversations(ctx context.Context, memberID string, opts Con
 
 	query := `
 		SELECT c.id, c.owner, c.title, c.title_source, c.origin, c.voice_satellite_id,
-		       c.agent_file_path, c.model_override, c.thinking_level, c.group_reply_mode,
+		       c.agent_file_path, c.model_override, c.thinking_level, c.thinking_model, c.group_reply_mode,
 		       c.archived_at, c.created_at, c.updated_at,
 		       COALESCE((SELECT m.body_markdown FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1), ''),
 		       p.last_read_message_id,
@@ -1338,10 +1346,10 @@ type rowScanner interface {
 
 func scanConversation(r rowScanner) (Conversation, error) {
 	var c Conversation
-	var voiceSat, agentFile, modelOverride, archivedAt sql.NullString
+	var voiceSat, agentFile, modelOverride, thinkingModel, archivedAt sql.NullString
 	err := r.Scan(
 		&c.ID, &c.Owner, &c.Title, &c.TitleSource, &c.Origin,
-		&voiceSat, &agentFile, &modelOverride, &c.ThinkingLevel,
+		&voiceSat, &agentFile, &modelOverride, &c.ThinkingLevel, &thinkingModel,
 		&c.GroupReplyMode, &archivedAt, &c.CreatedAt, &c.UpdatedAt,
 	)
 	if err != nil {
@@ -1355,6 +1363,9 @@ func scanConversation(r rowScanner) (Conversation, error) {
 	}
 	if modelOverride.Valid {
 		c.ModelOverride = &modelOverride.String
+	}
+	if thinkingModel.Valid {
+		c.ThinkingModel = &thinkingModel.String
 	}
 	if archivedAt.Valid {
 		c.ArchivedAt = &archivedAt.String
@@ -1398,10 +1409,10 @@ func scanMessage(r rowScanner) (Message, error) {
 
 func scanConversationWithPreview(r rowScanner, preview *string) (Conversation, error) {
 	var c Conversation
-	var voiceSat, agentFile, modelOverride, archivedAt sql.NullString
+	var voiceSat, agentFile, modelOverride, thinkingModel, archivedAt sql.NullString
 	err := r.Scan(
 		&c.ID, &c.Owner, &c.Title, &c.TitleSource, &c.Origin,
-		&voiceSat, &agentFile, &modelOverride, &c.ThinkingLevel,
+		&voiceSat, &agentFile, &modelOverride, &c.ThinkingLevel, &thinkingModel,
 		&c.GroupReplyMode, &archivedAt, &c.CreatedAt, &c.UpdatedAt, preview,
 	)
 	if err != nil {
@@ -1416,6 +1427,9 @@ func scanConversationWithPreview(r rowScanner, preview *string) (Conversation, e
 	if modelOverride.Valid {
 		c.ModelOverride = &modelOverride.String
 	}
+	if thinkingModel.Valid {
+		c.ThinkingModel = &thinkingModel.String
+	}
 	if archivedAt.Valid {
 		c.ArchivedAt = &archivedAt.String
 	}
@@ -1424,10 +1438,10 @@ func scanConversationWithPreview(r rowScanner, preview *string) (Conversation, e
 
 func scanConversationWithUnread(r rowScanner, preview *string, lastRead *sql.NullInt64, mutedInt *int, unread *int) (Conversation, error) {
 	var c Conversation
-	var voiceSat, agentFile, modelOverride, archivedAt sql.NullString
+	var voiceSat, agentFile, modelOverride, thinkingModel, archivedAt sql.NullString
 	err := r.Scan(
 		&c.ID, &c.Owner, &c.Title, &c.TitleSource, &c.Origin,
-		&voiceSat, &agentFile, &modelOverride, &c.ThinkingLevel,
+		&voiceSat, &agentFile, &modelOverride, &c.ThinkingLevel, &thinkingModel,
 		&c.GroupReplyMode, &archivedAt, &c.CreatedAt, &c.UpdatedAt, preview, lastRead, mutedInt, unread, &c.IsBranch,
 	)
 	if err != nil {
@@ -1441,6 +1455,9 @@ func scanConversationWithUnread(r rowScanner, preview *string, lastRead *sql.Nul
 	}
 	if modelOverride.Valid {
 		c.ModelOverride = &modelOverride.String
+	}
+	if thinkingModel.Valid {
+		c.ThinkingModel = &thinkingModel.String
 	}
 	if archivedAt.Valid {
 		c.ArchivedAt = &archivedAt.String

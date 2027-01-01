@@ -91,6 +91,7 @@ func (s *Service) BranchConversation(ctx context.Context, memberID, conversation
 		Title:         strings.TrimSuffix(conv.Title, branchTitleSuffix) + branchTitleSuffix,
 		TitleSource:   conv.TitleSource,
 		ThinkingLevel: conv.ThinkingLevel,
+		ThinkingModel: conv.ThinkingModel,
 		ModelOverride: conv.ModelOverride,
 		AgentFilePath: agentFile,
 		Messages:      msgs,

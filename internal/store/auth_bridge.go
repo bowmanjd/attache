@@ -353,7 +353,7 @@ func (s *Store) ListLinkedConversations(ctx context.Context, platform string, op
 
 	query := `
 		SELECT DISTINCT c.id, c.owner, c.title, c.title_source, c.origin, c.voice_satellite_id,
-		       c.agent_file_path, c.model_override, c.thinking_level, c.group_reply_mode,
+		       c.agent_file_path, c.model_override, c.thinking_level, c.thinking_model, c.group_reply_mode,
 		       c.archived_at, c.created_at, c.updated_at
 		FROM conversations c
 		JOIN conversation_links l ON l.conversation_id = c.id
@@ -462,7 +462,7 @@ func (s *Store) CreateOrGetSourceMessage(ctx context.Context, p CreateMessagePar
 	return msg, true, err
 }
 
-func (s *Store) UpdateConversationModel(ctx context.Context, conversationID string, modelOverride *string, setModel bool, thinkingLevel string) error {
+func (s *Store) UpdateConversationModel(ctx context.Context, conversationID string, modelOverride *string, setModel bool, thinkingLevel, thinkingModel string) error {
 	now := NowRFC3339()
 	var sets []string
 	var args []any
@@ -478,6 +478,10 @@ func (s *Store) UpdateConversationModel(ctx context.Context, conversationID stri
 	if thinkingLevel != "" {
 		sets = append(sets, "thinking_level = ?")
 		args = append(args, thinkingLevel)
+	}
+	if thinkingModel != "" {
+		sets = append(sets, "thinking_model = ?")
+		args = append(args, thinkingModel)
 	}
 	if len(sets) == 0 {
 		return nil

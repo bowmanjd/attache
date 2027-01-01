@@ -89,7 +89,7 @@ func (s *Service) GetVoiceConversation(ctx context.Context, speaker, conversatio
 // SetVoiceConversationModel updates a voice Conversation's model_override (nil means
 // follow the Shared Model) and pushes the selection to any running agent process.
 func (s *Service) SetVoiceConversationModel(ctx context.Context, conversationID string, override *string, provider, modelID string) (store.Conversation, error) {
-	if err := s.store.UpdateConversationModel(ctx, conversationID, override, true, ""); err != nil {
+	if err := s.store.UpdateConversationModel(ctx, conversationID, override, true, "", ""); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return store.Conversation{}, ErrNotFound
 		}

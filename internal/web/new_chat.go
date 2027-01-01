@@ -59,6 +59,7 @@ func (s *Server) handleNewChatModel(w http.ResponseWriter, r *http.Request) {
 			st.ConversationModel = m.Alias
 			st.ConversationModelDisplayName = m.DisplayName
 			st.ConversationThinkingLevels = m.ThinkingLevels
+			st.ThinkingLevel = s.chat.DefaultThinkingLevel(r.Context(), member, m)
 			break
 		}
 	}
@@ -143,7 +144,7 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) sendFirstMessage(ctx context.Context, member, convID string, form newChatForm, force bool) error {
-	if form.Model != "" || (form.Thinking != "" && form.Thinking != thinking.Default) {
+	if form.Model != "" || form.Thinking != "" {
 		if _, err := s.chat.SetConversationModel(ctx, member, convID, form.Model, form.Thinking, force); err != nil {
 			return err
 		}

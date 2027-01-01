@@ -59,6 +59,8 @@ type CatalogModel struct {
 	SupportsImages bool              `json:"supports_images"`
 	ThinkingLevels []string          `json:"thinking_levels"`
 	ThinkingMap    map[string]string `json:"thinking_map,omitempty"`
+	// Status is "loaded", "loading" or another smart-proxy state. Empty means unknown.
+	Status string `json:"status,omitempty"`
 }
 
 type StatusSnapshot struct {
@@ -352,6 +354,18 @@ func (m *Manager) Status(ctx context.Context) (StatusSnapshot, error) {
 		}
 	}
 
+	for i, entry := range catalog {
+		if proxyStatus != nil {
+			catalog[i].Status = modelStatus(*proxyStatus, entry)
+		}
+		if localSwitching && entry.Kind == "shared" {
+			catalog[i].Status = "unloaded"
+			if strings.EqualFold(entry.Alias, switchingTo) {
+				catalog[i].Status = "loading"
+			}
+		}
+	}
+
 	return StatusSnapshot{
 		SmartProxyConfigured:   m.HasSmartProxy(),
 		SharedModel:            activeShared,
@@ -424,16 +438,9 @@ func (m *Manager) ResolveModel(query string, extraModels []CatalogModel) (Catalo
 // MapThinkingLevel returns the level to request from the agent for model,
 // applying the model's configured thinking_map overrides.
 func MapThinkingLevel(model CatalogModel, level string) string {
-	norm := thinking.Normalize(level)
-	if len(model.ThinkingMap) > 0 {
-		if mapped, ok := model.ThinkingMap[norm]; ok && strings.TrimSpace(mapped) != "" {
-			return strings.TrimSpace(mapped)
-		}
-		if len(model.ThinkingLevels) == 1 {
-			if mapped, ok := model.ThinkingMap[model.ThinkingLevels[0]]; ok && strings.TrimSpace(mapped) != "" {
-				return strings.TrimSpace(mapped)
-			}
-		}
+	norm := thinking.Nearest(thinking.Normalize(level), model.ThinkingLevels)
+	if mapped := strings.TrimSpace(model.ThinkingMap[norm]); mapped != "" {
+		return mapped
 	}
 	return norm
 }
@@ -760,6 +767,12 @@ func (m *Manager) publishSharedStatus(data map[string]any) {
 // capability served by GET /internal/agent/bootstrap for attache-models.ts.
 func (m *Manager) Bootstrap(ctx context.Context) BootstrapPayload {
 	st, _ := m.Status(ctx)
+	// smart-proxy holds requests during a switch, so the model being loaded answers them.
+	if st.Switching && st.SwitchingTo != "" {
+		if target, ok := findCatalogByAliasOrPreset(st.Catalog, st.SwitchingTo); ok {
+			st.SharedModel, st.LoadedPreset, st.SupportsImages = target.Alias, target.Preset, target.SupportsImages
+		}
+	}
 
 	sharedProvider := strings.TrimSpace(m.agentProvider)
 	sharedModelID := ""
@@ -1223,6 +1236,17 @@ func presetState(ps smartProxyStatusResponse, preset string) string {
 		return strings.ToLower(st)
 	}
 	return ""
+}
+
+func modelStatus(ps smartProxyStatusResponse, entry CatalogModel) string {
+	name := entry.Preset
+	if name == "" {
+		name = entry.ModelID
+	}
+	if st := ps.Models[name]; st != "" {
+		return st
+	}
+	return ps.Candidates[name]
 }
 
 func isPresetLoaded(ps smartProxyStatusResponse, preset string) bool {

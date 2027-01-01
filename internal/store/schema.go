@@ -168,6 +168,15 @@ CREATE TABLE IF NOT EXISTS notification_settings (
 	updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS thinking_preferences (
+	member_id TEXT NOT NULL,
+	model TEXT NOT NULL,
+	last_used TEXT NOT NULL DEFAULT '',
+	default_level TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (member_id, model)
+);
+
 CREATE TABLE IF NOT EXISTS voice_bindings (
 	ha_conversation_id TEXT PRIMARY KEY,
 	satellite_id TEXT,

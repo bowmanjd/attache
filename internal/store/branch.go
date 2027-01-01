@@ -32,6 +32,7 @@ type BranchParams struct {
 	Title         string
 	TitleSource   string
 	ThinkingLevel string
+	ThinkingModel *string
 	ModelOverride *string
 	AgentFilePath string
 	// Messages are copied with their times. Their Attachments must already have the
@@ -51,10 +52,10 @@ func (s *Store) CreateBranch(ctx context.Context, p BranchParams) (Conversation,
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO conversations (
 			id, owner, title, title_source, origin, agent_file_path, model_override,
-			thinking_level, group_reply_mode, created_at, updated_at
-		) VALUES (?, ?, ?, ?, 'web', ?, ?, ?, 'auto', ?, ?)`,
+			thinking_level, thinking_model, group_reply_mode, created_at, updated_at
+		) VALUES (?, ?, ?, ?, 'web', ?, ?, ?, ?, 'auto', ?, ?)`,
 		id, p.Owner, p.Title, p.TitleSource, nullString(p.AgentFilePath), p.ModelOverride,
-		p.ThinkingLevel, now, now,
+		p.ThinkingLevel, p.ThinkingModel, now, now,
 	); err != nil {
 		return Conversation{}, fmt.Errorf("insert conversation: %w", err)
 	}

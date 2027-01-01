@@ -88,6 +88,21 @@ func migrateThinkingLevels(ctx context.Context, db *sql.DB) error {
 	return tx.Commit()
 }
 
+// migrateThinkingModel looks for the column itself because migration 2 rebuilds the table without it.
+func migrateThinkingModel(ctx context.Context, db *sql.DB) error {
+	var exists bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'thinking_model')`).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE conversations ADD COLUMN thinking_model TEXT`); err != nil {
+			return err
+		}
+	}
+	_, err := db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, ?)`, NowRFC3339())
+	return err
+}
+
 // migrateSecureDelete makes the search indexes erase deleted text, and erases
 // text that earlier deletions left in the database file.
 func migrateSecureDelete(ctx context.Context, db *sql.DB) error {

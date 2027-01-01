@@ -241,6 +241,12 @@ export default async function (pi: ExtensionAPI) {
 				}
 
 				if (data.apply_in_agent) {
+					// The thinking levels registered for the Shared Model are those of the previous one.
+					if (data.kind === "shared" && !data.delayed) {
+						const fresh = await fetchBootstrap(signal);
+						applyBootstrapState(fresh);
+						registerProviders(fresh);
+					}
 					if (data.provider && data.model_id && ctx?.modelRegistry) {
 						const target = ctx.modelRegistry.find(data.provider, data.model_id);
 						if (target) {

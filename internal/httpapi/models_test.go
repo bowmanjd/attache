@@ -529,9 +529,9 @@ func TestModelSlashCommandAndVoiceDelayedSwitch(t *testing.T) {
 		body, wantThinking string
 		wantStatus         int
 	}{
-		{"/model high", "medium", http.StatusBadRequest},
-		{"/model fast high", "medium", http.StatusBadRequest},
-		{"/thinking high", "medium", http.StatusBadRequest},
+		{"/model high", "off", http.StatusBadRequest},
+		{"/model fast high", "off", http.StatusBadRequest},
+		{"/thinking high", "off", http.StatusBadRequest},
 		{"/thinking off", "off", http.StatusOK},
 		{"/thinking", "off", http.StatusOK},
 	} {

@@ -34,6 +34,25 @@ func Label(level string) string {
 	return strings.ToUpper(level[:1]) + level[1:]
 }
 
+// Nearest returns level if it is available, or else the closest available one.
+// It prefers less thinking, but turns thinking off only when nothing else is left.
+func Nearest(level string, available []string) string {
+	if len(available) == 0 || slices.Contains(available, level) {
+		return level
+	}
+	i := max(slices.Index(Levels, level), 0)
+	candidates := slices.Clone(Levels[:i])
+	slices.Reverse(candidates)
+	candidates = slices.DeleteFunc(candidates, func(l string) bool { return l == "off" })
+	candidates = append(candidates, Levels[i:]...)
+	for _, l := range append(candidates, "off") {
+		if slices.Contains(available, l) {
+			return l
+		}
+	}
+	return level
+}
+
 func Valid(level string) bool {
 	return slices.Contains(Levels, level)
 }

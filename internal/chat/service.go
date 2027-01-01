@@ -24,7 +24,6 @@ import (
 	"github.com/bowmanjd/attache/internal/prompts"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
-	"github.com/bowmanjd/attache/internal/thinking"
 	"github.com/bowmanjd/attache/internal/transcript"
 )
 
@@ -290,10 +289,13 @@ func (s *Service) CreateConversationWithOptions(ctx context.Context, memberID st
 		}
 	}
 
+	level, thinkingModel := s.newConversationThinking(ctx, memberID)
 	conv, err := s.store.CreateConversation(ctx, store.CreateConversationParams{
 		Owner:          owner,
 		Title:          opts.Title,
 		Origin:         origin,
+		ThinkingLevel:  level,
+		ThinkingModel:  thinkingModel,
 		GroupReplyMode: groupMode,
 		Participants:   participants,
 		AddedBy:        memberID,
@@ -1056,16 +1058,16 @@ func (s *Service) handleSlashCommand(ctx context.Context, memberID string, conv 
 	}
 }
 
-func (s *Service) describeActiveModel(ctx context.Context, conv store.Conversation) string {
-	level := thinking.Normalize(conv.ThinkingLevel)
+func (s *Service) describeActiveModel(ctx context.Context, memberID string, conv store.Conversation) string {
 	if s.models != nil {
 		if st, err := s.models.Status(ctx); err == nil {
-			s.populateConversationModelFields(&st, conv)
+			s.populateConversationModelFields(ctx, &st, memberID, conv)
+			level := st.ThinkingLevel
 			if conv.ModelOverride != nil && strings.TrimSpace(*conv.ModelOverride) != "" {
 				return fmt.Sprintf("Active model for this Conversation: %s (thinking: %s)", st.ConversationModelDisplayName, level)
 			}
-			if st.SharedModelDisplayName != "" {
-				return fmt.Sprintf("Active Shared Model: %s (thinking: %s)", st.SharedModelDisplayName, level)
+			if st.ConversationModelDisplayName != "" {
+				return fmt.Sprintf("Active Shared Model: %s (thinking: %s)", st.ConversationModelDisplayName, level)
 			}
 		}
 	}

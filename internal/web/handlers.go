@@ -100,6 +100,7 @@ type modelChoice struct {
 	ConversationID string
 	Label          string
 	Note           string
+	Status         string // "loaded", "loading", or empty.
 	Current        bool
 	Vals           string
 }
@@ -213,6 +214,7 @@ type settingsPageData struct {
 	PushError         string
 	Notify            *notifySettingsView
 	NotifyError       string
+	Thinking          *thinkingSettingsView
 }
 
 func New(opts Options) (*Server, error) {
@@ -258,6 +260,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /ui/push/subscriptions", s.handlePushSectionHTML)
 	mux.HandleFunc("POST /ui/push/subscriptions/{id}/delete", s.handleDeletePushSubscriptionUI)
 	mux.HandleFunc("POST /ui/notification-settings", s.handleSaveNotificationSettings)
+	mux.HandleFunc("POST /ui/thinking-settings", s.handleSaveThinkingSettings)
 	mux.HandleFunc("GET /ui/conversations", s.handleSidebarSearch)
 	mux.HandleFunc("POST /ui/conversations", s.handleCreateConversation)
 	mux.HandleFunc("GET /ui/conversations/{id}/dialogs/{kind}", s.handleConversationDialog)
@@ -691,6 +694,7 @@ func (s *Server) handleSettingsPage(w http.ResponseWriter, r *http.Request) {
 		PushEnabled:       s.push != nil,
 		PushSubscriptions: pushSubs,
 		Notify:            s.notifyView(r.Context(), member),
+		Thinking:          s.thinkingView(r.Context(), member),
 	})
 }
 
@@ -1768,7 +1772,7 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 					out.WriteString(s.renderModelBannerPartial(banner))
 					status, _ := m["status"].(string)
 					hasModelControls := activeConvID != "" || activeBrowserProfile == ""
-					if hasModelControls && (status == "ready" || status == "failed") {
+					if hasModelControls && (status == "loading" || status == "ready" || status == "failed") {
 						if st, err := s.chat.ModelsStateForUI(r.Context(), member, activeConvID); err == nil {
 							out.WriteString(s.renderModelControlsPartial(activeConvID, st))
 						}
@@ -2072,13 +2076,17 @@ func buildModelControls(convID string, st chat.ModelsState) modelControlsView {
 	if shown != "off" {
 		v.ThinkingLabel = thinking.Label(shown)
 	}
-	addModel := func(value, label, note string, current bool) {
+	addModel := func(value, label, note, status string, current bool) {
+		if status != "loaded" && status != "loading" {
+			status = ""
+		}
 		v.Models = append(v.Models, modelChoice{
 			ConversationID: convID,
 			Label:          label,
 			Note:           note,
+			Status:         status,
 			Current:        current,
-			Vals:           choiceVals(map[string]string{"model": value, "thinking": level}),
+			Vals:           choiceVals(map[string]string{"model": value}),
 		})
 	}
 	sharedListed := false
@@ -2086,10 +2094,10 @@ func buildModelControls(convID string, st chat.ModelsState) modelControlsView {
 		if entry.Kind == "shared" && (strings.EqualFold(entry.Alias, st.SharedModel) || (entry.Preset != "" && strings.EqualFold(entry.Preset, st.LoadedPreset))) {
 			sharedListed = true
 		}
-		addModel(entry.Alias, entry.DisplayName, entry.Source, entry.Alias == active)
+		addModel(entry.Alias, entry.DisplayName, entry.Source, entry.Status, entry.Alias == active)
 	}
 	if st.SmartProxyConfigured && st.SharedModel != "" && !sharedListed {
-		addModel("shared", st.SharedModel, "", st.SharedModel == active)
+		addModel("shared", st.SharedModel, "", "loaded", st.SharedModel == active)
 	}
 	v.ShowModelPicker = len(v.Models) > 0 || active != ""
 

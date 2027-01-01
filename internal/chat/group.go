@@ -250,6 +250,12 @@ func (s *Service) dispatchUnsentAndSend(ctx context.Context, conv store.Conversa
 		ids[i] = m.ID
 	}
 
+	sender := lastMemberSender(unsent)
+	if sender == "" {
+		sender = conv.Owner
+	}
+	s.updateThinkingForModel(ctx, sender, conv)
+
 	var promptText string
 	if isGroup || len(unsent) > 1 {
 		lines := make([]string, len(unsent))

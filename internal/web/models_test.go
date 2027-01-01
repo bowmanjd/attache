@@ -51,6 +51,7 @@ type webMockProxy struct {
 	modalities   map[string][]string
 	polls        int
 	pollsToReady int
+	agentLog     string
 }
 
 func newWebMockProxy() *webMockProxy {
@@ -199,6 +200,7 @@ func newWebModelsTestServer(t *testing.T, proxy *webMockProxy) (*httptest.Server
 		OnEvent: chatSvc.HandleAgentEvent,
 	})
 	chatSvc.SetAgentManager(mgr)
+	proxy.agentLog = filepath.Join(dir, "fake-pi.log")
 
 	api := httpapi.New(httpapi.Options{DevMember: "alice", Chat: chatSvc, Hub: hub, AgentCallbacks: mgr})
 	ui, err := web.New(web.Options{Chat: chatSvc, Hub: hub})
@@ -260,7 +262,7 @@ func TestWebModelControlsThinkingVisibilityBannerAnd409Dialogs(t *testing.T) {
 		t.Fatal("expected #model-controls inside the composer form")
 	}
 	for _, label := range []string{"Medium", "Smart-no-think", "Fast"} {
-		if !strings.Contains(composer, ">"+label+"</button>") {
+		if !strings.Contains(composer, ">"+label+"</button>") && !strings.Contains(composer, ">"+label+` <small data-variant="loaded">● Loaded</small></button>`) {
 			t.Errorf("model menu lacks %s", label)
 		}
 	}
@@ -452,7 +454,7 @@ func TestNewChatModelMenuRemembersTheChoice(t *testing.T) {
 		{"thinking switched off", "model=medium&thinking=off", []string{`aria-label="Model: Medium"`, `aria-current="true">Off</button>`, `name="thinking" value="off"`}, []string{"<small>"}},
 		{"model with thinking levels", "model=medium&thinking=high", []string{"<span>Medium</span>", "<small>High</small>", `name="model" value="medium"`, `name="thinking" value="high"`, "<h2>Thinking</h2>"}, nil},
 		{"the loaded model", "model=smart-pi", []string{"<span>Smart-no-think</span>", `name="model" value=""`}, []string{`data-variant="chosen"`}},
-		{"unknown values", "model=nope&thinking=nope", []string{"<span>Smart-no-think</span>", `name="model" value=""`, `name="thinking" value="medium"`}, nil},
+		{"unknown values", "model=nope&thinking=nope", []string{"<span>Smart-no-think</span>", `name="model" value=""`, `name="thinking" value="off"`}, nil},
 	} {
 		resp, err := http.Get(srv.URL + "/ui/new-chat/model?" + tc.query)
 		if err != nil {
