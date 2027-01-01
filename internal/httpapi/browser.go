@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,19 +18,6 @@ func (s *Server) registerBrowserRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/browser/{profile}/drive", s.handleBrowserDrive)
 	mux.HandleFunc("POST /api/v1/browser/{profile}/hand-back", s.handleBrowserHandBack)
 	mux.HandleFunc("GET /ws/browser/{profile}", s.handleBrowserWS)
-
-	s.RegisterAgentRoute(mux, "POST /internal/agent/browser/navigate", s.handleAgentBrowserNavigate)
-	s.RegisterAgentRoute(mux, "POST /internal/agent/browser/snapshot", s.handleAgentBrowserSnapshot)
-	s.RegisterAgentRoute(mux, "POST /internal/agent/browser/click", s.handleAgentBrowserClick)
-	s.RegisterAgentRoute(mux, "POST /internal/agent/browser/type", s.handleAgentBrowserType)
-	s.RegisterAgentRoute(mux, "POST /internal/agent/browser/press", s.handleAgentBrowserPress)
-	s.RegisterAgentRoute(mux, "POST /internal/agent/browser/select", s.handleAgentBrowserSelect)
-	s.RegisterAgentRoute(mux, "POST /internal/agent/browser/scroll", s.handleAgentBrowserScroll)
-	s.RegisterAgentRoute(mux, "POST /internal/agent/browser/back", s.handleAgentBrowserBack)
-	s.RegisterAgentRoute(mux, "POST /internal/agent/browser/wait", s.handleAgentBrowserWait)
-	s.RegisterAgentRoute(mux, "POST /internal/agent/browser/screenshot", s.handleAgentBrowserScreenshot)
-	s.RegisterAgentRoute(mux, "POST /internal/agent/browser/tabs", s.handleAgentBrowserTabs)
-	s.RegisterAgentRoute(mux, "POST /internal/agent/browser/request-help", s.handleAgentBrowserRequestHelp)
 }
 
 func (s *Server) requireBrowserEnabled(w http.ResponseWriter) bool {
@@ -151,232 +139,28 @@ func (s *Server) handleBrowserWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) requireAgentBrowserScope(w http.ResponseWriter, r *http.Request) (agent.CallbackScope, bool) {
-	scope, ok := AgentScopeFromContext(r.Context())
-	if !ok {
-		WriteError(w, http.StatusUnauthorized, "unauthorized", "missing agent callback scope", nil)
-		return agent.CallbackScope{}, false
+func browserHandler[Req, Res any](s *Server, call func(*browser.Service, context.Context, agent.CallbackScope, Req) (Res, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := AgentScopeFromContext(r.Context())
+		if !ok {
+			WriteError(w, http.StatusUnauthorized, "unauthorized", "missing agent callback scope", nil)
+			return
+		}
+		if !s.requireBrowserEnabled(w) {
+			return
+		}
+		var req Req
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
+			return
+		}
+		res, err := call(s.browser, r.Context(), scope, req)
+		if err != nil {
+			writeBrowserError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	}
-	if !s.requireBrowserEnabled(w) {
-		return agent.CallbackScope{}, false
-	}
-	return scope, true
-}
-
-func (s *Server) handleAgentBrowserNavigate(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.requireAgentBrowserScope(w, r)
-	if !ok {
-		return
-	}
-	var req browser.NavigateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
-		return
-	}
-	res, err := s.browser.Navigate(r.Context(), scope, req)
-	if err != nil {
-		writeBrowserError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleAgentBrowserSnapshot(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.requireAgentBrowserScope(w, r)
-	if !ok {
-		return
-	}
-	var req browser.SnapshotRequest
-	if err := decodeOptionalJSON(r, &req); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
-		return
-	}
-	res, err := s.browser.Snapshot(r.Context(), scope, req)
-	if err != nil {
-		writeBrowserError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleAgentBrowserClick(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.requireAgentBrowserScope(w, r)
-	if !ok {
-		return
-	}
-	var req browser.ClickRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
-		return
-	}
-	res, err := s.browser.Click(r.Context(), scope, req)
-	if err != nil {
-		writeBrowserError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleAgentBrowserType(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.requireAgentBrowserScope(w, r)
-	if !ok {
-		return
-	}
-	var req browser.TypeRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
-		return
-	}
-	res, err := s.browser.Type(r.Context(), scope, req)
-	if err != nil {
-		writeBrowserError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleAgentBrowserPress(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.requireAgentBrowserScope(w, r)
-	if !ok {
-		return
-	}
-	var req browser.PressRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
-		return
-	}
-	res, err := s.browser.Press(r.Context(), scope, req)
-	if err != nil {
-		writeBrowserError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleAgentBrowserSelect(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.requireAgentBrowserScope(w, r)
-	if !ok {
-		return
-	}
-	var req browser.SelectRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
-		return
-	}
-	res, err := s.browser.Select(r.Context(), scope, req)
-	if err != nil {
-		writeBrowserError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleAgentBrowserScroll(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.requireAgentBrowserScope(w, r)
-	if !ok {
-		return
-	}
-	var req browser.ScrollRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
-		return
-	}
-	res, err := s.browser.Scroll(r.Context(), scope, req)
-	if err != nil {
-		writeBrowserError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleAgentBrowserBack(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.requireAgentBrowserScope(w, r)
-	if !ok {
-		return
-	}
-	var req browser.BackRequest
-	if err := decodeOptionalJSON(r, &req); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
-		return
-	}
-	res, err := s.browser.Back(r.Context(), scope, req)
-	if err != nil {
-		writeBrowserError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleAgentBrowserWait(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.requireAgentBrowserScope(w, r)
-	if !ok {
-		return
-	}
-	var req browser.WaitRequest
-	if err := decodeOptionalJSON(r, &req); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
-		return
-	}
-	res, err := s.browser.Wait(r.Context(), scope, req)
-	if err != nil {
-		writeBrowserError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleAgentBrowserScreenshot(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.requireAgentBrowserScope(w, r)
-	if !ok {
-		return
-	}
-	var req browser.ScreenshotRequest
-	if err := decodeOptionalJSON(r, &req); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
-		return
-	}
-	res, err := s.browser.Screenshot(r.Context(), scope, req)
-	if err != nil {
-		writeBrowserError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleAgentBrowserTabs(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.requireAgentBrowserScope(w, r)
-	if !ok {
-		return
-	}
-	var req browser.TabsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
-		return
-	}
-	res, err := s.browser.Tabs(r.Context(), scope, req)
-	if err != nil {
-		writeBrowserError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleAgentBrowserRequestHelp(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.requireAgentBrowserScope(w, r)
-	if !ok {
-		return
-	}
-	var req browser.RequestHelpRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON", nil)
-		return
-	}
-	res, err := s.browser.RequestHelp(r.Context(), scope, req)
-	if err != nil {
-		writeBrowserError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
 }
 
 func decodeOptionalJSON(r *http.Request, dst any) error {
@@ -393,7 +177,6 @@ func decodeOptionalJSON(r *http.Request, dst any) error {
 func writeBrowserError(w http.ResponseWriter, err error) {
 	var drivenErr browser.InUserDrivenModeError
 	var alreadyErr browser.AlreadyDrivingError
-	var visionErr browser.VisionRequiredError
 	var waitErr browser.WaitTimeoutError
 	var camoErr *browser.CamofoxHTTPError
 
@@ -411,14 +194,9 @@ func writeBrowserError(w http.ResponseWriter, err error) {
 			"driver":              alreadyErr.Driver,
 			"driver_display_name": alreadyErr.DriverDisplayName,
 		})
-	case errors.As(err, &visionErr):
-		WriteError(w, http.StatusConflict, "model_lacks_vision", visionErr.Error(), map[string]any{
-			"active_display_name": visionErr.ActiveDisplayName,
-			"vision_models":       visionErr.VisionModels,
-		})
 	case errors.As(err, &waitErr):
 		WriteError(w, http.StatusRequestTimeout, "browser_wait_timeout", waitErr.Error(), map[string]any{
-			"selector": waitErr.Selector,
+			"text": waitErr.Text,
 		})
 	case errors.Is(err, browser.ErrProfileNotFound):
 		WriteError(w, http.StatusNotFound, "not_found", err.Error(), nil)

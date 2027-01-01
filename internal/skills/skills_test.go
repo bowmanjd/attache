@@ -17,6 +17,15 @@ func TestMaterializeReplacesOldSkills(t *testing.T) {
 	if err := skills.Materialize(dir); err != nil {
 		t.Fatal(err)
 	}
+	if err := skills.Materialize(dir, "browser"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "browser")); !os.IsNotExist(err) {
+		t.Fatalf("the unusable skill is still there: %v", err)
+	}
+	if err := skills.Materialize(dir); err != nil {
+		t.Fatal(err)
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) == 0 {
 		t.Fatalf("skills = %v, %v", entries, err)

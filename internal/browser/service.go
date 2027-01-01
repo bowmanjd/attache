@@ -16,17 +16,17 @@ import (
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
-	"github.com/bowmanjd/attache/internal/models"
 	"github.com/bowmanjd/attache/internal/prompts"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/voice"
 )
 
 const (
-	defaultSelectorPollInterval = 200 * time.Millisecond
-	tabWatchInterval            = 5 * time.Second
-	memberTabGroup              = "attache-member"
-	maxWaitDuration             = 30 * time.Second
+	defaultTextPollInterval = 200 * time.Millisecond
+	tabWatchInterval        = 5 * time.Second
+	memberTabGroup          = "attache-member"
+	maxWaitDuration         = 30 * time.Second
+	scriptOrigin            = "script"
 )
 
 var (
@@ -34,7 +34,7 @@ var (
 	ErrVNCUnavailable  = errors.New("browser VNC display is unavailable")
 	ErrInvalidInput    = errors.New("invalid browser input")
 	ErrForbidden       = errors.New("forbidden")
-	ErrNoActiveTab     = errors.New("no open tab for this conversation; call browser_navigate first")
+	ErrNoActiveTab     = errors.New("no page is open; open one first")
 	ErrTabNotInGroup   = errors.New("tab does not belong to this conversation")
 )
 
@@ -53,7 +53,7 @@ func (e InUserDrivenModeError) Error() string {
 	if name == "" {
 		name = "A Member"
 	}
-	return fmt.Sprintf("%s is driving the browser right now. Wait until they hand back before using browser tools.", name)
+	return fmt.Sprintf("%s is driving the browser right now. Wait until they hand it back before using the browser.", name)
 }
 
 type AlreadyDrivingError struct {
@@ -70,24 +70,12 @@ func (e AlreadyDrivingError) Error() string {
 	return fmt.Sprintf("%s is already driving this browser.", name)
 }
 
-type VisionRequiredError struct {
-	ActiveDisplayName string
-	VisionModels      []models.CatalogModel
-}
-
-func (e VisionRequiredError) Error() string {
-	if e.ActiveDisplayName != "" {
-		return fmt.Sprintf("The active model (%s) cannot read images, so browser_screenshot is unavailable. Use browser_snapshot instead, or ask the user to switch to a vision-capable model.", e.ActiveDisplayName)
-	}
-	return "The active model cannot read images, so browser_screenshot is unavailable. Use browser_snapshot instead, or ask the user to switch to a vision-capable model."
-}
-
 type WaitTimeoutError struct {
-	Selector string
+	Text string
 }
 
 func (e WaitTimeoutError) Error() string {
-	return fmt.Sprintf("timed out waiting for %q to appear on the page", e.Selector)
+	return fmt.Sprintf("timed out waiting for %q to appear on the page", e.Text)
 }
 
 type Options struct {
@@ -101,7 +89,7 @@ type Options struct {
 	HTTPClient            *http.Client
 	DriveDisconnectExpiry time.Duration
 	KeepAliveInterval     time.Duration
-	SelectorPollInterval  time.Duration
+	TextPollInterval      time.Duration
 }
 
 type ProfileStatus struct {
@@ -141,19 +129,13 @@ type NavigateResult struct {
 }
 
 type SnapshotRequest struct {
-	TabID  string `json:"tab_id,omitempty"`
-	Offset int    `json:"offset,omitempty"`
+	TabID string `json:"tab_id,omitempty"`
 }
 
 type SnapshotResult struct {
-	TabID      string `json:"tab_id"`
-	URL        string `json:"url"`
-	Snapshot   string `json:"snapshot"`
-	RefsCount  int    `json:"refs_count"`
-	Truncated  bool   `json:"truncated"`
-	TotalChars int    `json:"total_chars"`
-	HasMore    bool   `json:"has_more"`
-	NextOffset int    `json:"next_offset"`
+	TabID    string `json:"tab_id"`
+	URL      string `json:"url"`
+	Snapshot string `json:"snapshot"`
 }
 
 type ClickRequest struct {
@@ -198,9 +180,9 @@ type BackResult struct {
 }
 
 type WaitRequest struct {
-	Selector string `json:"selector,omitempty"`
-	MS       int    `json:"ms,omitempty"`
-	TabID    string `json:"tab_id,omitempty"`
+	Text  string `json:"text,omitempty"`
+	MS    int    `json:"ms,omitempty"`
+	TabID string `json:"tab_id,omitempty"`
 }
 
 type WaitResult struct {
@@ -220,6 +202,8 @@ type ScreenshotResult struct {
 	MimeType  string `json:"mime_type"`
 	Data      string `json:"data"`
 	SizeBytes int    `json:"size_bytes"`
+	// Warning says that the Conversation's model cannot look at the image.
+	Warning string `json:"warning,omitempty"`
 }
 
 type TabsRequest struct {
@@ -279,7 +263,7 @@ type Service struct {
 	client                *camofoxClient
 	driveDisconnectExpiry time.Duration
 	keepAliveInterval     time.Duration
-	selectorPollInterval  time.Duration
+	textPollInterval      time.Duration
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
@@ -336,9 +320,9 @@ func NewService(opts Options) *Service {
 		keepAlive = config.DefaultBrowserKeepAlive
 	}
 
-	pollInterval := opts.SelectorPollInterval
+	pollInterval := opts.TextPollInterval
 	if pollInterval <= 0 {
-		pollInterval = defaultSelectorPollInterval
+		pollInterval = defaultTextPollInterval
 	}
 
 	states := make(map[string]*profileState, len(profiles))
@@ -361,7 +345,7 @@ func NewService(opts Options) *Service {
 		client:                newCamofoxClient(opts.HTTPClient),
 		driveDisconnectExpiry: driveExpiry,
 		keepAliveInterval:     keepAlive,
-		selectorPollInterval:  pollInterval,
+		textPollInterval:      pollInterval,
 		bgCtx:                 bgCtx,
 		bgCancel:              bgCancel,
 		profiles:              profiles,
@@ -516,7 +500,7 @@ func (s *Service) activeTabForConversation(convID string) string {
 	return s.convTabs[convID]
 }
 
-// --- Agent Browser Tools (/internal/agent/browser/*) ---
+// --- Shell command: attache browser ---
 
 func (s *Service) Navigate(ctx context.Context, scope agent.CallbackScope, req NavigateRequest) (NavigateResult, error) {
 	_, profCfg, err := s.lookupProfileForAgent(scope)
@@ -582,20 +566,11 @@ func (s *Service) Snapshot(ctx context.Context, scope agent.CallbackScope, req S
 	if err != nil {
 		return SnapshotResult{}, err
 	}
-	snap, err := s.client.Snapshot(ctx, profCfg, tabID, req.Offset)
+	snap, err := s.client.FullSnapshot(ctx, profCfg, tabID)
 	if err != nil {
 		return SnapshotResult{}, err
 	}
-	return SnapshotResult{
-		TabID:      tabID,
-		URL:        snap.URL,
-		Snapshot:   snap.Snapshot,
-		RefsCount:  snap.RefsCount,
-		Truncated:  snap.Truncated,
-		TotalChars: snap.TotalChars,
-		HasMore:    snap.HasMore,
-		NextOffset: snap.NextOffset,
-	}, nil
+	return SnapshotResult{TabID: tabID, URL: snap.URL, Snapshot: snap.Snapshot}, nil
 }
 
 func (s *Service) Click(ctx context.Context, scope agent.CallbackScope, req ClickRequest) (map[string]any, error) {
@@ -722,8 +697,8 @@ func (s *Service) Wait(ctx context.Context, scope agent.CallbackScope, req WaitR
 		return WaitResult{}, err
 	}
 
-	selector := strings.TrimSpace(req.Selector)
-	if selector == "" {
+	text := strings.ToLower(strings.TrimSpace(req.Text))
+	if text == "" {
 		waitDur := time.Duration(req.MS) * time.Millisecond
 		if waitDur > maxWaitDuration {
 			waitDur = maxWaitDuration
@@ -748,46 +723,28 @@ func (s *Service) Wait(ctx context.Context, scope agent.CallbackScope, req WaitR
 		return WaitResult{OK: true, TabID: tabID, Ready: resp.Ready}, nil
 	}
 
-	// Camofox v1.19.0 /tabs/:tabId/wait ignores selector, so poll via evaluate (if enabled) or snapshot.
 	timeout := time.Duration(req.MS) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	if timeout > maxWaitDuration {
-		timeout = maxWaitDuration
-	}
-	deadline := time.Now().Add(timeout)
-	evalSupported := true
-	lowerSel := strings.ToLower(selector)
+	deadline := time.Now().Add(min(timeout, maxWaitDuration))
 
 	for {
 		if _, _, err := s.lookupProfileForAgent(scope); err != nil {
 			return WaitResult{}, err
 		}
-		if evalSupported {
-			matched, supported, err := s.client.EvaluateSelector(ctx, profCfg, tabID, selector)
-			if err != nil {
-				return WaitResult{}, err
-			}
-			evalSupported = supported
-			if supported && matched {
-				return WaitResult{OK: true, TabID: tabID, Ready: true, Matched: true}, nil
-			}
+		snap, err := s.client.FullSnapshot(ctx, profCfg, tabID)
+		if err != nil {
+			return WaitResult{}, err
 		}
-		if !evalSupported {
-			snap, err := s.client.Snapshot(ctx, profCfg, tabID, 0)
-			if err != nil {
-				return WaitResult{}, err
-			}
-			if strings.Contains(strings.ToLower(snap.Snapshot), lowerSel) {
-				return WaitResult{OK: true, TabID: tabID, Ready: true, Matched: true}, nil
-			}
+		if strings.Contains(strings.ToLower(snap.Snapshot), text) {
+			return WaitResult{OK: true, TabID: tabID, Ready: true, Matched: true}, nil
 		}
 
 		if time.Now().After(deadline) {
-			return WaitResult{}, WaitTimeoutError{Selector: selector}
+			return WaitResult{}, WaitTimeoutError{Text: strings.TrimSpace(req.Text)}
 		}
-		sleepDur := s.selectorPollInterval
+		sleepDur := s.textPollInterval
 		if rem := time.Until(deadline); rem < sleepDur {
 			sleepDur = rem
 		}
@@ -807,20 +764,6 @@ func (s *Service) Screenshot(ctx context.Context, scope agent.CallbackScope, req
 		return ScreenshotResult{}, err
 	}
 
-	// Gate vision capability before hitting Camofox /screenshot.
-	if s.chat != nil {
-		supportsImages, activeDisplay, visionModels, err := s.chat.ActiveModelVisionStatus(ctx, scope.ConversationID)
-		if err != nil {
-			return ScreenshotResult{}, err
-		}
-		if !supportsImages {
-			return ScreenshotResult{}, VisionRequiredError{
-				ActiveDisplayName: activeDisplay,
-				VisionModels:      visionModels,
-			}
-		}
-	}
-
 	tabID, err := s.resolveTabID(ctx, profCfg, scope.ConversationID, req.TabID)
 	if err != nil {
 		return ScreenshotResult{}, err
@@ -829,12 +772,22 @@ func (s *Service) Screenshot(ctx context.Context, scope agent.CallbackScope, req
 	if err != nil {
 		return ScreenshotResult{}, err
 	}
-	return ScreenshotResult{
+	res := ScreenshotResult{
 		TabID:     tabID,
 		MimeType:  mimeType,
 		Data:      base64.StdEncoding.EncodeToString(rawPNG),
 		SizeBytes: len(rawPNG),
-	}, nil
+	}
+	if s.chat != nil && scope.Origin != scriptOrigin {
+		canSee, model, err := s.chat.ActiveModelVisionStatus(ctx, scope.ConversationID)
+		if err != nil {
+			return ScreenshotResult{}, err
+		}
+		if !canSee {
+			res.Warning = fmt.Sprintf("The current model (%s) cannot look at images. Use a snapshot instead, or ask the person to switch to a model that can.", model)
+		}
+	}
+	return res, nil
 }
 
 func (s *Service) Tabs(ctx context.Context, scope agent.CallbackScope, req TabsRequest) (TabsResult, error) {
@@ -921,8 +874,11 @@ func (s *Service) listConversationTabs(ctx context.Context, profCfg config.Brows
 	return out, nil
 }
 
-// RequestHelp handles POST /internal/agent/browser/request-help (request_user_driven_browsing).
+// RequestHelp asks the people in the Conversation to take over the browser.
 func (s *Service) RequestHelp(ctx context.Context, scope agent.CallbackScope, req RequestHelpRequest) (RequestHelpResult, error) {
+	if scope.Origin == scriptOrigin {
+		return RequestHelpResult{}, fmt.Errorf("%w: a scheduled script has no conversation to ask for help in; notify the person instead", ErrInvalidInput)
+	}
 	profName, profCfg, err := s.lookupProfileForAgent(scope)
 	if err != nil {
 		return RequestHelpResult{}, err

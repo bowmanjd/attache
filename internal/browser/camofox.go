@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/bowmanjd/attache/internal/config"
 )
@@ -22,6 +23,7 @@ const (
 	maxCamofoxImageBytes   = 25 * 1024 * 1024
 	maxColdStartRetries    = 3
 	maxColdStartRetryDelay = 5 * time.Second
+	snapshotTailChars      = 5000 // SNAPSHOT_TAIL_CHARS in Camofox
 )
 
 type CamofoxHTTPError struct {
@@ -249,6 +251,31 @@ func (c *camofoxClient) Snapshot(ctx context.Context, prof config.BrowserProfile
 	return out, nil
 }
 
+// FullSnapshot joins the parts that Camofox splits a long snapshot into. Every
+// part of a long snapshot also ends with a line break and the end of the page.
+// Offsets count UTF-16 units, as JavaScript does.
+func (c *camofoxClient) FullSnapshot(ctx context.Context, prof config.BrowserProfileConfig, tabID string) (camofoxSnapshotResp, error) {
+	first, err := c.Snapshot(ctx, prof, tabID, 0)
+	if err != nil || !first.Truncated {
+		return first, err
+	}
+	var whole []uint16
+	part := first
+	for part.HasMore && part.NextOffset > len(whole) {
+		units := utf16.Encode([]rune(part.Snapshot))
+		whole = append(whole, units[:min(part.NextOffset-len(whole), len(units))]...)
+		if part, err = c.Snapshot(ctx, prof, tabID, len(whole)); err != nil {
+			return camofoxSnapshotResp{}, err
+		}
+	}
+	units := utf16.Encode([]rune(part.Snapshot))
+	tail := units[max(len(units)-snapshotTailChars, 0):]
+	whole = append(whole, units[:max(len(units)-len(tail)-1, 0)]...)
+	whole = append(whole[:min(len(whole), max(part.TotalChars-len(tail), 0))], tail...)
+	first.Snapshot = string(utf16.Decode(whole))
+	return first, nil
+}
+
 func (c *camofoxClient) Click(ctx context.Context, prof config.BrowserProfileConfig, tabID, ref string, doubleClick bool) error {
 	body := map[string]any{
 		"userId": prof.UserID,
@@ -332,35 +359,6 @@ func (c *camofoxClient) WaitPageReady(ctx context.Context, prof config.BrowserPr
 		return camofoxWaitResp{}, err
 	}
 	return out, nil
-}
-
-// EvaluateSelector probes whether a CSS selector matches in the active tab via
-// /tabs/:tabId/evaluate. Returns supported=false when evaluate is disabled upstream.
-func (c *camofoxClient) EvaluateSelector(ctx context.Context, prof config.BrowserProfileConfig, tabID, selector string) (matched bool, supported bool, err error) {
-	selJSON, _ := json.Marshal(selector)
-	body := map[string]any{
-		"userId":     prof.UserID,
-		"expression": fmt.Sprintf("Boolean(document.querySelector(%s))", string(selJSON)),
-	}
-	var raw map[string]any
-	err = c.doJSON(ctx, prof, http.MethodPost, "/tabs/"+url.PathEscape(tabID)+"/evaluate", body, &raw)
-	if err != nil {
-		var httpErr *CamofoxHTTPError
-		if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusNotFound ||
-			httpErr.StatusCode == http.StatusForbidden ||
-			httpErr.StatusCode == http.StatusMethodNotAllowed ||
-			httpErr.StatusCode == http.StatusNotImplemented) {
-			return false, false, nil
-		}
-		return false, true, err
-	}
-	if b, ok := raw["result"].(bool); ok {
-		return b, true, nil
-	}
-	if b, ok := raw["value"].(bool); ok {
-		return b, true, nil
-	}
-	return false, true, nil
 }
 
 // Screenshot fetches raw image/png bytes directly from Camofox v1.19.0 /tabs/:tabId/screenshot.

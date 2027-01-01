@@ -1405,7 +1405,8 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 
 	case agent.EventAnswerStatus:
 		s.markTurnStart(conv.ID)
-		status := progress.Parse(s.prompts.Render("progress-phrases", nil)).Status(evt.ToolName, evt.StatusText)
+		activity := progress.Activity(evt.ToolName, evt.ToolCommand)
+		status := progress.Parse(s.prompts.Render("progress-phrases", nil)).Status(activity, evt.StatusText)
 		s.streamMu.Lock()
 		act := s.activityLocked(conv.ID)
 		act.step++
@@ -1415,7 +1416,7 @@ func (s *Service) HandleAgentEvent(evt agent.Event) {
 		}
 		s.streamStatus[conv.ID] = status
 		s.streamMu.Unlock()
-		s.publishConvEvent(ctx, events.TypeAnswerStatus, conv.ID, conv.Participants, map[string]any{"status": status, "tool": evt.ToolName})
+		s.publishConvEvent(ctx, events.TypeAnswerStatus, conv.ID, conv.Participants, map[string]any{"status": status, "tool": activity})
 
 	case agent.EventThinkingDelta:
 		s.noteThinking(conv.ID, evt.Delta)

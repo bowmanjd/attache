@@ -14,7 +14,6 @@ var embeddedFS embed.FS
 // Options selects which optional embedded shared extensions are materialized and enabled.
 type Options struct {
 	WebSearchEnabled bool
-	BrowserEnabled   bool
 }
 
 // Materialize writes enabled embedded TypeScript extensions into dir and returns
@@ -28,9 +27,6 @@ func Materialize(dir string, opts Options) ([]string, error) {
 	names := []string{"attache-secret-guard.ts", "attache-models.ts"}
 	if opts.WebSearchEnabled {
 		names = append(names, "attache-web-search.ts")
-	}
-	if opts.BrowserEnabled {
-		names = append(names, "attache-browser.ts")
 	}
 
 	paths := make([]string, 0, len(names))

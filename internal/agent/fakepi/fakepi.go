@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bowmanjd/attache/internal/localsocket"
 )
 
 const EnvHelperMode = "ATTACHE_FAKE_PI_HELPER"
@@ -618,18 +620,11 @@ func (s *fakeState) runTurn(prompt string) {
 		if reason == "" {
 			reason = "Please sign in"
 		}
-		internalURL := strings.TrimRight(os.Getenv("ATTACHE_INTERNAL_URL"), "/")
-		token := strings.TrimSpace(os.Getenv("ATTACHE_AGENT_TOKEN"))
-		if internalURL != "" && token != "" {
+		if socket := os.Getenv(localsocket.ConversationEnv); socket != "" {
 			payload, _ := json.Marshal(map[string]any{"reason": reason})
-			req, err := http.NewRequest(http.MethodPost, internalURL+"/internal/agent/browser/request-help", bytes.NewReader(payload))
-			if err == nil {
-				req.Header.Set("Authorization", "Bearer "+token)
-				req.Header.Set("Content-Type", "application/json")
-				if resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req); err == nil {
-					_, _ = io.Copy(io.Discard, resp.Body)
-					_ = resp.Body.Close()
-				}
+			if resp, err := localsocket.Client(socket, 0).Post("http://attache/browser/ask-person", "application/json", bytes.NewReader(payload)); err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
 			}
 		}
 		reply := "I posted a browser help request: " + reason

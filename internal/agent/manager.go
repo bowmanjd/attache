@@ -71,6 +71,7 @@ type Event struct {
 	Delta                string
 	StatusText           string
 	ToolName             string // set on EventAnswerStatus when a tool starts, and on EventToolFinished
+	ToolCommand          string // set on EventAnswerStatus when the tool is a shell command
 	ToolOutput           string // set on EventToolFinished, which is not sent for failed tools
 	FinalText            string
 	ErrorMessage         string
@@ -1248,6 +1249,9 @@ func (a *actor) handleRecord(raw []byte) {
 		var te struct {
 			ToolCallID string `json:"toolCallId"`
 			ToolName   string `json:"toolName"`
+			Args       struct {
+				Command any `json:"command"`
+			} `json:"args"`
 		}
 		if err := json.Unmarshal(raw, &te); err != nil {
 			return
@@ -1265,11 +1269,13 @@ func (a *actor) handleRecord(raw []byte) {
 		if te.ToolName != "" {
 			status = fmt.Sprintf("Using %s...", te.ToolName)
 		}
+		command, _ := te.Args.Command.(string)
 		a.mgr.emit(Event{
 			ConversationID: a.conversationID,
 			Kind:           EventAnswerStatus,
 			StatusText:     status,
 			ToolName:       te.ToolName,
+			ToolCommand:    command,
 		})
 
 	case "tool_execution_end":

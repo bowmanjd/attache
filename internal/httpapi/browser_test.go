@@ -28,7 +28,9 @@ import (
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
 	"github.com/bowmanjd/attache/internal/httpapi"
+	"github.com/bowmanjd/attache/internal/localsocket"
 	"github.com/bowmanjd/attache/internal/push"
+	"github.com/bowmanjd/attache/internal/research"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/voice"
 )
@@ -401,6 +403,7 @@ func writeMockJSON(w http.ResponseWriter, status int, v any) {
 }
 
 type browserTestEnv struct {
+	scripts       http.Handler
 	server        *httptest.Server
 	auth          *auth.Service
 	store         *store.Store
@@ -646,7 +649,7 @@ func newBrowserTestEnv(t *testing.T, opts browserTestOpts) *browserTestEnv {
 		Announcer:             announcer,
 		DriveDisconnectExpiry: driveExpiry,
 		KeepAliveInterval:     keepAlive,
-		SelectorPollInterval:  15 * time.Millisecond,
+		TextPollInterval:      15 * time.Millisecond,
 	})
 
 	exe, err := os.Executable()
@@ -660,9 +663,17 @@ func newBrowserTestEnv(t *testing.T, opts browserTestOpts) *browserTestEnv {
 	srv.Start()
 	env.server = srv
 
+	// Socket paths have a short length limit, which t.TempDir can exceed.
+	socketsDir, err := os.MkdirTemp("", "browser")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(socketsDir) })
+
 	env.agent = agent.NewManager(agent.ManagerConfig{
 		Binary:        exe,
 		SessionsDir:   cfg.SessionsDir(),
+		SocketsDir:    socketsDir,
 		InternalURL:   srv.URL,
 		IdleTimeout:   5 * time.Minute,
 		ShutdownGrace: 500 * time.Millisecond,
@@ -674,7 +685,11 @@ func newBrowserTestEnv(t *testing.T, opts browserTestOpts) *browserTestEnv {
 	})
 	env.chat.SetAgentManager(env.agent)
 
+	researchSvc := research.New(research.Options{Config: cfg, Roster: roster, Store: st, Chat: env.chat})
+	t.Cleanup(researchSvc.Close)
+
 	api := httpapi.New(httpapi.Options{
+		Research:       researchSvc,
 		Auth:           authSvc,
 		Chat:           env.chat,
 		Hub:            env.hub,
@@ -683,6 +698,8 @@ func newBrowserTestEnv(t *testing.T, opts browserTestOpts) *browserTestEnv {
 		Browser:        env.browser,
 		AgentCallbacks: env.agent,
 	})
+	env.agent.SetCommandHandler(api.ServeAgentCommand)
+	env.scripts = api.ScriptCommands()
 	api.Register(mux)
 	srv.Config.Handler = api.Wrap(mux)
 
@@ -739,7 +756,26 @@ func (e *browserTestEnv) doJSON(t *testing.T, method, path, bearer string, body 
 	return resp.StatusCode, out
 }
 
-func (e *browserTestEnv) startConvAndGetAgentToken(t *testing.T, ownerSecret, prompt string) (string, string) {
+// browse sends a browser command as the agent's shell does.
+func (e *browserTestEnv) browse(t *testing.T, action, socket string, body any) (int, map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := localsocket.Client(socket, 0).Post("http://attache/browser/"+action, "application/json", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("browser %s: %v", action, err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("browser %s: %v", action, err)
+	}
+	return resp.StatusCode, out
+}
+
+func (e *browserTestEnv) startConvAndGetSocket(t *testing.T, ownerSecret, prompt string) (string, string) {
 	t.Helper()
 	status, conv := e.doJSON(t, http.MethodPost, "/api/v1/conversations", ownerSecret, map[string]any{
 		"title": "Browser Session",
@@ -758,19 +794,19 @@ func (e *browserTestEnv) startConvAndGetAgentToken(t *testing.T, ownerSecret, pr
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if tok, ok := e.agent.ActiveTokenForTest(convID); ok && tok != "" {
-			return convID, tok
+		if socket, ok := e.agent.SocketForTest(convID); ok && socket != "" {
+			return convID, socket
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for active agent token for %s", convID)
+	t.Fatalf("timed out waiting for the agent process of %s", convID)
 	return "", ""
 }
 
-func TestBrowserAgentProxyAllToolsTabIsolationAndVisionGate(t *testing.T) {
+func TestBrowserCommandsAndTabIsolation(t *testing.T) {
 	env := newBrowserTestEnv(t, browserTestOpts{})
 
-	convID, agentTok := env.startConvAndGetAgentToken(t, env.aliceSecret, "Start browser test")
+	convID, socket1 := env.startConvAndGetSocket(t, env.aliceSecret, "Start browser test")
 
 	// Verify CAMOFOX_ACCESS_KEY was stripped from the spawned pi child process environment.
 	deadline := time.Now().Add(2 * time.Second)
@@ -784,8 +820,8 @@ func TestBrowserAgentProxyAllToolsTabIsolationAndVisionGate(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 
-	// 1. browser_navigate auto-creates a tab with sessionKey = conversation_id.
-	status, nav := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", agentTok, map[string]any{
+	// 1. open auto-creates a tab with sessionKey = conversation_id.
+	status, nav := env.browse(t, "open", socket1, map[string]any{
 		"url": "https://example.test/start",
 	})
 	if status != http.StatusOK {
@@ -807,31 +843,31 @@ func TestBrowserAgentProxyAllToolsTabIsolationAndVisionGate(t *testing.T) {
 	}
 	env.aliceCamofox.mu.Unlock()
 
-	// 2. browser_snapshot defaults to the Conversation's active tab.
-	status, snap := env.doJSON(t, http.MethodPost, "/internal/agent/browser/snapshot", agentTok, map[string]any{})
+	// 2. snapshot defaults to the Conversation's active tab.
+	status, snap := env.browse(t, "snapshot", socket1, map[string]any{})
 	if status != http.StatusOK || !strings.Contains(fmt.Sprint(snap["snapshot"]), "https://example.test/start") {
 		t.Fatalf("snapshot status = %d, body = %v", status, snap)
 	}
 
-	// 3. browser_click, browser_type, browser_press, browser_scroll, browser_back.
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/click", agentTok, map[string]any{"ref": "e3"}); st != http.StatusOK {
+	// 3. click, type, press, scroll, back.
+	if st, body := env.browse(t, "click", socket1, map[string]any{"ref": "e3"}); st != http.StatusOK {
 		t.Fatalf("click status = %d, body = %v", st, body)
 	}
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/type", agentTok, map[string]any{"ref": "e2", "text": "hello"}); st != http.StatusOK {
+	if st, body := env.browse(t, "type", socket1, map[string]any{"ref": "e2", "text": "hello"}); st != http.StatusOK {
 		t.Fatalf("type status = %d, body = %v", st, body)
 	}
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/press", agentTok, map[string]any{"key": "Enter"}); st != http.StatusOK {
+	if st, body := env.browse(t, "press", socket1, map[string]any{"key": "Enter"}); st != http.StatusOK {
 		t.Fatalf("press status = %d, body = %v", st, body)
 	}
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/scroll", agentTok, map[string]any{"direction": "down", "amount": 300}); st != http.StatusOK {
+	if st, body := env.browse(t, "scroll", socket1, map[string]any{"direction": "down", "amount": 300}); st != http.StatusOK {
 		t.Fatalf("scroll status = %d, body = %v", st, body)
 	}
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/back", agentTok, map[string]any{}); st != http.StatusOK || body["url"] != "https://example.test/previous" {
+	if st, body := env.browse(t, "back", socket1, map[string]any{}); st != http.StatusOK || body["url"] != "https://example.test/previous" {
 		t.Fatalf("back status = %d, body = %v", st, body)
 	}
 
-	// 4. browser_select maps "value" -> Camofox "option".
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/select", agentTok, map[string]any{"ref": "e4", "value": "monthly"}); st != http.StatusOK {
+	// 4. select maps "value" -> Camofox "option".
+	if st, body := env.browse(t, "select", socket1, map[string]any{"ref": "e4", "value": "monthly"}); st != http.StatusOK {
 		t.Fatalf("select status = %d, body = %v", st, body)
 	}
 	env.aliceCamofox.mu.Lock()
@@ -840,20 +876,20 @@ func TestBrowserAgentProxyAllToolsTabIsolationAndVisionGate(t *testing.T) {
 	}
 	env.aliceCamofox.mu.Unlock()
 
-	// 5. browser_wait with ms and with selector (polling snapshot when evaluate is disabled).
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/wait", agentTok, map[string]any{"ms": 20}); st != http.StatusOK {
+	// 5. wait for the page, and for a text on it.
+	if st, body := env.browse(t, "wait", socket1, map[string]any{"ms": 20}); st != http.StatusOK {
 		t.Fatalf("wait ms status = %d, body = %v", st, body)
 	}
 	env.aliceCamofox.mu.Lock()
 	env.aliceCamofox.snapshotPollsUntilMatch = 2
 	env.aliceCamofox.snapshotMatchText = "Dashboard Ready"
 	env.aliceCamofox.mu.Unlock()
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/wait", agentTok, map[string]any{"selector": "Dashboard Ready", "ms": 1000}); st != http.StatusOK || body["ready"] != true {
+	if st, body := env.browse(t, "wait", socket1, map[string]any{"text": "Dashboard Ready", "ms": 1000}); st != http.StatusOK || body["ready"] != true {
 		t.Fatalf("wait selector status = %d, body = %v", st, body)
 	}
 
-	// 6. browser_screenshot on vision-capable active model reads raw image/png bytes and returns base64.
-	st, shot := env.doJSON(t, http.MethodPost, "/internal/agent/browser/screenshot", agentTok, map[string]any{})
+	// 6. screenshot on vision-capable active model reads raw image/png bytes and returns base64.
+	st, shot := env.browse(t, "screenshot", socket1, map[string]any{})
 	if st != http.StatusOK {
 		t.Fatalf("screenshot (vision model) status = %d, body = %v", st, shot)
 	}
@@ -865,40 +901,25 @@ func TestBrowserAgentProxyAllToolsTabIsolationAndVisionGate(t *testing.T) {
 		t.Fatalf("screenshot mime_type = %v, want image/png", shot["mime_type"])
 	}
 
-	// 7. Switch Conversation to text-only model ("fast"): browser_screenshot MUST return 409 model_lacks_vision
-	// with actionable instructions WITHOUT hitting Camofox /screenshot.
+	if shot["warning"] != nil {
+		t.Fatalf("warning for a model that reads images: %v", shot["warning"])
+	}
+
+	// 7. With a text-only model the picture is still saved, with a warning.
 	swStatus, swBody := env.doJSON(t, http.MethodPut, "/api/v1/conversations/"+convID+"/model", env.aliceSecret, map[string]any{
 		"model": "fast",
 	})
 	if swStatus != http.StatusOK {
 		t.Fatalf("switch model to fast status = %d, body = %v", swStatus, swBody)
 	}
-	env.aliceCamofox.mu.Lock()
-	beforeShotCalls := env.aliceCamofox.screenshotCalls
-	env.aliceCamofox.mu.Unlock()
-
-	st, shotErr := env.doJSON(t, http.MethodPost, "/internal/agent/browser/screenshot", agentTok, map[string]any{})
-	if st != http.StatusConflict {
-		t.Fatalf("screenshot (text-only model) status = %d, want 409 (body=%v)", st, shotErr)
-	}
-	errMap, _ := shotErr["error"].(map[string]any)
-	if errMap["code"] != "model_lacks_vision" {
-		t.Fatalf("error.code = %v, want model_lacks_vision", errMap["code"])
-	}
-	errMsg := fmt.Sprint(errMap["message"])
-	if !strings.Contains(errMsg, "browser_snapshot") {
-		t.Fatalf("expected actionable error mentioning browser_snapshot, got %q", errMsg)
-	}
-	env.aliceCamofox.mu.Lock()
-	afterShotCalls := env.aliceCamofox.screenshotCalls
-	env.aliceCamofox.mu.Unlock()
-	if afterShotCalls != beforeShotCalls {
-		t.Fatalf("expected Camofox /screenshot not to be called for text-only model (calls %d -> %d)", beforeShotCalls, afterShotCalls)
+	st, shot = env.browse(t, "screenshot", socket1, map[string]any{})
+	if st != http.StatusOK || shot["data"] == "" || !strings.Contains(fmt.Sprint(shot["warning"]), "Fast Text-Only") {
+		t.Fatalf("screenshot (text-only model) status = %d, warning = %v", st, shot["warning"])
 	}
 
-	// 8. browser_tabs list/open/activate/close scoped strictly to Conversation's tab group.
-	conv2ID, agentTok2 := env.startConvAndGetAgentToken(t, env.aliceSecret, "Second conversation")
-	st, nav2 := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", agentTok2, map[string]any{
+	// 8. tabs list/open/activate/close scoped strictly to Conversation's tab group.
+	conv2ID, socket2 := env.startConvAndGetSocket(t, env.aliceSecret, "Second conversation")
+	st, nav2 := env.browse(t, "open", socket2, map[string]any{
 		"url": "https://other.test/page",
 	})
 	if st != http.StatusOK {
@@ -907,7 +928,7 @@ func TestBrowserAgentProxyAllToolsTabIsolationAndVisionGate(t *testing.T) {
 	conv2Tab := nav2["tab_id"].(string)
 
 	// Open a second tab in conv1.
-	st, opened := env.doJSON(t, http.MethodPost, "/internal/agent/browser/tabs", agentTok, map[string]any{
+	st, opened := env.browse(t, "tabs", socket1, map[string]any{
 		"action": "open",
 		"url":    "https://example.test/second",
 	})
@@ -917,7 +938,7 @@ func TestBrowserAgentProxyAllToolsTabIsolationAndVisionGate(t *testing.T) {
 	tab2 := opened["tab_id"].(string)
 
 	// Listing tabs in conv1 returns only conv1's 2 tabs, never conv2's tab.
-	st, listed := env.doJSON(t, http.MethodPost, "/internal/agent/browser/tabs", agentTok, map[string]any{
+	st, listed := env.browse(t, "tabs", socket1, map[string]any{
 		"action": "list",
 	})
 	if st != http.StatusOK {
@@ -935,7 +956,7 @@ func TestBrowserAgentProxyAllToolsTabIsolationAndVisionGate(t *testing.T) {
 	}
 
 	// conv1 cannot activate or close conv2's tab.
-	st, _ = env.doJSON(t, http.MethodPost, "/internal/agent/browser/tabs", agentTok, map[string]any{
+	st, _ = env.browse(t, "tabs", socket1, map[string]any{
 		"action": "activate",
 		"tab_id": conv2Tab,
 	})
@@ -945,10 +966,10 @@ func TestBrowserAgentProxyAllToolsTabIsolationAndVisionGate(t *testing.T) {
 	_ = conv2ID
 
 	// Activate tab1, then close tab2.
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/tabs", agentTok, map[string]any{"action": "activate", "tab_id": tab1}); st != http.StatusOK {
+	if st, body := env.browse(t, "tabs", socket1, map[string]any{"action": "activate", "tab_id": tab1}); st != http.StatusOK {
 		t.Fatalf("tabs activate status = %d, body = %v", st, body)
 	}
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/tabs", agentTok, map[string]any{"action": "close", "tab_id": tab2}); st != http.StatusOK {
+	if st, body := env.browse(t, "tabs", socket1, map[string]any{"action": "close", "tab_id": tab2}); st != http.StatusOK {
 		t.Fatalf("tabs close status = %d, body = %v", st, body)
 	}
 }
@@ -976,28 +997,28 @@ func TestBrowserDrivingLockKeepAliveStorageStateAndResume(t *testing.T) {
 	if status != http.StatusCreated {
 		t.Fatalf("post conv1 msg status = %d", status)
 	}
-	var tok1 string
+	var aliceSocket1 string
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if tk, ok := env.agent.ActiveTokenForTest(conv1ID); ok && tk != "" {
-			tok1 = tk
+		if socket, ok := env.agent.SocketForTest(conv1ID); ok && socket != "" {
+			aliceSocket1 = socket
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if tok1 == "" {
+	if aliceSocket1 == "" {
 		t.Fatal("timed out waiting for conv1 agent token")
 	}
 
-	st, nav1 := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", tok1, map[string]any{"url": "https://bank.test/login"})
+	st, nav1 := env.browse(t, "open", aliceSocket1, map[string]any{"url": "https://bank.test/login"})
 	if st != http.StatusOK {
 		t.Fatalf("navigate conv1 status = %d, body = %v", st, nav1)
 	}
 	tab1 := nav1["tab_id"].(string)
 
 	// Second Conversation owned by Alice (shares Alice's Browser Profile) + Conversation owned by Bob.
-	_, tokAlice2 := env.startConvAndGetAgentToken(t, env.aliceSecret, "Alice second conversation")
-	_, tokBob := env.startConvAndGetAgentToken(t, env.bobSecret, "Bob conversation")
+	_, aliceSocket2 := env.startConvAndGetSocket(t, env.aliceSecret, "Alice second conversation")
+	_, bobSocket := env.startConvAndGetSocket(t, env.bobSecret, "Bob conversation")
 
 	// Profile access checks: Alice (owner), Bob (Participant in Alice's conv), household allowed; Charlie forbidden; unknown 404.
 	if st, _ := env.doJSON(t, http.MethodGet, "/api/v1/browser/alice/status", env.aliceSecret, nil); st != http.StatusOK {
@@ -1051,28 +1072,28 @@ func TestBrowserDrivingLockKeepAliveStorageStateAndResume(t *testing.T) {
 		t.Fatalf("second driver status = %d, want 409 (body=%v)", st, body)
 	}
 
-	// Verify EVERY /internal/agent/browser/* route on Alice's profile fails with 409 browser_in_user_driven_mode naming "bob",
+	// Verify every browser command on Alice's profile fails with 409 browser_in_user_driven_mode naming "bob",
 	// both in conv1 AND in Alice's second Conversation!
 	agentRoutes := []struct {
 		path string
 		body map[string]any
 	}{
-		{"/internal/agent/browser/navigate", map[string]any{"url": "https://example.test"}},
-		{"/internal/agent/browser/snapshot", map[string]any{}},
-		{"/internal/agent/browser/click", map[string]any{"ref": "e1"}},
-		{"/internal/agent/browser/type", map[string]any{"ref": "e1", "text": "x"}},
-		{"/internal/agent/browser/press", map[string]any{"key": "Enter"}},
-		{"/internal/agent/browser/select", map[string]any{"ref": "e1", "value": "a"}},
-		{"/internal/agent/browser/scroll", map[string]any{"direction": "down"}},
-		{"/internal/agent/browser/back", map[string]any{}},
-		{"/internal/agent/browser/wait", map[string]any{"ms": 10}},
-		{"/internal/agent/browser/screenshot", map[string]any{}},
-		{"/internal/agent/browser/tabs", map[string]any{"action": "list"}},
-		{"/internal/agent/browser/request-help", map[string]any{"reason": "stuck"}},
+		{"open", map[string]any{"url": "https://example.test"}},
+		{"snapshot", map[string]any{}},
+		{"click", map[string]any{"ref": "e1"}},
+		{"type", map[string]any{"ref": "e1", "text": "x"}},
+		{"press", map[string]any{"key": "Enter"}},
+		{"select", map[string]any{"ref": "e1", "value": "a"}},
+		{"scroll", map[string]any{"direction": "down"}},
+		{"back", map[string]any{}},
+		{"wait", map[string]any{"ms": 10}},
+		{"screenshot", map[string]any{}},
+		{"tabs", map[string]any{"action": "list"}},
+		{"ask-person", map[string]any{"reason": "stuck"}},
 	}
-	wantMsg := "bob is driving the browser right now. Wait until they hand back before using browser tools."
+	wantMsg := "bob is driving the browser right now. Wait until they hand it back before using the browser."
 	for _, rt := range agentRoutes {
-		st, body := env.doJSON(t, http.MethodPost, rt.path, tok1, rt.body)
+		st, body := env.browse(t, rt.path, aliceSocket1, rt.body)
 		if st != http.StatusConflict {
 			t.Fatalf("%s during driving status = %d, want 409 (body=%v)", rt.path, st, body)
 		}
@@ -1082,11 +1103,11 @@ func TestBrowserDrivingLockKeepAliveStorageStateAndResume(t *testing.T) {
 		}
 	}
 	// Second Alice Conversation sharing Alice's Browser Profile is also locked.
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", tokAlice2, map[string]any{"url": "https://a2.test"}); st != http.StatusConflict {
+	if st, body := env.browse(t, "open", aliceSocket2, map[string]any{"url": "https://a2.test"}); st != http.StatusConflict {
 		t.Fatalf("alice conv2 during driving status = %d, want 409 (body=%v)", st, body)
 	}
 	// Bob's own Browser Profile is completely unaffected!
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", tokBob, map[string]any{"url": "https://bob.test"}); st != http.StatusOK {
+	if st, body := env.browse(t, "open", bobSocket, map[string]any{"url": "https://bob.test"}); st != http.StatusOK {
 		t.Fatalf("bob profile navigate while alice profile locked status = %d, want 200 (body=%v)", st, body)
 	}
 
@@ -1175,7 +1196,7 @@ func TestBrowserDrivingLockKeepAliveStorageStateAndResume(t *testing.T) {
 	}
 
 	// Agent browser tools work again after hand-back.
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/snapshot", tok1, map[string]any{}); st != http.StatusOK {
+	if st, body := env.browse(t, "snapshot", aliceSocket1, map[string]any{}); st != http.StatusOK {
 		t.Fatalf("snapshot after hand-back status = %d, want 200 (body=%v)", st, body)
 	}
 }
@@ -1186,8 +1207,8 @@ func TestBrowserDisconnectExpiryAutoHandBackAndReconnectCancel(t *testing.T) {
 		keepAlive:   500 * time.Millisecond,
 	})
 
-	convID, tok := env.startConvAndGetAgentToken(t, env.aliceSecret, "Disconnect expiry test")
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", tok, map[string]any{"url": "https://expiry.test"}); st != http.StatusOK {
+	convID, socket := env.startConvAndGetSocket(t, env.aliceSecret, "Disconnect expiry test")
+	if st, body := env.browse(t, "open", socket, map[string]any{"url": "https://expiry.test"}); st != http.StatusOK {
 		t.Fatalf("navigate status = %d, body = %v", st, body)
 	}
 
@@ -1242,7 +1263,7 @@ func TestBrowserDisconnectExpiryAutoHandBackAndReconnectCancel(t *testing.T) {
 	if !sawEnd {
 		t.Fatalf("expected browser_drive_ended notice after disconnect expiry")
 	}
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/snapshot", tok, map[string]any{}); st != http.StatusOK {
+	if st, body := env.browse(t, "snapshot", socket, map[string]any{}); st != http.StatusOK {
 		t.Fatalf("snapshot after disconnect expiry status = %d, want 200 (body=%v)", st, body)
 	}
 }
@@ -1291,7 +1312,7 @@ func TestBrowserRequestHelpPushNotificationsVoiceExceptionAndSingleAnnouncement(
 	}
 
 	// --- Case 1: Web Conversation -> raises tab, persists browser_help_request, pushes to Participant, suppresses turn's Atty-answer push. ---
-	convID, tok := env.startConvAndGetAgentToken(t, env.aliceSecret, "Open site")
+	convID, socket := env.startConvAndGetSocket(t, env.aliceSecret, "Open site")
 	// Drain the push from the initial "Open site" answer.
 	select {
 	case <-env.pushCh:
@@ -1299,13 +1320,13 @@ func TestBrowserRequestHelpPushNotificationsVoiceExceptionAndSingleAnnouncement(
 		t.Fatal("expected initial answer push for alice")
 	}
 
-	st, nav := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", tok, map[string]any{"url": "https://shop.test/checkout"})
+	st, nav := env.browse(t, "open", socket, map[string]any{"url": "https://shop.test/checkout"})
 	if st != http.StatusOK {
 		t.Fatalf("navigate status = %d, body = %v", st, nav)
 	}
 	tabID := nav["tab_id"].(string)
 
-	// Send message that makes fake pi call POST /internal/agent/browser/request-help over loopback!
+	// Send message that makes fake pi ask for help through its socket.
 	if st, body := env.doJSON(t, http.MethodPost, "/api/v1/conversations/"+convID+"/messages", env.aliceSecret, map[string]any{
 		"body": "BROWSER_HELP:Solve the checkout CAPTCHA",
 	}); st != http.StatusCreated {
@@ -1688,8 +1709,8 @@ func TestBrowserWebSocketDisconnectExpiryAndReconnectCancel(t *testing.T) {
 		aliceVNCSocket: aliceSock,
 	})
 
-	convID, tok := env.startConvAndGetAgentToken(t, env.aliceSecret, "WS disconnect expiry test")
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", tok, map[string]any{"url": "https://ws-expiry.test"}); st != http.StatusOK {
+	convID, socket := env.startConvAndGetSocket(t, env.aliceSecret, "WS disconnect expiry test")
+	if st, body := env.browse(t, "open", socket, map[string]any{"url": "https://ws-expiry.test"}); st != http.StatusOK {
 		t.Fatalf("navigate status = %d, body = %v", st, body)
 	}
 
@@ -1758,7 +1779,7 @@ func TestBrowserWebSocketDisconnectExpiryAndReconnectCancel(t *testing.T) {
 	if len(saved) != 1 || saved[0] != "uid-alice" {
 		t.Fatalf("expected storage_state save on WS disconnect expiry, got %v", saved)
 	}
-	if st, body := env.doJSON(t, http.MethodPost, "/internal/agent/browser/snapshot", tok, map[string]any{}); st != http.StatusOK {
+	if st, body := env.browse(t, "snapshot", socket, map[string]any{}); st != http.StatusOK {
 		t.Fatalf("snapshot after WS disconnect expiry status = %d, want 200 (body=%v)", st, body)
 	}
 }
@@ -1816,8 +1837,8 @@ func TestBrowserFrontUnsupportedIgnoredGracefully(t *testing.T) {
 	env.aliceCamofox.frontStatus = http.StatusNotFound
 	env.aliceCamofox.mu.Unlock()
 
-	convID, tok := env.startConvAndGetAgentToken(t, env.aliceSecret, "Front 404 test")
-	st, nav := env.doJSON(t, http.MethodPost, "/internal/agent/browser/navigate", tok, map[string]any{"url": "https://legacy.test"})
+	convID, socket := env.startConvAndGetSocket(t, env.aliceSecret, "Front 404 test")
+	st, nav := env.browse(t, "open", socket, map[string]any{"url": "https://legacy.test"})
 	if st != http.StatusOK {
 		t.Fatalf("navigate status = %d, body = %v", st, nav)
 	}
@@ -1925,5 +1946,34 @@ func TestDelegatedVoiceTaskCompletesAndAnnouncesAfterBrowserHandBack(t *testing.
 	}
 	if err != nil || vt.Status != "completed" || vt.CompletedAt == nil || *vt.CompletedAt == "" {
 		t.Fatalf("voice task after hand-back = %+v (err=%v), want status=completed with completed_at", vt, err)
+	}
+}
+
+func TestScheduledScriptsNameWhoseBrowserToUse(t *testing.T) {
+	env := newBrowserTestEnv(t, browserTestOpts{})
+	run := func(action, forName, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		env.scripts.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/browser/"+action+"?for="+forName, strings.NewReader(body)))
+		return w
+	}
+	tabs := func(m *mockCamofox) int {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return len(m.createTabPayloads)
+	}
+	if w := run("open", "", `{"url":"https://weather.test"}`); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "--for") {
+		t.Fatalf("open for nobody = %d %s", w.Code, w.Body)
+	}
+	if w := run("open", "household", `{"url":"https://weather.test"}`); w.Code != http.StatusOK || tabs(env.aliceCamofox) != 0 {
+		t.Fatalf("open for household = %d %s, with %d tabs in alice's browser", w.Code, w.Body, tabs(env.aliceCamofox))
+	}
+	if w := run("open", "Alice", `{"url":"https://mail.test"}`); w.Code != http.StatusOK || tabs(env.aliceCamofox) != 1 {
+		t.Fatalf("open for alice = %d %s, with %d tabs in alice's browser", w.Code, w.Body, tabs(env.aliceCamofox))
+	}
+	if w := run("screenshot", "alice", `{}`); w.Code != http.StatusOK {
+		t.Fatalf("screenshot = %d %s", w.Code, w.Body)
+	}
+	if w := run("ask-person", "alice", `{"reason":"Please sign in"}`); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "scheduled script") {
+		t.Fatalf("ask-person = %d %s", w.Code, w.Body)
 	}
 }

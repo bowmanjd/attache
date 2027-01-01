@@ -8,60 +8,42 @@ import (
 
 	"github.com/bowmanjd/attache/internal/agent"
 	"github.com/bowmanjd/attache/internal/events"
-	"github.com/bowmanjd/attache/internal/models"
 	"github.com/bowmanjd/attache/internal/store"
 )
 
-// ActiveModelVisionStatus reports whether the Conversation's currently active model
-// supports image input, along with its display name and available vision-capable models.
-func (s *Service) ActiveModelVisionStatus(ctx context.Context, conversationID string) (supportsImages bool, activeDisplayName string, visionModels []models.CatalogModel, err error) {
+// ActiveModelVisionStatus reports whether the Conversation's active model can
+// read images, and the model's display name.
+func (s *Service) ActiveModelVisionStatus(ctx context.Context, conversationID string) (supportsImages bool, displayName string, err error) {
 	conv, err := s.store.GetConversation(ctx, conversationID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return false, "", nil, ErrNotFound
+			return false, "", ErrNotFound
 		}
-		return false, "", nil, err
+		return false, "", err
 	}
-
 	if s.models == nil || !s.models.HasConfiguredModels() {
-		return true, "", nil, nil
+		return true, "", nil
 	}
-
 	st, err := s.models.Status(ctx)
 	if err != nil {
-		return true, "", nil, nil
+		return true, "", nil
 	}
-	extModels := s.extensionModelsForConversation(ctx, conv, st.Catalog, false)
-	all := append(st.Catalog, extModels...)
-
-	if conv.ModelOverride != nil && strings.TrimSpace(*conv.ModelOverride) != "" {
-		ov := strings.TrimSpace(*conv.ModelOverride)
-		activeDisplayName = ov
-		if m, ok := findModelInSlice(all, ov); ok {
-			supportsImages = m.SupportsImages
-			if m.DisplayName != "" {
-				activeDisplayName = m.DisplayName
-			}
-		} else {
-			supportsImages = true
+	if conv.ModelOverride == nil || strings.TrimSpace(*conv.ModelOverride) == "" {
+		if st.SharedModelDisplayName != "" {
+			return st.SupportsImages, st.SharedModelDisplayName, nil
 		}
-	} else {
-		supportsImages = st.SupportsImages
-		activeDisplayName = st.SharedModelDisplayName
-		if activeDisplayName == "" {
-			activeDisplayName = st.SharedModel
-		}
+		return st.SupportsImages, st.SharedModel, nil
 	}
-
-	if !supportsImages {
-		visionModels = make([]models.CatalogModel, 0)
-		for _, m := range all {
-			if m.SupportsImages {
-				visionModels = append(visionModels, m)
-			}
-		}
+	override := strings.TrimSpace(*conv.ModelOverride)
+	all := append(st.Catalog, s.extensionModelsForConversation(ctx, conv, st.Catalog, false)...)
+	m, ok := findModelInSlice(all, override)
+	if !ok {
+		return true, override, nil
 	}
-	return supportsImages, activeDisplayName, visionModels, nil
+	if m.DisplayName != "" {
+		return m.SupportsImages, m.DisplayName, nil
+	}
+	return m.SupportsImages, override, nil
 }
 
 // CanAccessBrowserProfile reports whether memberID may view or drive profile.

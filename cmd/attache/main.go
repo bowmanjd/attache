@@ -84,6 +84,8 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return runHistory(args[1:], stdout, stderr)
 	case "research":
 		return runResearch(args[1:], stdin, stdout, stderr)
+	case "browser":
+		return runBrowser(args[1:], stdin, stdout, stderr)
 	case "token":
 		return runToken(args[1:], stdout, stderr)
 	case "show":
@@ -276,7 +278,6 @@ func runServe(args []string, stderr io.Writer) error {
 
 	embeddedExts, err := extensions.Materialize(filepath.Join(runtimeDir, "extensions"), extensions.Options{
 		WebSearchEnabled: strings.TrimSpace(cfg.WebSearch.URL) != "",
-		BrowserEnabled:   cfg.HasBrowserProfiles(roster),
 	})
 	if err != nil {
 		return err
@@ -297,7 +298,11 @@ func runServe(args []string, stderr io.Writer) error {
 		}
 	}
 
-	if err := skills.Materialize(cfg.DefaultSkillsDir()); err != nil {
+	var unusable []string
+	if !cfg.HasBrowserProfiles(roster) {
+		unusable = append(unusable, "browser")
+	}
+	if err := skills.Materialize(cfg.DefaultSkillsDir(), unusable...); err != nil {
 		return err
 	}
 	// The first skill with a name is used, so the configured directory can replace a default.

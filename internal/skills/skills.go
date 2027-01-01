@@ -8,13 +8,15 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 )
 
 //go:embed defaults
 var defaultsFS embed.FS
 
-// Materialize writes the default skills into dir and removes anything else there.
-func Materialize(dir string) error {
+// Materialize writes the default skills into dir, leaving out the unusable ones,
+// and removes anything else there.
+func Materialize(dir string, unusable ...string) error {
 	defaults, err := fs.Sub(defaultsFS, "defaults")
 	if err != nil {
 		return err
@@ -24,6 +26,11 @@ func Materialize(dir string) error {
 	}
 	if err := os.CopyFS(dir, defaults); err != nil {
 		return fmt.Errorf("write default skills: %w", err)
+	}
+	for _, name := range unusable {
+		if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+			return fmt.Errorf("leave out skill %s: %w", name, err)
+		}
 	}
 	return nil
 }

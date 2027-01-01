@@ -3,8 +3,10 @@ package httpapi
 import (
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/bowmanjd/attache/internal/agent"
+	"github.com/bowmanjd/attache/internal/browser"
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/history"
 	"github.com/bowmanjd/attache/internal/research"
@@ -19,6 +21,18 @@ func (s *Server) agentCommands() http.Handler {
 	mux.HandleFunc("POST /research/start", researchHandler(s, (*research.Service).Start))
 	mux.HandleFunc("POST /research/check", researchHandler(s, (*research.Service).Check))
 	mux.HandleFunc("POST /research/cancel", researchHandler(s, (*research.Service).Cancel))
+	mux.HandleFunc("POST /browser/open", browserHandler(s, (*browser.Service).Navigate))
+	mux.HandleFunc("POST /browser/snapshot", browserHandler(s, (*browser.Service).Snapshot))
+	mux.HandleFunc("POST /browser/click", browserHandler(s, (*browser.Service).Click))
+	mux.HandleFunc("POST /browser/type", browserHandler(s, (*browser.Service).Type))
+	mux.HandleFunc("POST /browser/press", browserHandler(s, (*browser.Service).Press))
+	mux.HandleFunc("POST /browser/select", browserHandler(s, (*browser.Service).Select))
+	mux.HandleFunc("POST /browser/scroll", browserHandler(s, (*browser.Service).Scroll))
+	mux.HandleFunc("POST /browser/back", browserHandler(s, (*browser.Service).Back))
+	mux.HandleFunc("POST /browser/wait", browserHandler(s, (*browser.Service).Wait))
+	mux.HandleFunc("POST /browser/screenshot", browserHandler(s, (*browser.Service).Screenshot))
+	mux.HandleFunc("POST /browser/tabs", browserHandler(s, (*browser.Service).Tabs))
+	mux.HandleFunc("POST /browser/ask-person", browserHandler(s, (*browser.Service).RequestHelp))
 	return mux
 }
 
@@ -52,6 +66,10 @@ func (s *Server) ScriptCommands() http.Handler {
 				writeServiceError(w, err)
 				return
 			}
+		}
+		if strings.HasPrefix(r.URL.Path, "/browser/") {
+			// Scripts for the same person share a group of tabs.
+			scope.ConversationID = "scheduled-scripts-" + scope.Owner
 		}
 		s.serveCommand(w, r, scope)
 	})

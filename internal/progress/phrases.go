@@ -2,6 +2,7 @@
 package progress
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -42,6 +43,19 @@ func Parse(text string) Phrases {
 		}
 	}
 	return sections
+}
+
+var ownCommand = regexp.MustCompile(`\battache\s+[a-z]+`)
+
+// Activity names what a tool is doing. For a shell command that runs attache
+// with a subcommand, that is both words, and otherwise it is the tool's name.
+func Activity(tool, command string) string {
+	if tool == "bash" {
+		if own := ownCommand.FindString(command); own != "" {
+			return strings.Join(strings.Fields(own), " ")
+		}
+	}
+	return tool
 }
 
 // Find returns the index of the first section for name, or -1. A heading that

@@ -45,7 +45,7 @@ func TestDefaultTopicPromptsAndPhrases(t *testing.T) {
 	if got := p.WithTopic("web_search found", "soup"); got != "I found results about soup." {
 		t.Errorf("search topic = %q", got)
 	}
-	// "browser_*" also matches this name, but has no place for a topic.
+	// "attache *" also matches this name, but has no place for a topic.
 	if got := p.WithTopic("browser_click found", "soup"); got != "" {
 		t.Errorf("browser topic = %q", got)
 	}
