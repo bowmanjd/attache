@@ -85,7 +85,7 @@ type historyLoaderData struct {
 type modelControlsView struct {
 	ConversationID  string
 	ModelLabel      string
-	ThinkingLabel   string
+	ThinkingLabel   string // Empty when thinking is off.
 	Models          []modelChoice
 	ThinkingLevels  []modelChoice
 	ShowModelPicker bool
@@ -2068,7 +2068,9 @@ func buildModelControls(convID string, st chat.ModelsState) modelControlsView {
 	v := modelControlsView{
 		ConversationID: convID,
 		ModelLabel:     label,
-		ThinkingLabel:  thinking.Label(shown),
+	}
+	if shown != "off" {
+		v.ThinkingLabel = thinking.Label(shown)
 	}
 	addModel := func(value, label, note string, current bool) {
 		v.Models = append(v.Models, modelChoice{

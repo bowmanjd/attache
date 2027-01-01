@@ -28,8 +28,6 @@ func Label(level string) string {
 	switch level {
 	case "":
 		return ""
-	case "off":
-		return "No think"
 	case "xhigh":
 		return "Extra high"
 	}

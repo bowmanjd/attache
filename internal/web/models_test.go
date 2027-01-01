@@ -252,8 +252,8 @@ func TestWebModelControlsThinkingVisibilityBannerAnd409Dialogs(t *testing.T) {
 	if !strings.Contains(html, `hx-status:409=`) {
 		t.Fatal("expected hx-status:409 attribute on forms")
 	}
-	if strings.Contains(html, "<h2>Thinking</h2>") || !strings.Contains(html, "<small>No think</small>") {
-		t.Fatal("expected No think and no thinking choices when active model (smart-pi) has only one level")
+	if strings.Contains(html, "<h2>Thinking</h2>") || !strings.Contains(html, `aria-label="Model: Smart-no-think"`) {
+		t.Fatal("expected no thinking level or choices when active model (smart-pi) has only one level")
 	}
 	composer := html[strings.Index(html, `id="composer-form"`):]
 	if !strings.Contains(composer, `id="model-controls"`) {
@@ -448,7 +448,8 @@ func TestNewChatModelMenuRemembersTheChoice(t *testing.T) {
 		name, query string
 		want, not   []string
 	}{
-		{"another model", "model=fast&thinking=low", []string{"<span>Fast</span>", "<small>No think</small>", `name="model" value="fast"`, `data-variant="chosen"`}, []string{"<h2>Thinking</h2>"}},
+		{"another model", "model=fast&thinking=low", []string{"<span>Fast</span>", `aria-label="Model: Fast"`, `name="model" value="fast"`, `data-variant="chosen"`}, []string{"<h2>Thinking</h2>", "<small>"}},
+		{"thinking switched off", "model=medium&thinking=off", []string{`aria-label="Model: Medium"`, `aria-current="true">Off</button>`, `name="thinking" value="off"`}, []string{"<small>"}},
 		{"model with thinking levels", "model=medium&thinking=high", []string{"<span>Medium</span>", "<small>High</small>", `name="model" value="medium"`, `name="thinking" value="high"`, "<h2>Thinking</h2>"}, nil},
 		{"the loaded model", "model=smart-pi", []string{"<span>Smart-no-think</span>", `name="model" value=""`}, []string{`data-variant="chosen"`}},
 		{"unknown values", "model=nope&thinking=nope", []string{"<span>Smart-no-think</span>", `name="model" value=""`, `name="thinking" value="medium"`}, nil},

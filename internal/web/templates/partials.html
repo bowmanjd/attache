@@ -232,9 +232,9 @@
 <span id="model-controls" hidden></span>
 {{else}}
 <div id="model-controls" class="model-controls"{{if .ChosenModel}} data-variant="chosen"{{end}}>
-  <button type="button" data-variant="ghost" popovertarget="model-menu" aria-label="Model: {{.ModelLabel}}. Thinking: {{.ThinkingLabel}}" title="Choose model and thinking level">
+  <button type="button" data-variant="ghost" popovertarget="model-menu" aria-label="Model: {{.ModelLabel}}{{if .ThinkingLabel}}. Thinking: {{.ThinkingLabel}}{{end}}" title="Choose model and thinking level">
     <span>{{.ModelLabel}}</span>
-    <small>{{.ThinkingLabel}}</small>
+    {{if .ThinkingLabel}}<small>{{.ThinkingLabel}}</small>{{end}}
     <span aria-hidden="true">▾</span>
   </button>
   <section id="model-menu" class="menu" popover aria-label="Model and thinking level">
