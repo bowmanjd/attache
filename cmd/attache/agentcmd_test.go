@@ -250,6 +250,13 @@ func TestSandboxedCommandReachesOnlyItsOwnConversation(t *testing.T) {
 	}
 }
 
+func TestSocketsDirectoryExistsBeforeTheFirstConversation(t *testing.T) {
+	env := newCommandEnv(t)
+	if info, err := os.Stat(env.policy.ConversationSocketsDir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("sockets directory = %v, %v; want a private directory", info, err)
+	}
+}
+
 func TestConversationSocketClosesWithItsAgentProcess(t *testing.T) {
 	env := newCommandEnv(t)
 	id, socket := env.converse(t, "alice", "Asking", "hello")

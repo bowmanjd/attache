@@ -95,7 +95,7 @@ Atty works mostly through shell commands. A skill is a Markdown file that explai
 The default skills are in `internal/skills/defaults/`, embedded in the binary. To add your own, set `pi.skills_dir` in the JSON configuration to a directory that contains `NAME/SKILL.md` files. A skill there replaces the default of the same name.
 
 - The `history` skill covers `attache history`, and the `research` skill covers `attache research`. Attaché adds its own command to the end of `PATH` in the sandbox, so both always work.
-- Each agent process has its own socket in `runtime/conversations` in the state directory, and `ATTACHE_CONVERSATION_SOCKET` names it. That is how Attaché knows which Conversation runs a command, without giving Atty a token. The sandbox hides the sockets of all other Conversations.
+- Each agent process has its own socket in `runtime/conversations` in the state directory, and `ATTACHE_CONVERSATION_SOCKET` names it. That is how Attaché knows which Conversation runs a command, without giving Atty a token. The sandbox hides the sockets of all other Conversations. If something else runs `attache jail-shell` for a long time, such as a job scheduler, make sure that directory exists before it starts, because a sandbox cannot hide a directory that is created later.
 - Scheduled scripts belong to no Conversation. Their commands use the same socket as `notify-user`, and research needs `--for NAME` or `--for household`.
 
 ## Notifying People from Scripts

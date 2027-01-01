@@ -185,10 +185,16 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if cfg.ShutdownGrace <= 0 {
 		cfg.ShutdownGrace = defaultShutdownGrace
 	}
-	// Keep the directory itself, because running sandboxes have mounted over it.
-	stale, _ := filepath.Glob(filepath.Join(cfg.SocketsDir, "*.sock"))
-	for _, path := range stale {
-		_ = os.Remove(path)
+	if cfg.SocketsDir != "" {
+		// A sandbox can only hide a directory that exists when it starts. Keep an
+		// existing one, because running sandboxes have mounted over it.
+		if err := os.MkdirAll(cfg.SocketsDir, 0o700); err != nil {
+			slog.Warn("could not create the directory for conversation sockets", "error", err)
+		}
+		stale, _ := filepath.Glob(filepath.Join(cfg.SocketsDir, "*.sock"))
+		for _, path := range stale {
+			_ = os.Remove(path)
+		}
 	}
 	return &Manager{
 		cfg:    cfg,
