@@ -327,12 +327,23 @@ func (m *Manager) EndCallback(token string) {
 	a.stateMu.Unlock()
 }
 
+// withDate puts today's date above a message. A local model often misread the
+// same date in the system prompt, and there it would also empty the model
+// server's cache every day.
+func withDate(message string, now time.Time) string {
+	if strings.HasPrefix(message, "/") {
+		return message // pi only recognizes a command at the start
+	}
+	return now.Format("[Monday, January 2, 2006]") + "\n" + message
+}
+
 func (m *Manager) SendPrompt(ctx context.Context, spec ConversationSpec, message string, delivery DeliveryMode, images ...ImageAttachment) error {
 	a, err := m.getOrSpawn(spec)
 	if err != nil {
 		return err
 	}
 
+	message = withDate(message, time.Now())
 	encodedImages := encodeWireImages(images)
 
 	if a.isStreaming() {

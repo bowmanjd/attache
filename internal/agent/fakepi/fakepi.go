@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -404,7 +405,7 @@ func (s *fakeState) handleLine(raw string) {
 		})
 
 	case "prompt":
-		msg, _ := cmd["message"].(string)
+		msg := withoutDate(cmd["message"])
 		if rawImgs, ok := cmd["images"]; ok && rawImgs != nil {
 			if b, err := json.Marshal(rawImgs); err == nil {
 				s.logEvent("images", string(b))
@@ -463,7 +464,7 @@ func (s *fakeState) handleLine(raw string) {
 		}()
 
 	case "steer":
-		msg, _ := cmd["message"].(string)
+		msg := withoutDate(cmd["message"])
 		if rawImgs, ok := cmd["images"]; ok && rawImgs != nil {
 			if b, err := json.Marshal(rawImgs); err == nil {
 				s.logEvent("images", string(b))
@@ -492,7 +493,7 @@ func (s *fakeState) handleLine(raw string) {
 		}
 
 	case "follow_up":
-		msg, _ := cmd["message"].(string)
+		msg := withoutDate(cmd["message"])
 		if rawImgs, ok := cmd["images"]; ok && rawImgs != nil {
 			if b, err := json.Marshal(rawImgs); err == nil {
 				s.logEvent("images", string(b))
@@ -1003,4 +1004,13 @@ func randomID() string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+var dateLine = regexp.MustCompile(`^\[[A-Z][a-z]+day, [A-Z][a-z]+ \d+, \d{4}\]\n`)
+
+// withoutDate drops the date that Attaché puts above each message, as the
+// simulated answers repeat the message.
+func withoutDate(message any) string {
+	text, _ := message.(string)
+	return dateLine.ReplaceAllString(text, "")
 }

@@ -120,6 +120,8 @@ The default prompts are the Markdown files in `internal/prompts/defaults/`, embe
 - An invalid file is logged and its default used instead.
 - An empty file turns off `voice-live-system`, `voice-delegation-system`, `voice-to-web-notice`, or `web-system`. Every other prompt needs text.
 
+Attaché also puts the date above each message it passes to Atty, because `pi` does not say what day it is. People do not see that line in the chat.
+
 ## Long Research
 
 Ask Atty, in the web chat or by voice, to research something in depth or to tell you later. Atty runs `attache research start`, which starts a separate Conversation for the work, so the current one stays free. When the research ends, its people are notified with a link to the answer.
