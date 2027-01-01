@@ -58,6 +58,7 @@ type Server struct {
 	research       *research.Service
 	history        *history.Service
 	agentCallbacks AgentCallbackTracker
+	commands       http.Handler
 }
 
 func New(opts Options) *Server {
@@ -72,7 +73,7 @@ func New(opts Options) *Server {
 	if pushSvc == nil && opts.Chat != nil {
 		pushSvc = opts.Chat.PushService()
 	}
-	return &Server{
+	s := &Server{
 		auth:           authSvc,
 		chat:           opts.Chat,
 		hub:            opts.Hub,
@@ -83,6 +84,8 @@ func New(opts Options) *Server {
 		history:        opts.History,
 		agentCallbacks: opts.AgentCallbacks,
 	}
+	s.commands = s.agentCommands()
+	return s
 }
 
 // Wrap applies Attaché authentication (OIDC cookies, API/bridge tokens, voice token isolation,

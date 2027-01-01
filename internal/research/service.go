@@ -185,7 +185,23 @@ func (s *Service) goRun(fn func()) {
 	}()
 }
 
-// Start handles the agent's start_research tool.
+// ScriptScope stands in for a Conversation when a scheduled script asks for
+// research. The script names who it is for.
+func (s *Service) ScriptScope(name string) (agent.CallbackScope, error) {
+	owner := household
+	switch name = strings.TrimSpace(name); {
+	case name == "":
+		return agent.CallbackScope{}, fmt.Errorf("%w: outside a conversation, say who this is for with --for NAME, or --for household", chat.ErrInvalidInput)
+	case !strings.EqualFold(name, household):
+		var err error
+		if owner, err = s.roster.FindMember(name); err != nil {
+			return agent.CallbackScope{}, fmt.Errorf("%w: %v, or household for everyone", chat.ErrInvalidInput, err)
+		}
+	}
+	return agent.CallbackScope{Owner: owner, Origin: "script"}, nil
+}
+
+// Start handles `attache research start`.
 func (s *Service) Start(ctx context.Context, scope agent.CallbackScope, req StartRequest) (StartResponse, error) {
 	title, task := strings.TrimSpace(req.Title), strings.TrimSpace(req.Task)
 	if title == "" || task == "" {
@@ -198,11 +214,15 @@ func (s *Service) Start(ctx context.Context, scope agent.CallbackScope, req Star
 	// A task delegated by voice cannot ask anyone, so only live speech is questioned.
 	if scope.Owner == household && scope.Origin == "voice_live" && !req.ForEveryone {
 		return StartResponse{Message: `Not started, because it is not known who to notify. Ask "Who is this?", then call identify_speaker with this request as pending_request. ` +
-			"If it is for everyone or they would rather not say, call start_research again with for_everyone set to true."}, nil
+			"If it is for everyone or they would rather not say, start it again with --for-everyone."}, nil
 	}
-	asking, err := s.store.GetConversation(ctx, scope.ConversationID)
-	if err != nil {
-		return StartResponse{}, err
+	var participants []string
+	if scope.ConversationID != "" {
+		asking, err := s.store.GetConversation(ctx, scope.ConversationID)
+		if err != nil {
+			return StartResponse{}, err
+		}
+		participants = asking.Participants
 	}
 
 	s.startMu.Lock()
@@ -216,7 +236,7 @@ func (s *Service) Start(ctx context.Context, scope agent.CallbackScope, req Star
 			"Tell the person, and offer to try again after it finishes."}, nil
 	}
 
-	conv, err := s.chat.CreateResearchConversation(ctx, scope.Owner, title, asking.Participants)
+	conv, err := s.chat.CreateResearchConversation(ctx, scope.Owner, title, participants)
 	if err != nil {
 		return StartResponse{}, err
 	}
@@ -262,7 +282,7 @@ func (s *Service) describeNotification(ctx context.Context, conv store.Conversat
 	return strings.Join(out, " ")
 }
 
-// Check handles the agent's check_research tool. Without an ID it lists recent tasks.
+// Check handles `attache research check`. Without an ID it lists recent tasks.
 func (s *Service) Check(ctx context.Context, scope agent.CallbackScope, req TaskRequest) (CheckResponse, error) {
 	if id := strings.TrimSpace(req.ID); id != "" {
 		task, err := s.visibleTask(ctx, scope, id)
@@ -289,7 +309,7 @@ func (s *Service) Check(ctx context.Context, scope agent.CallbackScope, req Task
 	return res, nil
 }
 
-// Cancel handles the agent's cancel_research tool. Without an ID it cancels the
+// Cancel handles `attache research cancel`. Without an ID it cancels the
 // newest active task.
 func (s *Service) Cancel(ctx context.Context, scope agent.CallbackScope, req TaskRequest) (CancelResponse, error) {
 	var task store.ResearchTask

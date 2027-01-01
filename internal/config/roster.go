@@ -172,6 +172,21 @@ func (r *MemberRoster) LookupMember(name string) (MemberEntry, bool) {
 	return entry, ok
 }
 
+// FindMember returns the name of the Member with this name or display name.
+func (r *MemberRoster) FindMember(name string) (string, error) {
+	if entry, ok := r.LookupMember(name); ok {
+		return entry.Name, nil
+	}
+	if r != nil {
+		for _, m := range r.Members {
+			if strings.EqualFold(m.DisplayName, strings.TrimSpace(name)) {
+				return m.Name, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("unknown person %q; use one of: %s", name, strings.Join(r.Names(), ", "))
+}
+
 func (r *MemberRoster) HasMember(name string) bool {
 	_, ok := r.LookupMember(name)
 	return ok

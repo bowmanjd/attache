@@ -6,11 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
-	"os"
 	"path/filepath"
-	"time"
 )
 
 // SocketPath is where scripts reach the service, inside the state directory.
@@ -73,31 +70,4 @@ func respond(w http.ResponseWriter, res any, err error) {
 		res = map[string]string{"error": err.Error()}
 	}
 	_ = json.NewEncoder(w).Encode(res)
-}
-
-// Listen serves Handler on a socket that only the service's own user can open.
-// Its scripts run as that user, so they need no token.
-func (s *Service) Listen(path string) (*http.Server, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
-		return nil, err
-	}
-	// A crash leaves the old socket behind, and it blocks a new one.
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		_ = ln.Close()
-		return nil, err
-	}
-	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second}
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Warn("notification socket stopped", "error", err)
-		}
-	}()
-	return srv, nil
 }

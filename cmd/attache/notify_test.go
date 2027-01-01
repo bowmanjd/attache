@@ -13,6 +13,7 @@ import (
 	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/config"
 	"github.com/bowmanjd/attache/internal/events"
+	"github.com/bowmanjd/attache/internal/localsocket"
 	"github.com/bowmanjd/attache/internal/notify"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/store"
@@ -77,7 +78,7 @@ func TestNotifyUserCommand(t *testing.T) {
 	}
 	go func() {
 		time.Sleep(200 * time.Millisecond)
-		srv, err := svc.Listen(socket)
+		srv, err := localsocket.Listen(socket, svc.Handler())
 		if err != nil {
 			t.Error(err)
 			return

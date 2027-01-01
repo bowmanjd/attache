@@ -413,6 +413,16 @@ func (c *Config) DBPath() string {
 	return filepath.Join(c.StateDir, "attache.db")
 }
 
+// ConversationSocketsDir holds one socket for each running agent process.
+func (c *Config) ConversationSocketsDir() string {
+	return filepath.Join(c.StateDir, "runtime", "conversations")
+}
+
+// DefaultSkillsDir is where the skills that come with Attaché are written at startup.
+func (c *Config) DefaultSkillsDir() string {
+	return filepath.Join(c.StateDir, "runtime", "skills")
+}
+
 func (c *Config) SessionsDir() string {
 	return filepath.Join(c.StateDir, "pi-sessions")
 }

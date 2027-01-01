@@ -29,7 +29,7 @@ const (
 	maxPreviewRunes = 200
 )
 
-// Service answers the agent's search_conversations and read_conversation tools.
+// Service answers `attache history search` and `attache history read`.
 type Service struct {
 	store *store.Store
 }
@@ -229,7 +229,7 @@ func (s *Service) Read(ctx context.Context, _ agent.CallbackScope, req ReadReque
 	}
 	conv, err := Find(ctx, s.store, req.ID)
 	if errors.Is(err, store.ErrNotFound) {
-		return "", fmt.Errorf("%w: no conversation has that id; use search_conversations to find it", chat.ErrNotFound)
+		return "", fmt.Errorf("%w: no conversation has that id; search to find it", chat.ErrNotFound)
 	}
 	if err != nil {
 		return "", err
@@ -244,7 +244,7 @@ func (s *Service) Read(ctx context.Context, _ agent.CallbackScope, req ReadReque
 	}
 	start := max(req.StartAt, 1)
 	if start > 1 && start > len(entries) {
-		return "", fmt.Errorf("%w: start_at is past the end, which is %d", chat.ErrInvalidInput, len(entries))
+		return "", fmt.Errorf("%w: the start is past the end, which is %d", chat.ErrInvalidInput, len(entries))
 	}
 
 	var b strings.Builder
@@ -263,7 +263,7 @@ func (s *Service) Read(ctx context.Context, _ agent.CallbackScope, req ReadReque
 		format.Write(&one, entries[i])
 		size := utf8.RuneCountInString(one.String())
 		if written > 0 && written+size > maxPageRunes {
-			fmt.Fprintf(&b, "\n[There is more. To continue, read it again with start_at %d. The end is %d.]\n", i+1, len(entries))
+			fmt.Fprintf(&b, "\n[There is more. To continue, read it again with --start %d. The end is %d.]\n", i+1, len(entries))
 			break
 		}
 		b.WriteString(one.String())

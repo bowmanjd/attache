@@ -36,6 +36,7 @@ Then open `http://127.0.0.1:8085` in a browser. Data is stored in `./attache-sta
 - `attache prompts list DIR`: show which prompts DIR overrides, the variables each prompt accepts, and any invalid files (nonzero exit status if there are any).
 - `attache prompts export DIR`: write the default prompts into DIR without replacing existing files.
 - `attache notify-user NAME "MESSAGE"`: send a message from a script to a person. See [Notifying People from Scripts](#notifying-people-from-scripts).
+- `attache history <search|read>` and `attache research <start|check|cancel>`: the commands Atty uses to look up past Conversations and to run long research. See [Skills and Commands](#skills-and-commands).
 - `attache jail-shell` and `attache check-path`: internal sandbox helpers invoked by `attache-secret-guard.ts`.
 
 ## Reading Conversation History
@@ -86,6 +87,16 @@ Atty can write scripts and run them with its `bash` tool. Every command runs ins
 - `proxy_token_file`: lets commands use the credential proxy at `pi.proxy_url`, with the token in this file. Commands never receive `pi.proxy_token_file`, the token Atty's own tools use. Commands can read the token they are given, so allow it only what scripts need. Set the certificate variables your languages use, such as `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS`, in `env`.
 
 Keep `/tmp` out of `writable_paths`. Atty's agent process runs outside the sandbox and uses `/tmp`, so a script able to write there might affect it. Use a separate directory.
+
+## Skills and Commands
+
+Atty works mostly through shell commands. A skill is a Markdown file that explains when and how to use one. Atty always knows each skill's name and description, and reads the rest only when a task needs it.
+
+The default skills are in `internal/skills/defaults/`, embedded in the binary. To add your own, set `pi.skills_dir` in the JSON configuration to a directory that contains `NAME/SKILL.md` files. A skill there replaces the default of the same name.
+
+- The `history` skill covers `attache history`, and the `research` skill covers `attache research`. Attaché adds its own command to the end of `PATH` in the sandbox, so both always work.
+- Each agent process has its own socket in `runtime/conversations` in the state directory, and `ATTACHE_CONVERSATION_SOCKET` names it. That is how Attaché knows which Conversation runs a command, without giving Atty a token. The sandbox hides the sockets of all other Conversations.
+- Scheduled scripts belong to no Conversation. Their commands use the same socket as `notify-user`, and research needs `--for NAME` or `--for household`.
 
 ## Notifying People from Scripts
 

@@ -29,6 +29,8 @@ type Policy struct {
 	HiddenFiles   []string `json:"hidden_files"`
 	HiddenDirs    []string `json:"hidden_dirs"`
 	HiddenGlobs   []string `json:"hidden_globs"`
+	// ConversationSocketsDir is hidden, except for the socket of the Conversation that runs a command.
+	ConversationSocketsDir string `json:"conversation_sockets_dir,omitempty"`
 
 	Env            map[string]string `json:"env,omitempty"`
 	CommandTimeout config.Duration   `json:"command_timeout,omitempty"`
@@ -74,6 +76,9 @@ func PolicyFromConfig(cfg *config.Config, configPath string) *Policy {
 			p.HiddenDirs = appendUnique(p.HiddenDirs, abs)
 		}
 	}
+
+	p.ConversationSocketsDir = absClean(cfg.ConversationSocketsDir())
+	p.HiddenDirs = appendUnique(p.HiddenDirs, p.ConversationSocketsDir)
 
 	// Configured hidden paths: classify existing directories as HiddenDirs, existing files as HiddenFiles,
 	// and non-existent entries with trailing slash as HiddenDirs (otherwise HiddenFiles; CheckPath blocks

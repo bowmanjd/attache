@@ -112,16 +112,11 @@ type Settings struct {
 }
 
 func (s *Service) member(name string) (string, error) {
-	entry, ok := s.roster.LookupMember(name)
-	if !ok {
-		for _, m := range s.roster.Members {
-			if strings.EqualFold(m.DisplayName, strings.TrimSpace(name)) {
-				return m.Name, nil
-			}
-		}
-		return "", fmt.Errorf("%w: unknown person %q; use one of: %s", ErrInvalid, name, strings.Join(s.roster.Names(), ", "))
+	found, err := s.roster.FindMember(name)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
-	return entry.Name, nil
+	return found, nil
 }
 
 func (s *Service) Settings(ctx context.Context, name string) (Settings, error) {

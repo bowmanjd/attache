@@ -26,10 +26,12 @@ import (
 	"github.com/bowmanjd/attache/internal/history"
 	"github.com/bowmanjd/attache/internal/httpapi"
 	"github.com/bowmanjd/attache/internal/jail"
+	"github.com/bowmanjd/attache/internal/localsocket"
 	"github.com/bowmanjd/attache/internal/notify"
 	"github.com/bowmanjd/attache/internal/prompts"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/research"
+	"github.com/bowmanjd/attache/internal/skills"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/voice"
 	"github.com/bowmanjd/attache/internal/web"
@@ -67,7 +69,7 @@ func run(args []string) error {
 
 func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: attache <serve|jail-shell|check-path|notify-user|token|show|ask|conversations|status|model|prompts> [flags]")
+		return errors.New("usage: attache <serve|jail-shell|check-path|notify-user|history|research|token|show|ask|conversations|status|model|prompts> [flags]")
 	}
 	switch args[0] {
 	case "serve":
@@ -78,6 +80,10 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return runCheckPath(args[1:])
 	case "notify-user":
 		return runNotifyUser(args[1:], stdin, stdout, stderr)
+	case "history":
+		return runHistory(args[1:], stdout, stderr)
+	case "research":
+		return runResearch(args[1:], stdin, stdout, stderr)
 	case "token":
 		return runToken(args[1:], stdout, stderr)
 	case "show":
@@ -291,10 +297,15 @@ func runServe(args []string, stderr io.Writer) error {
 		}
 	}
 
-	var skills []string
-	if cfg.Pi.SkillsDir != "" {
-		skills = append(skills, cfg.Pi.SkillsDir)
+	if err := skills.Materialize(cfg.DefaultSkillsDir()); err != nil {
+		return err
 	}
+	// The first skill with a name is used, so the configured directory can replace a default.
+	var skillDirs []string
+	if cfg.Pi.SkillsDir != "" {
+		skillDirs = append(skillDirs, cfg.Pi.SkillsDir)
+	}
+	skillDirs = append(skillDirs, cfg.DefaultSkillsDir())
 
 	st, err := store.Open(cfg.DBPath())
 	if err != nil {
@@ -340,7 +351,7 @@ func runServe(args []string, stderr io.Writer) error {
 		SessionsDir:    cfg.SessionsDir(),
 		Extensions:     extList,
 		VoiceExtension: voiceExtPath,
-		Skills:         skills,
+		Skills:         skillDirs,
 		Tools:          cfg.Pi.Tools,
 		Provider:       cfg.Pi.Provider,
 		Model:          cfg.Pi.Model,
@@ -356,6 +367,7 @@ func runServe(args []string, stderr io.Writer) error {
 		CABundleFile:   cfg.Pi.CABundleFile,
 		NoProxy:        cfg.Pi.NoProxy,
 		IdleTimeout:    cfg.Pi.IdleTimeout.Duration,
+		SocketsDir:     jailPolicy.ConversationSocketsDir,
 		OnEvent:        chatSvc.HandleAgentEvent,
 	})
 	chatSvc.SetAgentManager(mgr)
@@ -407,6 +419,7 @@ func runServe(args []string, stderr io.Writer) error {
 		History:        history.New(st),
 		AgentCallbacks: mgr,
 	})
+	mgr.SetCommandHandler(api.ServeAgentCommand)
 	ui, err := web.New(web.Options{
 		Auth:    authSvc,
 		Chat:    chatSvc,
@@ -442,10 +455,14 @@ func runServe(args []string, stderr io.Writer) error {
 		close(errCh)
 	}()
 	researchSvc.Resume()
-	if notifySrv, err := notifySvc.Listen(notify.SocketPath(cfg.StateDir)); err != nil {
-		slog.Warn("scripts cannot send notifications", "error", err)
+	scripts := http.NewServeMux()
+	scripts.Handle("/", notifySvc.Handler())
+	scripts.Handle("/history/", api.ScriptCommands())
+	scripts.Handle("/research/", api.ScriptCommands())
+	if scriptSrv, err := localsocket.Listen(notify.SocketPath(cfg.StateDir), scripts); err != nil {
+		slog.Warn("scripts cannot reach Attaché", "error", err)
 	} else {
-		defer notifySrv.Close()
+		defer scriptSrv.Close()
 	}
 
 	select {

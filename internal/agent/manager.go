@@ -10,14 +10,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/bowmanjd/attache/internal/localsocket"
 	"github.com/bowmanjd/attache/internal/thinking"
 )
 
@@ -146,8 +150,14 @@ type ManagerConfig struct {
 	IdleTimeout    time.Duration
 	ShutdownGrace  time.Duration
 	ExtraEnv       []string
-	OnEvent        func(Event)
+	// SocketsDir holds one socket for each running agent process, where its shell
+	// commands reach CommandHandler. Empty turns the sockets off.
+	SocketsDir string
+	OnEvent    func(Event)
 }
+
+// CommandHandler answers a shell command that belongs to the Conversation in scope.
+type CommandHandler func(w http.ResponseWriter, r *http.Request, scope CallbackScope)
 
 // Manager coordinates per-Conversation agent child processes.
 // This package is the sole boundary knowing the pi --mode rpc wire protocol.
@@ -159,6 +169,7 @@ type Manager struct {
 	actors       map[string]*actor
 	tokens       map[string]*actor
 	cmdSeq       atomic.Uint64
+	commands     atomic.Pointer[CommandHandler]
 }
 
 func NewManager(cfg ManagerConfig) *Manager {
@@ -173,6 +184,11 @@ func NewManager(cfg ManagerConfig) *Manager {
 	}
 	if cfg.ShutdownGrace <= 0 {
 		cfg.ShutdownGrace = defaultShutdownGrace
+	}
+	// Keep the directory itself, because running sandboxes have mounted over it.
+	stale, _ := filepath.Glob(filepath.Join(cfg.SocketsDir, "*.sock"))
+	for _, path := range stale {
+		_ = os.Remove(path)
 	}
 	return &Manager{
 		cfg:    cfg,
@@ -222,6 +238,46 @@ func (m *Manager) HasActiveTurnsExcluding(excludeConvID string) bool {
 		}
 	}
 	return false
+}
+
+// SetCommandHandler sets what answers the shell commands of every agent process.
+func (m *Manager) SetCommandHandler(h CommandHandler) {
+	m.commands.Store(&h)
+}
+
+// listenForCommands opens the socket of one agent process. Whoever can open it
+// speaks for that process's Conversation, so the sandbox shows a command no other.
+func (m *Manager) listenForCommands(token string) (*http.Server, string) {
+	if m.cfg.SocketsDir == "" {
+		return nil, ""
+	}
+	path := filepath.Join(m.cfg.SocketsDir, randomHex(8)+".sock")
+	srv, err := localsocket.Listen(path, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler := m.commands.Load()
+		scope, err := m.BeginCallback(token)
+		if err != nil || handler == nil {
+			http.Error(w, "this conversation is not accepting commands", http.StatusServiceUnavailable)
+			return
+		}
+		defer m.EndCallback(token)
+		(*handler)(w, r, scope)
+	}))
+	if err != nil {
+		slog.Warn("shell commands cannot reach Attaché", "error", err)
+		return nil, ""
+	}
+	return srv, path
+}
+
+// SocketForTest exposes the socket path of a running agent process.
+func (m *Manager) SocketForTest(conversationID string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, ok := m.actors[conversationID]
+	if !ok {
+		return "", false
+	}
+	return a.socketPath, true
 }
 
 // ActiveTokenForTest exposes the per-process ephemeral callback token for automated tests.
@@ -690,6 +746,16 @@ func (m *Manager) spawnLocked(spec ConversationSpec) (*actor, error) {
 	token := randomHex(24)
 	cmd := exec.Command(m.cfg.Binary, args...)
 	cmd.Env = m.buildChildEnv(spec, token)
+	commands, socketPath := m.listenForCommands(token)
+	if commands != nil {
+		cmd.Env = append(cmd.Env, localsocket.ConversationEnv+"="+socketPath)
+	}
+	started := false
+	defer func() {
+		if !started && commands != nil {
+			_ = commands.Close()
+		}
+	}()
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -704,6 +770,7 @@ func (m *Manager) spawnLocked(spec ConversationSpec) (*actor, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start agent process: %w", err)
 	}
+	started = true
 	setChildOOMScoreAdj(cmd.Process.Pid, childOOMScoreAdj)
 
 	browserProfile := spec.BrowserProfile
@@ -722,6 +789,8 @@ func (m *Manager) spawnLocked(spec ConversationSpec) (*actor, error) {
 			Origin:           spec.Origin,
 			VoiceSatelliteID: spec.VoiceSatelliteID,
 		},
+		commands:    commands,
+		socketPath:  socketPath,
 		cmd:         cmd,
 		stdin:       stdin,
 		stdout:      stdout,
@@ -835,6 +904,8 @@ type actor struct {
 	conversationID string
 	token          string
 	scope          CallbackScope
+	commands       *http.Server // nil without a socket
+	socketPath     string
 
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
@@ -988,6 +1059,9 @@ func (a *actor) readLoop() {
 		a.pendingMu.Unlock()
 
 		a.mgr.removeActor(a)
+		if a.commands != nil {
+			_ = a.commands.Close()
+		}
 		close(a.stopIdleCh)
 		close(a.doneCh)
 

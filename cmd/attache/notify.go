@@ -2,20 +2,18 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
-	"syscall"
 	"time"
 
+	"github.com/bowmanjd/attache/internal/localsocket"
 	"github.com/bowmanjd/attache/internal/notify"
 )
 
@@ -39,6 +37,34 @@ Use - as the message to read it from standard input.
 // socketWait covers a restart of the gateway.
 var socketWait = 60 * time.Second
 
+// parseAnywhere parses options before, between and after ordinary arguments,
+// and returns the ordinary ones. The flag package stops at the first of those.
+func parseAnywhere(fs *flag.FlagSet, args []string) ([]string, error) {
+	var words []string
+	for rest := args; ; {
+		if err := fs.Parse(rest); err != nil {
+			return nil, err
+		}
+		if fs.NArg() == 0 {
+			return words, nil
+		}
+		words = append(words, fs.Arg(0))
+		rest = fs.Args()[1:]
+	}
+}
+
+// scriptSocket is where scripts that belong to no Conversation reach the service.
+func scriptSocket() (string, error) {
+	if path := strings.TrimSpace(os.Getenv("ATTACHE_NOTIFY_SOCKET")); path != "" {
+		return path, nil
+	}
+	cfg, err := localConfig("", "")
+	if err != nil {
+		return "", err
+	}
+	return notify.SocketPath(cfg.StateDir), nil
+}
+
 func runNotifyUser(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("notify-user", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -50,39 +76,21 @@ func runNotifyUser(args []string, stdin io.Reader, stdout, stderr io.Writer) err
 	set := fs.String("set", "", "channels to save")
 	show := fs.Bool("settings", false, "show saved settings")
 
-	// The flag package stops at the first ordinary argument, but options after
-	// the message must not become part of it.
-	var words []string
-	for rest := args; ; {
-		if err := fs.Parse(rest); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return nil
-			}
-			return err
-		}
-		if fs.NArg() == 0 {
-			break
-		}
-		words = append(words, fs.Arg(0))
-		rest = fs.Args()[1:]
+	words, err := parseAnywhere(fs, args)
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	if err != nil {
+		return err
 	}
 
 	path := strings.TrimSpace(*socket)
 	if path == "" {
-		path = strings.TrimSpace(os.Getenv("ATTACHE_NOTIFY_SOCKET"))
-	}
-	if path == "" {
-		cfg, err := localConfig("", "")
-		if err != nil {
+		if path, err = scriptSocket(); err != nil {
 			return err
 		}
-		path = notify.SocketPath(cfg.StateDir)
 	}
-	client := &http.Client{Transport: &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialSocket(ctx, path)
-		},
-	}}
+	client := localsocket.Client(path, socketWait)
 
 	if *show || *set != "" {
 		if len(words) != 1 {
@@ -142,22 +150,6 @@ func runNotifyUser(args []string, stdin io.Reader, stdout, stderr io.Writer) err
 		return &exitError{code: 1}
 	}
 	return nil
-}
-
-func dialSocket(ctx context.Context, path string) (net.Conn, error) {
-	deadline := time.Now().Add(socketWait)
-	for {
-		conn, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
-		restarting := errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
-		if err == nil || !restarting || time.Now().After(deadline) {
-			return conn, err
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
 }
 
 func callSocket(client *http.Client, method, path string, body, into any) error {

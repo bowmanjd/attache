@@ -159,15 +159,15 @@ func TestAgentReadsLongConversationInParts(t *testing.T) {
 	token := env.agentToken(t, "alice", "web")
 
 	first, _ := env.callHistory(t, token, "read", map[string]any{"id": id})
-	if !strings.Contains(first, "two é") || strings.Contains(first, "three é") || !strings.Contains(first, "start_at 3. The end is 4.") {
+	if !strings.Contains(first, "two é") || strings.Contains(first, "three é") || !strings.Contains(first, "--start 3. The end is 4.") {
 		t.Errorf("first part ends with %q", first[max(0, len(first)-200):])
 	}
 	second, _ := env.callHistory(t, token, "read", map[string]any{"id": id, "start_at": 3})
-	if strings.Contains(second, "two é") || !strings.Contains(second, "three é") || !strings.Contains(second, "start_at 4") {
+	if strings.Contains(second, "two é") || !strings.Contains(second, "three é") || !strings.Contains(second, "--start 4") {
 		t.Errorf("second part ends with %q", second[max(0, len(second)-200):])
 	}
 	last, _ := env.callHistory(t, token, "read", map[string]any{"id": id, "start_at": 4})
-	if !strings.Contains(last, "[5004 more characters]") || strings.Contains(last, "start_at") {
+	if !strings.Contains(last, "[5004 more characters]") || strings.Contains(last, "--start") {
 		t.Errorf("last part ends with %q", last[max(0, len(last)-200):])
 	}
 }

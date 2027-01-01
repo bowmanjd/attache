@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/bowmanjd/attache/internal/localsocket"
 )
 
 // timeoutExitCode matches the coreutils timeout command.
@@ -86,13 +88,36 @@ func (p *Policy) commandEnv(environ []string) []string {
 	return out
 }
 
+// withOwnCommand puts attache last on PATH, because the default skills use it.
+func withOwnCommand(env []string) []string {
+	exe, err := os.Executable()
+	if err != nil {
+		return env
+	}
+	path := filepath.Dir(exe)
+	if configured := envValue(env, "PATH"); configured != "" {
+		path = configured + string(os.PathListSeparator) + path
+	}
+	return append(env, "PATH="+path)
+}
+
+// envValue returns the last value of k, which is the one a process sees.
+func envValue(env []string, k string) string {
+	for _, entry := range slices.Backward(env) {
+		if name, value, _ := strings.Cut(entry, "="); name == k {
+			return value
+		}
+	}
+	return ""
+}
+
 func isAllowedShellEnv(k string) bool {
 	if strings.HasPrefix(k, "LC_") {
 		return true
 	}
 	switch k {
 	case "PATH", "HOME", "LANG", "TZ", "TMPDIR", "TERM", "USER", "LOGNAME",
-		"ATTACHE_MEMBER", "SSL_CERT_FILE":
+		"ATTACHE_MEMBER", "SSL_CERT_FILE", localsocket.ConversationEnv:
 		return true
 	}
 	return false
@@ -101,7 +126,8 @@ func isAllowedShellEnv(k string) bool {
 // BuildBwrapArgs constructs the bubblewrap invocation enforcing this policy.
 // Mounts are ordered from coarsest to most specific: read-only root, writable
 // binds, then hidden masks so hidden secrets inside writable parents stay masked.
-func (p *Policy) BuildBwrapArgs(cwd string, argv []string) []string {
+// A non-empty socket is the one file shown inside the hidden sockets directory.
+func (p *Policy) BuildBwrapArgs(cwd, socket string, argv []string) []string {
 	args := []string{
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
@@ -153,6 +179,9 @@ func (p *Policy) BuildBwrapArgs(cwd string, argv []string) []string {
 	}
 	for _, hf := range hiddenFiles {
 		args = append(args, "--ro-bind", "/dev/null", hf)
+	}
+	if socket != "" && filepath.Dir(filepath.Clean(socket)) == p.ConversationSocketsDir {
+		args = append(args, "--bind-try", socket, socket)
 	}
 
 	args = append(args,
@@ -214,7 +243,7 @@ func (p *Policy) RunShell(ctx context.Context, req ShellRequest) (int, error) {
 				return 1, fmt.Errorf("bwrap not found on PATH (set sandbox.enabled=false for local dev without bwrap): %w", err)
 			}
 		}
-		bwrapArgs := p.BuildBwrapArgs(absCwd, argv)
+		bwrapArgs := p.BuildBwrapArgs(absCwd, envValue(baseEnv, localsocket.ConversationEnv), argv)
 		cmd = exec.CommandContext(ctx, bwrapBin, bwrapArgs...)
 	} else {
 		cmd = exec.CommandContext(ctx, argv[0], argv[1:]...)
@@ -226,7 +255,7 @@ func (p *Policy) RunShell(ctx context.Context, req ShellRequest) (int, error) {
 	if err != nil && req.Stderr != nil {
 		fmt.Fprintf(req.Stderr, "Continuing without the credential proxy: %v\n", err)
 	}
-	cmd.Env = append(cmd.Env, proxyEnv...)
+	cmd.Env = withOwnCommand(append(cmd.Env, proxyEnv...))
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Stdin = req.Stdin
 	cmd.Stdout = req.Stdout

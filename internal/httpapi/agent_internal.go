@@ -27,7 +27,7 @@ func WithAgentScope(ctx context.Context, scope agent.CallbackScope) context.Cont
 
 func AgentScopeFromContext(ctx context.Context) (agent.CallbackScope, bool) {
 	scope, ok := ctx.Value(agentScopeContextKey).(agent.CallbackScope)
-	return scope, ok && scope.ConversationID != ""
+	return scope, ok
 }
 
 // AgentMiddleware enforces loopback RemoteAddr and ephemeral ATTACHE_AGENT_TOKEN

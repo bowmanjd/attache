@@ -25,6 +25,11 @@ import (
 
 func TestMain(m *testing.M) {
 	fakepi.MaybeRun()
+	// Lets a sandboxed command run this test binary as if it were attache.
+	if os.Getenv("ATTACHE_TEST_CLI") != "" {
+		main()
+		os.Exit(0)
+	}
 	os.Exit(m.Run())
 }
 

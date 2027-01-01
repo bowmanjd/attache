@@ -1281,6 +1281,7 @@ func (s *Service) SlashMenuCommands(ctx context.Context, memberID, conversationI
 			skillDirs = append(skillDirs, filepath.Join(agentDir, "skills"))
 		}
 	}
+	skillDirs = append(skillDirs, s.cfg.DefaultSkillsDir())
 	for _, dir := range skillDirs {
 		for _, sc := range discoverDiskSkills(dir) {
 			addUnique(sc)
