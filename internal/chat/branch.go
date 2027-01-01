@@ -86,6 +86,7 @@ func (s *Service) BranchConversation(ctx context.Context, memberID, conversation
 	}
 
 	branch, err := s.store.CreateBranch(ctx, store.BranchParams{
+		SourceID:      conv.ID,
 		Owner:         memberID,
 		Title:         strings.TrimSuffix(conv.Title, branchTitleSuffix) + branchTitleSuffix,
 		TitleSource:   conv.TitleSource,
@@ -100,6 +101,34 @@ func (s *Service) BranchConversation(ctx context.Context, memberID, conversation
 	s.syncTranscript(ctx, branch)
 	s.publishConvEvent(ctx, events.TypeConversationUpdated, branch.ID, branch.Participants, branch)
 	return branch, nil
+}
+
+// BranchOrigin says where a branch came from.
+type BranchOrigin struct {
+	LastCopiedMessageID int64
+	// Source is nil if the Member cannot open the original Conversation or it was deleted.
+	Source *store.Conversation
+}
+
+// GetBranchOrigin returns nil for a Conversation that is not a branch.
+func (s *Service) GetBranchOrigin(ctx context.Context, memberID, conversationID string) (*BranchOrigin, error) {
+	branch, err := s.store.GetBranch(ctx, conversationID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	origin := &BranchOrigin{LastCopiedMessageID: branch.LastCopiedMessageID}
+	if branch.SourceID != "" {
+		source, err := s.GetConversation(ctx, memberID, branch.SourceID)
+		if err == nil {
+			origin.Source = &source
+		} else if !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+	}
+	return origin, nil
 }
 
 // branchPoint returns the last turn and the last Message ID to copy when branching

@@ -52,6 +52,8 @@ type Conversation struct {
 	UnreadCount        int      `json:"unread_count"`
 	LastReadMessageID  *int64   `json:"last_read_message_id,omitempty"`
 	Muted              bool     `json:"muted"`
+	// IsBranch is only set by ListConversations.
+	IsBranch bool `json:"-"`
 }
 
 type Attachment struct {
@@ -627,6 +629,9 @@ func (s *Store) ListMemberSentMessages(ctx context.Context, conversationID, memb
 	return out, nil
 }
 
+// ListConversations returns the most recently updated Conversations first. One that
+// the Member branched from is listed as if it was updated when the branch was created,
+// so that it appears directly below the new branch.
 func (s *Store) ListConversations(ctx context.Context, memberID string, opts ConversationListOptions) ([]Conversation, error) {
 	limit := opts.Limit
 	if limit <= 0 || limit > 200 {
@@ -687,11 +692,17 @@ func (s *Store) ListConversations(ctx context.Context, memberID string, opts Con
 		       (SELECT COUNT(*) FROM messages m
 		        WHERE m.conversation_id = c.id
 		          AND m.id > COALESCE(p.last_read_message_id, 0)
-		          AND NOT (m.sender_kind = 'member' AND COALESCE(m.sender_id, '') = p.member_id))
+		          AND NOT (m.sender_kind = 'member' AND COALESCE(m.sender_id, '') = p.member_id)),
+		       EXISTS (SELECT 1 FROM conversation_branches b WHERE b.conversation_id = c.id)
 		FROM conversations c
 		JOIN participants p ON p.conversation_id = c.id
 		WHERE ` + strings.Join(where, " AND ") + `
-		ORDER BY c.updated_at DESC, c.id DESC
+		ORDER BY MAX(c.updated_at, COALESCE((
+		         SELECT MAX(bc.created_at)
+		         FROM conversation_branches b
+		         JOIN conversations bc ON bc.id = b.conversation_id
+		         WHERE b.source_id = c.id AND bc.owner = p.member_id
+		     ), '')) DESC, c.rowid DESC
 		LIMIT ?`
 	args = append(args, limit)
 
@@ -1417,7 +1428,7 @@ func scanConversationWithUnread(r rowScanner, preview *string, lastRead *sql.Nul
 	err := r.Scan(
 		&c.ID, &c.Owner, &c.Title, &c.TitleSource, &c.Origin,
 		&voiceSat, &agentFile, &modelOverride, &c.ThinkingLevel,
-		&c.GroupReplyMode, &archivedAt, &c.CreatedAt, &c.UpdatedAt, preview, lastRead, mutedInt, unread,
+		&c.GroupReplyMode, &archivedAt, &c.CreatedAt, &c.UpdatedAt, preview, lastRead, mutedInt, unread, &c.IsBranch,
 	)
 	if err != nil {
 		return Conversation{}, err

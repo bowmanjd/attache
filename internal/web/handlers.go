@@ -181,8 +181,8 @@ type pageData struct {
 	Sidebar        sidebarView
 	EventsURL      string
 	Active         *store.Conversation
-	Messages       []messageView
-	HistoryLoader  historyLoaderData
+	MessageList    template.HTML
+	FocusComposer  bool
 	IsStreaming    bool
 	StreamStatus   string
 	SlashCommands  []agent.SlashCommand
@@ -606,20 +606,13 @@ func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	loader := historyLoaderData{
-		ConversationID: convID,
-		HasMore:        page.HasMore,
-	}
-	if page.HasMore && len(page.Messages) > 0 {
-		loader.NextBefore = page.Messages[0].ID
-	}
-
 	sentHistory, _ := s.chat.ListMemberSentMessages(r.Context(), member, convID, 50)
 	var newestID int64
 	if n := len(page.Messages); n > 0 {
 		newestID = page.Messages[n-1].ID
 	}
 	modelState, _ := s.chat.ModelsStateForUI(r.Context(), member, convID)
+	origin := s.branchOrigin(r.Context(), member, convID)
 
 	s.renderPage(w, pageData{
 		Member:         member,
@@ -634,8 +627,8 @@ func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) 
 			"seen":            {strconv.FormatInt(newestID, 10)},
 		}.Encode(),
 		Active:         &active,
-		Messages:       s.toMessageViews(page.Messages, active.Participants, active.Owner),
-		HistoryLoader:  loader,
+		MessageList:    s.renderMessageList(active, origin, page, 0),
+		FocusComposer:  branchIsUnused(origin, newestID),
 		IsStreaming:    s.chat.IsStreaming(convID),
 		StreamStatus:   s.chat.StreamStatus(convID),
 		SlashCommands:  s.chat.SlashMenuCommands(r.Context(), member, convID),
@@ -997,19 +990,9 @@ func (s *Server) handleOlderMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	conv, _ := s.chat.GetConversation(r.Context(), member, convID)
-	var out strings.Builder
-	if page.HasMore && len(page.Messages) > 0 {
-		out.WriteString(s.renderHistoryLoaderHTML(historyLoaderData{
-			ConversationID: convID,
-			HasMore:        true,
-			NextBefore:     page.Messages[0].ID,
-		}))
-	}
-	for _, m := range page.Messages {
-		out.WriteString(s.renderMessageHTML(m, conv.Participants, conv.Owner))
-	}
+	list := s.renderMessageList(conv, s.branchOrigin(r.Context(), member, convID), page, before)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(out.String()))
+	_, _ = w.Write([]byte(list))
 }
 
 func (s *Server) handleMessageStepsHTML(w http.ResponseWriter, r *http.Request) {
@@ -1836,22 +1819,8 @@ func (s *Server) renderResyncPartials(ctx context.Context, member, profile, acti
 			out.WriteString(`<hx-partial hx-target="#stream-trailing" hx-swap="innerHTML"></hx-partial>`)
 			out.WriteString(streamStatusPartial(s.chat.StreamStatus(activeConvID)))
 			out.WriteString(`<hx-partial hx-target="#message-list" hx-swap="innerHTML">`)
-			if page.HasMore && len(page.Messages) > 0 {
-				out.WriteString(s.renderHistoryLoaderHTML(historyLoaderData{
-					ConversationID: activeConvID,
-					HasMore:        true,
-					NextBefore:     page.Messages[0].ID,
-				}))
-			}
-			var participants []string
-			var owner string
-			if conv, err := s.chat.GetConversation(ctx, member, activeConvID); err == nil {
-				participants = conv.Participants
-				owner = conv.Owner
-			}
-			for _, m := range page.Messages {
-				out.WriteString(s.renderMessageHTML(m, participants, owner))
-			}
+			conv, _ := s.chat.GetConversation(ctx, member, activeConvID)
+			out.WriteString(string(s.renderMessageList(conv, s.branchOrigin(ctx, member, activeConvID), page, 0)))
 			out.WriteString(`</hx-partial>`)
 			out.WriteString(s.renderPresenceBarPartial(s.buildPresenceBar(activeConvID, member)))
 		}
@@ -1877,14 +1846,6 @@ func (s *Server) renderTemplate(w http.ResponseWriter, name string, data any) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = buf.WriteTo(w)
-}
-
-func (s *Server) toMessageViews(msgs []store.Message, participants []string, owner string) []messageView {
-	views := make([]messageView, 0, len(msgs))
-	for _, m := range msgs {
-		views = append(views, s.toMessageView(m, participants, owner))
-	}
-	return views
 }
 
 func (s *Server) toMessageView(m store.Message, participants []string, owner string) messageView {
@@ -2027,12 +1988,6 @@ func parseUIVisible(raw string, defaultVal bool) bool {
 	default:
 		return defaultVal
 	}
-}
-
-func (s *Server) renderHistoryLoaderHTML(data historyLoaderData) string {
-	var buf bytes.Buffer
-	_ = s.tmpl.ExecuteTemplate(&buf, "history_loader", data)
-	return buf.String()
 }
 
 func (s *Server) renderArchivedBannerPartial(conv store.Conversation) string {

@@ -64,6 +64,8 @@ The ⋮ menu of a message offers these actions besides Delete:
 
 A branch holds copies of everything up to the end of the message's turn, meaning Atty's answer and what Atty did for it. Atty remembers those turns, and the original Conversation does not change. Only the person who branches takes part in the new Conversation, even if the original is shared, and Atty follows that person's instructions there. Deleting a message in one of the two Conversations leaves the copy in the other.
 
+A line below the copied messages links to the original. The chat list marks branches with 🌿 and shows a new branch directly above its original. That only changes the order for the person who branched.
+
 ## Deleting Messages
 
 Delete in the ⋮ menu of a message deletes the turn it belongs to, for example after someone pasted a password. A turn is what Atty was sent at one time, plus everything Atty thought, did and answered. A message that Atty has not been sent is deleted alone. The dialog lists the messages before deleting them. `DELETE /api/v1/conversations/{id}/messages/{msg_id}/turn` does the same.

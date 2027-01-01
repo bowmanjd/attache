@@ -2,6 +2,7 @@
 {{range .Items}}
 <li id="chat-{{.ID}}" data-conversation-id="{{.ID}}" data-unread="{{.UnreadCount}}">
   <a href="/c/{{.ID}}"{{if eq .ID $.ActiveID}} aria-current="page"{{end}}>
+    {{if .IsBranch}}<small title="Branch of another chat">🌿</small>{{end}}
     <span>{{.Title}}</span>
     {{if .Muted}}<small title="Notifications muted">🔕</small>{{end}}
     {{if .ArchivedAt}}<small title="Archived">🗄️</small>{{end}}
@@ -352,6 +353,10 @@
   <button type="button" hx-get="/ui/conversations/{{.ConversationID}}/messages?before={{.NextBefore}}" hx-target="#history-loader" hx-swap="outerHTML">Load older messages</button>
 </div>
 {{end}}
+{{end}}
+
+{{define "branch_note"}}
+<p class="branch-note">🌿 Branched from {{if .}}<a href="/c/{{.ID}}">{{.Title}}</a>{{else}}another chat{{end}}. New messages here don't affect that chat.</p>
 {{end}}
 
 {{define "message"}}

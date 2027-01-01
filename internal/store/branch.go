@@ -2,10 +2,32 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 )
 
+// Branch says where a Conversation that began as a copy of another one came from.
+type Branch struct {
+	// SourceID is empty if the original Conversation was deleted.
+	SourceID            string
+	LastCopiedMessageID int64
+}
+
+// GetBranch returns ErrNotFound for a Conversation that is not a branch.
+func (s *Store) GetBranch(ctx context.Context, conversationID string) (Branch, error) {
+	var b Branch
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(source_id, ''), last_copied_message_id
+		FROM conversation_branches WHERE conversation_id = ?`, conversationID).Scan(&b.SourceID, &b.LastCopiedMessageID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Branch{}, ErrNotFound
+	}
+	return b, err
+}
+
 type BranchParams struct {
+	SourceID      string
 	Owner         string
 	Title         string
 	TitleSource   string
@@ -71,6 +93,11 @@ func (s *Store) CreateBranch(ctx context.Context, p BranchParams) (Conversation,
 		INSERT INTO participants (conversation_id, member_id, added_by, added_at, last_read_message_id)
 		VALUES (?, ?, ?, ?, ?)`, id, p.Owner, p.Owner, now, lastID); err != nil {
 		return Conversation{}, fmt.Errorf("insert participant: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO conversation_branches (conversation_id, source_id, last_copied_message_id)
+		VALUES (?, ?, ?)`, id, p.SourceID, lastID); err != nil {
+		return Conversation{}, fmt.Errorf("insert branch: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return Conversation{}, err

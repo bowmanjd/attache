@@ -84,10 +84,7 @@
       <attache-scroller>
         <div class="timeline">
           <div id="message-list">
-            {{template "history_loader" .HistoryLoader}}
-            {{range .Messages}}
-              {{template "message" .}}
-            {{end}}
+            {{.MessageList}}
           </div>
           <article class="message" data-variant="streaming" aria-live="polite">
             <p id="stream-status" class="status-line">{{.StreamStatus}}</p>
@@ -138,7 +135,7 @@
     <form id="composer-form" method="post" action="{{$url}}" hx-post="{{$url}}" hx-swap="none" hx-status:409="target:#confirm-dialog, swap:innerHTML">
       {{if not .Active}}<input type="hidden" name="owner" value="{{.Sidebar.Profile}}">{{end}}
       <ul class="attachment-previews" aria-label="Attached images" hidden></ul>
-      <textarea name="body" placeholder="Message Atty, @mention, or type / for commands…" aria-label="Message" rows="2"{{if not .Active}} autofocus{{end}}></textarea>
+      <textarea name="body" placeholder="Message Atty, @mention, or type / for commands…" aria-label="Message" rows="2"{{if or (not .Active) .FocusComposer}} autofocus{{end}}></textarea>
       <input type="file" accept="image/*" multiple hidden data-upload="files">
       <input type="file" accept="image/*" capture="environment" hidden data-upload="camera">
       <div class="toolbar">

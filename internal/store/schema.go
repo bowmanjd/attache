@@ -191,4 +191,12 @@ CREATE TABLE IF NOT EXISTS conversation_links (
 	created_at TEXT NOT NULL,
 	PRIMARY KEY (platform, external_channel_id)
 );
+
+CREATE TABLE IF NOT EXISTS conversation_branches (
+	conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+	source_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+	last_copied_message_id INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_conversation_branches_source ON conversation_branches(source_id);
 `
