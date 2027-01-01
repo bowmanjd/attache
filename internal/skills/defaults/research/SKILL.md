@@ -8,7 +8,7 @@ description: Start, check or cancel in-depth research with the attache research 
 Research runs on its own in a separate conversation and may take many minutes. The person is notified with a link to the result.
 
 ```sh
-attache research start --title "Heat pumps" - <<'EOF'
+attache research start --title "Heat pumps" <<'EOF'
 Complete instructions.
 EOF
 ```

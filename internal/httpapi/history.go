@@ -10,11 +10,6 @@ import (
 	"github.com/bowmanjd/attache/internal/history"
 )
 
-func (s *Server) registerHistoryRoutes(mux *http.ServeMux) {
-	s.RegisterAgentRoute(mux, "POST /internal/agent/history/search", historyHandler(s, (*history.Service).Search))
-	s.RegisterAgentRoute(mux, "POST /internal/agent/history/read", historyHandler(s, (*history.Service).Read))
-}
-
 // historyHandler answers in plain text, which is easier for a model to read than JSON.
 func historyHandler[Req any](s *Server, call func(*history.Service, context.Context, agent.CallbackScope, Req) (string, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

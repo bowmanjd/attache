@@ -24,11 +24,11 @@ const historyUsage = `usage:
 `
 
 const researchUsage = `usage:
-  attache research start --title TITLE TASK   start research in a conversation of its own
+  attache research start --title TITLE [TASK] start research in a conversation of its own
   attache research check [ID]                 list recent tasks, or show one with its result
   attache research cancel [ID]                cancel the newest running task, or a particular one
 
-Use - as the task to read it from standard input.
+Without TASK, the task is read from standard input.
 `
 
 func runHistory(args []string, stdout, stderr io.Writer) error {
@@ -74,7 +74,7 @@ func runHistory(args []string, stdout, stderr io.Writer) error {
 func runResearch(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	action, args := splitAction(args)
 	fs := newCommandFlags("research", researchUsage, stderr)
-	forName := fs.String("for", "", "person the research is for, or household; only outside a conversation")
+	forName := fs.String("for", "", "person the research is for, or household; needed only outside a conversation")
 	path := "/research/" + action
 
 	switch action {
@@ -86,10 +86,10 @@ func runResearch(args []string, stdin io.Reader, stdout, stderr io.Writer) error
 		if err != nil {
 			return ignoreHelp(err)
 		}
-		if len(words) != 1 {
-			return errors.New("give the task as one quoted argument, or - to read it from standard input\n" + researchUsage)
+		if len(words) > 1 {
+			return errors.New("quote the task, or give it on standard input\n" + researchUsage)
 		}
-		if req.Task = words[0]; req.Task == "-" {
+		if req.Task = strings.Join(words, ""); req.Task == "" || req.Task == "-" {
 			raw, err := io.ReadAll(stdin)
 			if err != nil {
 				return fmt.Errorf("read task: %w", err)
@@ -215,11 +215,9 @@ func callAttache(path, forName string, body any) ([]byte, error) {
 			return nil, err
 		}
 		wait = socketWait
-		if forName != "" {
-			path += "?for=" + url.QueryEscape(forName)
-		}
-	} else if forName != "" {
-		return nil, errors.New("leave out --for: inside a conversation, this is for the people in it")
+	}
+	if forName != "" {
+		path += "?for=" + url.QueryEscape(forName)
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {

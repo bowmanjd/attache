@@ -214,7 +214,13 @@ func newLiveVoiceTestEnv(t *testing.T, spillTimeout time.Duration) *liveVoiceTes
 		handler.ServeHTTP(w, r)
 	}))
 
+	// Socket paths have a short length limit, which t.TempDir can exceed.
+	socketsDir, err := os.MkdirTemp("", "sock")
+	if err != nil {
+		t.Fatal(err)
+	}
 	mgr := agent.NewManager(agent.ManagerConfig{
+		SocketsDir:     socketsDir,
 		Binary:         exe,
 		SessionsDir:    cfg.SessionsDir(),
 		VoiceExtension: voiceExtPath,
@@ -262,6 +268,7 @@ func newLiveVoiceTestEnv(t *testing.T, spillTimeout time.Duration) *liveVoiceTes
 		History:        history.New(st),
 		AgentCallbacks: mgr,
 	})
+	mgr.SetCommandHandler(api.ServeAgentCommand)
 	mux := http.NewServeMux()
 	authSvc.Register(mux)
 	api.Register(mux)
@@ -282,6 +289,7 @@ func newLiveVoiceTestEnv(t *testing.T, spillTimeout time.Duration) *liveVoiceTes
 		voiceSvc.Close()
 		chatSvc.Close()
 		_ = mgr.Shutdown(context.Background())
+		_ = os.RemoveAll(socketsDir)
 		hub.Close()
 		_ = st.Close()
 		env.proxySrv.Close()

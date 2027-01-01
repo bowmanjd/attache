@@ -285,11 +285,11 @@ func TestResearchFollowsTheSavedChoice(t *testing.T) {
 			t.Parallel()
 			env := newLiveVoiceTestEnv(t, 5*time.Second)
 			browser, _ := env.addPushDevice(t, "alice")
-			token := env.agentToken(t, "alice", "web")
+			socket := env.agentSocket(t, "alice", "web")
 			browser.expectCount(t, 1) // ordinary answers ignore the choice
 			env.choose(t, "alice", tc.choice)
 
-			res := env.startResearch(t, token, research.StartRequest{Task: "Compare heat pumps"})
+			res := env.startResearch(t, socket, research.StartRequest{Task: "Compare heat pumps"})
 			env.waitStatus(t, res.ConversationID, store.ResearchCompleted)
 			if tc.wantPush {
 				browser.expectCount(t, 1)

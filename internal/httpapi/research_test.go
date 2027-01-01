@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bowmanjd/attache/internal/chat"
+	"github.com/bowmanjd/attache/internal/localsocket"
 	"github.com/bowmanjd/attache/internal/push"
 	"github.com/bowmanjd/attache/internal/research"
 	"github.com/bowmanjd/attache/internal/store"
@@ -30,9 +31,9 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// agentToken returns the callback token of an agent process in a new
-// Conversation, which is what the agent's tools authenticate with.
-func (e *liveVoiceTestEnv) agentToken(t *testing.T, owner, origin string, participants ...string) string {
+// agentSocket returns the socket of an agent process in a new Conversation,
+// which is what the agent's commands use.
+func (e *liveVoiceTestEnv) agentSocket(t *testing.T, owner, origin string, participants ...string) string {
 	t.Helper()
 	conv, err := e.store.CreateConversation(context.Background(), store.CreateConversationParams{
 		Owner: owner, Title: "Asking", Origin: origin, Participants: participants,
@@ -43,19 +44,17 @@ func (e *liveVoiceTestEnv) agentToken(t *testing.T, owner, origin string, partic
 	if _, err := e.chat.DispatchWithPrompt(context.Background(), conv.ID, owner, "hello", ""); err != nil {
 		t.Fatal(err)
 	}
-	token, ok := e.agent.ActiveTokenForTest(conv.ID)
-	if !ok {
+	socket, ok := e.agent.SocketForTest(conv.ID)
+	if !ok || socket == "" {
 		t.Fatal("agent process is not running")
 	}
-	return token
+	return socket
 }
 
-func callResearch[Res any](t *testing.T, e *liveVoiceTestEnv, token, action string, req any) (Res, int) {
+func callResearch[Res any](t *testing.T, e *liveVoiceTestEnv, socket, action string, req any) (Res, int) {
 	t.Helper()
 	body, _ := json.Marshal(req)
-	r, _ := http.NewRequest(http.MethodPost, e.server.URL+"/internal/agent/research/"+action, bytes.NewReader(body))
-	r.Header.Set("Authorization", "Bearer "+token)
-	resp, err := http.DefaultClient.Do(r)
+	resp, err := localsocket.Client(socket, 0).Post("http://attache/research/"+action, "application/json", bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,12 +69,12 @@ func callResearch[Res any](t *testing.T, e *liveVoiceTestEnv, token, action stri
 	return out, resp.StatusCode
 }
 
-func (e *liveVoiceTestEnv) startResearch(t *testing.T, token string, req research.StartRequest) research.StartResponse {
+func (e *liveVoiceTestEnv) startResearch(t *testing.T, socket string, req research.StartRequest) research.StartResponse {
 	t.Helper()
 	if req.Title == "" {
 		req.Title = "Heat pumps"
 	}
-	res, status := callResearch[research.StartResponse](t, e, token, "start", req)
+	res, status := callResearch[research.StartResponse](t, e, socket, "start", req)
 	if status != http.StatusOK {
 		t.Fatalf("start = status %d", status)
 	}
@@ -136,10 +135,10 @@ func TestResearchFromWebChatNotifiesWithLink(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	token := env.agentToken(t, "alice", "web")
+	socket := env.agentSocket(t, "alice", "web")
 	browser.expectCount(t, 1) // the answer to "hello"
 
-	res := env.startResearch(t, token, research.StartRequest{Task: "Compare heat pumps"})
+	res := env.startResearch(t, socket, research.StartRequest{Task: "Compare heat pumps"})
 	if !res.Started || res.URL != "https://attache.example/c/"+res.ConversationID || !strings.Contains(res.Message, "alice") {
 		t.Fatalf("start = %+v", res)
 	}
@@ -153,12 +152,12 @@ func TestResearchFromWebChatNotifiesWithLink(t *testing.T) {
 	if err != nil || conv.Owner != "alice" || conv.Origin != "web" || len(conv.Participants) != 1 {
 		t.Fatalf("research conversation = %+v, %v; want alice's own", conv, err)
 	}
-	check, _ := callResearch[research.CheckResponse](t, env, token, "check", research.TaskRequest{ID: res.ConversationID})
+	check, _ := callResearch[research.CheckResponse](t, env, socket, "check", research.TaskRequest{ID: res.ConversationID})
 	if len(check.Tasks) != 1 || !strings.Contains(check.Tasks[0].Result, "Compare heat pumps") {
 		t.Fatalf("check = %+v", check)
 	}
 
-	bob := env.agentToken(t, "bob", "web")
+	bob := env.agentSocket(t, "bob", "web")
 	if list, _ := callResearch[research.CheckResponse](t, env, bob, "check", research.TaskRequest{}); len(list.Tasks) != 0 {
 		t.Fatalf("bob can list alice's research: %+v", list)
 	}
@@ -172,7 +171,7 @@ func TestResearchFromWebChatNotifiesWithLink(t *testing.T) {
 func TestResearchInGroupKeepsItsPeople(t *testing.T) {
 	t.Parallel()
 	env := newLiveVoiceTestEnv(t, 5*time.Second)
-	res := env.startResearch(t, env.agentToken(t, "alice", "web", "alice", "bob"), research.StartRequest{Task: "Find a campsite"})
+	res := env.startResearch(t, env.agentSocket(t, "alice", "web", "alice", "bob"), research.StartRequest{Task: "Find a campsite"})
 	conv, err := env.store.GetConversation(context.Background(), res.ConversationID)
 	if err != nil || len(conv.Participants) != 2 {
 		t.Fatalf("participants = %v, %v; want alice and bob", conv.Participants, err)
@@ -185,16 +184,16 @@ func TestResearchInGroupKeepsItsPeople(t *testing.T) {
 func TestResearchByUnknownSpeaker(t *testing.T) {
 	t.Parallel()
 	env := newLiveVoiceTestEnv(t, 5*time.Second)
-	token := env.agentToken(t, "household", "voice_live", "alice", "bob")
+	socket := env.agentSocket(t, "household", "voice_live", "alice", "bob")
 
-	if res := env.startResearch(t, token, research.StartRequest{Task: "SLOW"}); res.Started || !strings.Contains(res.Message, "Who is this?") {
+	if res := env.startResearch(t, socket, research.StartRequest{Task: "SLOW"}); res.Started || !strings.Contains(res.Message, "Who is this?") {
 		t.Fatalf("start = %+v, want a question", res)
 	}
-	res := env.startResearch(t, token, research.StartRequest{Task: "SLOW", ForEveryone: true})
+	res := env.startResearch(t, socket, research.StartRequest{Task: "SLOW", ForEveryone: true})
 	if !res.Started {
 		t.Fatalf("start = %+v", res)
 	}
-	if again := env.startResearch(t, token, research.StartRequest{Task: "SLOW", ForEveryone: true}); again.Started {
+	if again := env.startResearch(t, socket, research.StartRequest{Task: "SLOW", ForEveryone: true}); again.Started {
 		t.Fatal("a second task started while one was running")
 	}
 
@@ -212,8 +211,8 @@ func TestResearchByUnknownSpeaker(t *testing.T) {
 func TestIdentifiedSpeakersResearchCanBeCancelledByVoiceLater(t *testing.T) {
 	t.Parallel()
 	env := newLiveVoiceTestEnv(t, 5*time.Second)
-	res := env.startResearch(t, env.agentToken(t, "alice", "voice_live"), research.StartRequest{Task: "SLOW"})
-	kitchen := env.agentToken(t, "household", "voice_live", "alice", "bob")
+	res := env.startResearch(t, env.agentSocket(t, "alice", "voice_live"), research.StartRequest{Task: "SLOW"})
+	kitchen := env.agentSocket(t, "household", "voice_live", "alice", "bob")
 	if out, _ := callResearch[research.CheckResponse](t, env, kitchen, "check", research.TaskRequest{ID: res.ConversationID}); len(out.Tasks) != 1 || out.Tasks[0].Status != store.ResearchRunning {
 		t.Fatalf("check = %+v", out)
 	}
@@ -222,7 +221,7 @@ func TestIdentifiedSpeakersResearchCanBeCancelledByVoiceLater(t *testing.T) {
 	}
 	env.waitStatus(t, res.ConversationID, store.ResearchCancelled)
 
-	private := env.startResearch(t, env.agentToken(t, "alice", "web"), research.StartRequest{Task: "SLOW"})
+	private := env.startResearch(t, env.agentSocket(t, "alice", "web"), research.StartRequest{Task: "SLOW"})
 	if out, _ := callResearch[research.CancelResponse](t, env, kitchen, "cancel", research.TaskRequest{}); out.Cancelled {
 		t.Fatal("an unknown speaker cancelled research started in alice's web chat")
 	}
@@ -232,9 +231,9 @@ func TestIdentifiedSpeakersResearchCanBeCancelledByVoiceLater(t *testing.T) {
 func TestUnknownSpeakerCannotHearAnotherPersonsResult(t *testing.T) {
 	t.Parallel()
 	env := newLiveVoiceTestEnv(t, 5*time.Second)
-	res := env.startResearch(t, env.agentToken(t, "alice", "voice_live"), research.StartRequest{Task: "Find a campsite"})
+	res := env.startResearch(t, env.agentSocket(t, "alice", "voice_live"), research.StartRequest{Task: "Find a campsite"})
 	env.waitStatus(t, res.ConversationID, store.ResearchCompleted)
-	kitchen := env.agentToken(t, "household", "voice_live", "alice", "bob")
+	kitchen := env.agentSocket(t, "household", "voice_live", "alice", "bob")
 	out, _ := callResearch[research.CheckResponse](t, env, kitchen, "check", research.TaskRequest{ID: res.ConversationID})
 	if len(out.Tasks) != 1 || out.Tasks[0].Status != store.ResearchCompleted || out.Tasks[0].Result != "" {
 		t.Fatalf("check = %+v, want the status without alice's result", out)
@@ -244,7 +243,7 @@ func TestUnknownSpeakerCannotHearAnotherPersonsResult(t *testing.T) {
 func TestDelegatedVoiceResearchIsForTheHousehold(t *testing.T) {
 	t.Parallel()
 	env := newLiveVoiceTestEnv(t, 5*time.Second)
-	res := env.startResearch(t, env.agentToken(t, "household", "voice_delegation", "alice", "bob"), research.StartRequest{Task: "Find a campsite"})
+	res := env.startResearch(t, env.agentSocket(t, "household", "voice_delegation", "alice", "bob"), research.StartRequest{Task: "Find a campsite"})
 	conv, err := env.store.GetConversation(context.Background(), res.ConversationID)
 	if err != nil || conv.Owner != "household" || len(conv.Participants) != 2 {
 		t.Fatalf("research conversation = %+v, %v; want the household's", conv, err)
@@ -254,8 +253,8 @@ func TestDelegatedVoiceResearchIsForTheHousehold(t *testing.T) {
 func TestResearchCancelled(t *testing.T) {
 	t.Parallel()
 	for name, cancel := range map[string]func(*testing.T, *liveVoiceTestEnv, string, string){
-		"by tool": func(t *testing.T, env *liveVoiceTestEnv, token, _ string) {
-			if res, _ := callResearch[research.CancelResponse](t, env, token, "cancel", research.TaskRequest{}); !res.Cancelled {
+		"by command": func(t *testing.T, env *liveVoiceTestEnv, socket, _ string) {
+			if res, _ := callResearch[research.CancelResponse](t, env, socket, "cancel", research.TaskRequest{}); !res.Cancelled {
 				t.Fatalf("cancel = %+v", res)
 			}
 		},
@@ -268,9 +267,9 @@ func TestResearchCancelled(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			env := newLiveVoiceTestEnv(t, 5*time.Second)
-			token := env.agentToken(t, "household", "voice_live", "alice", "bob")
-			res := env.startResearch(t, token, research.StartRequest{Task: "SLOW", ForEveryone: true})
-			cancel(t, env, token, res.ConversationID)
+			socket := env.agentSocket(t, "household", "voice_live", "alice", "bob")
+			res := env.startResearch(t, socket, research.StartRequest{Task: "SLOW", ForEveryone: true})
+			cancel(t, env, socket, res.ConversationID)
 			env.waitStatus(t, res.ConversationID, store.ResearchCancelled)
 			waitFor(t, "the agent to stop", func() bool { return !env.agent.IsStreaming(res.ConversationID) })
 			env.requireNoPhoneMessage(t)
@@ -281,7 +280,7 @@ func TestResearchCancelled(t *testing.T) {
 func TestResearchFailureNotifies(t *testing.T) {
 	t.Parallel()
 	env := newLiveVoiceTestEnv(t, 5*time.Second)
-	res := env.startResearch(t, env.agentToken(t, "alice", "web"), research.StartRequest{Task: "CRASH"})
+	res := env.startResearch(t, env.agentSocket(t, "alice", "web"), research.StartRequest{Task: "CRASH"})
 	env.waitStatus(t, res.ConversationID, store.ResearchFailed)
 	env.requirePhoneMessage(t, res.ConversationID, "stopped before it finished")
 }
@@ -289,7 +288,7 @@ func TestResearchFailureNotifies(t *testing.T) {
 func TestResearchWaitsForBrowserHelp(t *testing.T) {
 	t.Parallel()
 	env := newLiveVoiceTestEnv(t, 5*time.Second)
-	res := env.startResearch(t, env.agentToken(t, "alice", "web"), research.StartRequest{Task: "SLOW"})
+	res := env.startResearch(t, env.agentSocket(t, "alice", "web"), research.StartRequest{Task: "SLOW"})
 	if _, err := env.chat.NotifyBrowserHelpRequest(context.Background(), res.ConversationID, "Please sign in"); err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +304,7 @@ func TestResearchWaitsForBrowserHelp(t *testing.T) {
 func TestResearchResumesAfterRestart(t *testing.T) {
 	t.Parallel()
 	env := newLiveVoiceTestEnv(t, 5*time.Second)
-	res := env.startResearch(t, env.agentToken(t, "alice", "web"), research.StartRequest{Task: "SLOW"})
+	res := env.startResearch(t, env.agentSocket(t, "alice", "web"), research.StartRequest{Task: "SLOW"})
 
 	restart := func() {
 		// The agent ends before the service hears of the shutdown, as systemd may do it.

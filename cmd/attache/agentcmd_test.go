@@ -135,7 +135,7 @@ func TestHistoryAndResearchCommands(t *testing.T) {
 		t.Fatalf("read of an unknown conversation = %v", err)
 	}
 
-	out, err = command("Compare it's $5 pumps", "research", "start", "--title", "Heat pumps", "-")
+	out, err = command("Compare it's $5 pumps", "research", "start", "--title", "Heat pumps")
 	id := regexp.MustCompile(`(?m)^id: (\S+)$`).FindStringSubmatch(out)
 	if err != nil || len(id) != 2 || !strings.Contains(out, "Link: https://attache.example/c/"+id[1]) {
 		t.Fatalf("start = %v\n%s", err, out)
@@ -159,7 +159,10 @@ func TestHistoryAndResearchCommands(t *testing.T) {
 		t.Fatalf("cancel without running research = %v, %s", err, out)
 	}
 	if _, err = command("", "research", "check", "--for", "bob"); err == nil || !strings.Contains(err.Error(), "leave out --for") {
-		t.Fatalf("--for inside a conversation = %v", err)
+		t.Fatalf("--for another person inside a conversation = %v", err)
+	}
+	if out, err = command("", "research", "check", "--for", "Alice"); err != nil || !strings.Contains(out, id[1]) {
+		t.Fatalf("--for the conversation's own person = %v\n%s", err, out)
 	}
 }
 

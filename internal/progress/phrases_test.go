@@ -13,7 +13,7 @@ func TestStatusUsesThePhraseForEachActivity(t *testing.T) {
 		"":                 "I'm thinking about that now.",
 		"web_search":       "I'm searching the web now.",
 		"browser_click":    "I'm using the web browser now.",
-		"start_research":   "I'm working on that now.",
+		"switch_model":     "I'm working on that now.",
 		"some_future_tool": "I'm working on that now.",
 	} {
 		if got := p.Status(tool, "fallback"); got != want {

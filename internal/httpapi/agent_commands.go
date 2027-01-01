@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"fmt"
 	"net/http"
 
 	"github.com/bowmanjd/attache/internal/agent"
+	"github.com/bowmanjd/attache/internal/chat"
 	"github.com/bowmanjd/attache/internal/history"
 	"github.com/bowmanjd/attache/internal/research"
 )
@@ -22,6 +24,20 @@ func (s *Server) agentCommands() http.Handler {
 
 // ServeAgentCommand answers a command run inside a Conversation.
 func (s *Server) ServeAgentCommand(w http.ResponseWriter, r *http.Request, scope agent.CallbackScope) {
+	if name := r.URL.Query().Get("for"); name != "" && s.research != nil {
+		named, err := s.research.ScriptScope(name)
+		if err == nil && named.Owner != scope.Owner {
+			err = fmt.Errorf("%w: this conversation belongs to %s, so leave out --for", chat.ErrInvalidInput, scope.Owner)
+		}
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+	}
+	s.serveCommand(w, r, scope)
+}
+
+func (s *Server) serveCommand(w http.ResponseWriter, r *http.Request, scope agent.CallbackScope) {
 	s.commands.ServeHTTP(w, r.WithContext(WithAgentScope(r.Context(), scope)))
 }
 
@@ -37,6 +53,6 @@ func (s *Server) ScriptCommands() http.Handler {
 				return
 			}
 		}
-		s.ServeAgentCommand(w, r, scope)
+		s.serveCommand(w, r, scope)
 	})
 }

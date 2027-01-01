@@ -14,15 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bowmanjd/attache/internal/localsocket"
 	"github.com/bowmanjd/attache/internal/store"
 )
 
-func (e *liveVoiceTestEnv) callHistory(t *testing.T, token, action string, req map[string]any) (string, int) {
+func (e *liveVoiceTestEnv) callHistory(t *testing.T, socket, action string, req map[string]any) (string, int) {
 	t.Helper()
 	body, _ := json.Marshal(req)
-	r, _ := http.NewRequest(http.MethodPost, e.server.URL+"/internal/agent/history/"+action, bytes.NewReader(body))
-	r.Header.Set("Authorization", "Bearer "+token)
-	resp, err := http.DefaultClient.Do(r)
+	resp, err := localsocket.Client(socket, 0).Post("http://attache/history/"+action, "application/json", bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +73,7 @@ func TestAgentSearchesPastConversations(t *testing.T) {
 	kelp := env.saveConversation(t, "bob", "Kelp", 5, "What eats the kelp?", "Sea urchins do.")
 	porch := env.saveConversation(t, "household", "Porch light", 2, "Turn it on", "Done.")
 	// The searching Conversation must not find itself.
-	token := env.agentToken(t, "household", "voice_live")
+	socket := env.agentSocket(t, "household", "voice_live")
 
 	day := func(daysAgo int) string { return noon(daysAgo).Format(time.DateOnly) }
 	for _, tc := range []struct {
@@ -94,7 +93,7 @@ func TestAgentSearchesPastConversations(t *testing.T) {
 		{"nothing", map[string]any{"words": "hello"}, nil, "No other saved conversations match"},
 		{"search syntax is plain text", map[string]any{"words": `NOT "otter* (`}, []string{otters, kelp}, ""},
 	} {
-		text, status := env.callHistory(t, token, "search", tc.req)
+		text, status := env.callHistory(t, socket, "search", tc.req)
 		var got []string
 		for _, m := range resultID.FindAllStringSubmatch(text, -1) {
 			got = append(got, m[1])
@@ -108,12 +107,9 @@ func TestAgentSearchesPastConversations(t *testing.T) {
 	}
 
 	for _, req := range []map[string]any{{"from": "yesterday"}, {"words": "?!"}} {
-		if text, status := env.callHistory(t, token, "search", req); status != http.StatusBadRequest {
+		if text, status := env.callHistory(t, socket, "search", req); status != http.StatusBadRequest {
 			t.Errorf("search %v = %d %s, want 400", req, status, text)
 		}
-	}
-	if _, status := env.callHistory(t, "wrong", "search", nil); status != http.StatusUnauthorized {
-		t.Errorf("wrong token = %d, want 401", status)
 	}
 }
 
@@ -132,21 +128,21 @@ func TestAgentReadsPastConversation(t *testing.T) {
 	if err := env.store.SetConversationAgentFilePath(context.Background(), id, session); err != nil {
 		t.Fatal(err)
 	}
-	token := env.agentToken(t, "bob", "web")
+	socket := env.agentSocket(t, "bob", "web")
 
-	text, status := env.callHistory(t, token, "read", map[string]any{"id": "https://attache.example/c/" + id})
+	text, status := env.callHistory(t, socket, "read", map[string]any{"id": "https://attache.example/c/" + id})
 	if status != http.StatusOK || !strings.Contains(text, "Turn it off") || !strings.Contains(text, "The porch light is off.") ||
 		!strings.Contains(text, noon(1).Format("2006-01-02 15:04")) || strings.Contains(text, "ha_call") {
 		t.Errorf("read = %d\n%s", status, text)
 	}
-	text, _ = env.callHistory(t, token, "read", map[string]any{"id": id, "include_steps": true})
+	text, _ = env.callHistory(t, socket, "read", map[string]any{"id": id, "include_steps": true})
 	if call, answer := strings.Index(text, "light.porch"), strings.Index(text, "is off."); call < 0 || answer < call {
 		t.Errorf("the tool call should come before the answer:\n%s", text)
 	}
-	if _, status := env.callHistory(t, token, "read", map[string]any{"id": "conv_missing"}); status != http.StatusNotFound {
+	if _, status := env.callHistory(t, socket, "read", map[string]any{"id": "conv_missing"}); status != http.StatusNotFound {
 		t.Errorf("unknown conversation = %d, want 404", status)
 	}
-	if _, status := env.callHistory(t, token, "read", map[string]any{"id": id, "start_at": 3}); status != http.StatusBadRequest {
+	if _, status := env.callHistory(t, socket, "read", map[string]any{"id": id, "start_at": 3}); status != http.StatusBadRequest {
 		t.Errorf("start_at past the end = %d, want 400", status)
 	}
 }
@@ -156,17 +152,17 @@ func TestAgentReadsLongConversationInParts(t *testing.T) {
 	env := newLiveVoiceTestEnv(t, 5*time.Second)
 	long := strings.Repeat("é", 14_000)
 	id := env.saveConversation(t, "alice", "Long", 1, "one "+long, "two "+long, "three "+long, strings.Repeat("x", 25_000)+"four")
-	token := env.agentToken(t, "alice", "web")
+	socket := env.agentSocket(t, "alice", "web")
 
-	first, _ := env.callHistory(t, token, "read", map[string]any{"id": id})
+	first, _ := env.callHistory(t, socket, "read", map[string]any{"id": id})
 	if !strings.Contains(first, "two é") || strings.Contains(first, "three é") || !strings.Contains(first, "--start 3. The end is 4.") {
 		t.Errorf("first part ends with %q", first[max(0, len(first)-200):])
 	}
-	second, _ := env.callHistory(t, token, "read", map[string]any{"id": id, "start_at": 3})
+	second, _ := env.callHistory(t, socket, "read", map[string]any{"id": id, "start_at": 3})
 	if strings.Contains(second, "two é") || !strings.Contains(second, "three é") || !strings.Contains(second, "--start 4") {
 		t.Errorf("second part ends with %q", second[max(0, len(second)-200):])
 	}
-	last, _ := env.callHistory(t, token, "read", map[string]any{"id": id, "start_at": 4})
+	last, _ := env.callHistory(t, socket, "read", map[string]any{"id": id, "start_at": 4})
 	if !strings.Contains(last, "[5004 more characters]") || strings.Contains(last, "--start") {
 		t.Errorf("last part ends with %q", last[max(0, len(last)-200):])
 	}
