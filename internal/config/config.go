@@ -24,6 +24,7 @@ const (
 	DefaultVoiceProgress       = 10 * time.Second
 	DefaultVoiceProgressLate   = 30 * time.Second
 	DefaultAttachePipelineName = "Attaché Pipeline"
+	DefaultSharedModelID       = "smart"
 	DefaultGroupDebounce       = 2 * time.Second
 	DefaultGroupTimeout        = 2 * time.Second
 	DefaultPostAttyThreshold   = 0.6
@@ -143,6 +144,8 @@ type TranscriptsConfig struct {
 
 type ModelsConfig struct {
 	SmartProxyURL string `json:"smart_proxy_url,omitempty"`
+	// SharedModelID is the model name that smart-proxy points at the loaded model. Default "smart".
+	SharedModelID string `json:"shared_model_id,omitempty"`
 	// DefaultShared is for installations without smart-proxy, which reports its own fallback model.
 	DefaultShared string                `json:"default_shared,omitempty"`
 	TitleModel    string                `json:"title_model,omitempty"`
@@ -163,8 +166,14 @@ type ModelProviderConfig struct {
 }
 
 type ModelCatalogEntry struct {
-	Alias          string   `json:"alias"`
-	DisplayName    string   `json:"display_name"`
+	Alias       string `json:"alias"`
+	DisplayName string `json:"display_name"`
+	// Label is the friendly first line in the model menu, above DisplayName.
+	Label string `json:"label,omitempty"`
+	// Hidden leaves the model out of the menu until a Member chooses to show it.
+	Hidden bool `json:"hidden,omitempty"`
+	// FormerAliases are renamed to Alias in the database at startup, and still work in commands.
+	FormerAliases  []string `json:"former_aliases,omitempty"`
 	Synonyms       []string `json:"synonyms,omitempty"`
 	Provider       string   `json:"provider"`
 	ModelID        string   `json:"model_id"`
@@ -175,12 +184,20 @@ type ModelCatalogEntry struct {
 	MaxTokens      int      `json:"max_tokens,omitempty"`
 }
 
+// SharedID returns the model name that stands for whichever Shared Model is loaded.
+func (c ModelsConfig) SharedID() string {
+	if id := strings.TrimSpace(c.SharedModelID); id != "" {
+		return id
+	}
+	return DefaultSharedModelID
+}
+
 // SmartProxyPreset returns the upstream smart-proxy preset name for a Shared Model entry.
-func (e ModelCatalogEntry) SmartProxyPreset() string {
+func (c ModelsConfig) SmartProxyPreset(e ModelCatalogEntry) string {
 	if p := strings.TrimSpace(e.Preset); p != "" {
 		return p
 	}
-	if m := strings.TrimSpace(e.ModelID); m != "" && m != "smart" {
+	if m := strings.TrimSpace(e.ModelID); m != "" && m != c.SharedID() {
 		return m
 	}
 	return strings.TrimSpace(e.Alias)

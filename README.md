@@ -123,6 +123,14 @@ The default prompts are the Markdown files in `internal/prompts/defaults/`, embe
 
 Attaché also puts the date above each message it passes to Atty, because `pi` does not say what day it is. People do not see that line in the chat.
 
+## Model Names and Menu
+
+Each model in `models.catalog` has an `alias`, which commands and the database use, and a `display_name`, which should be the model's real name. An optional `label`, such as "General Use", becomes the first line in the model menu, with the display name below it. The menu follows the order of the catalog, and `"hidden": true` leaves a model out.
+
+- Each person can show, hide, rename and reorder models on the settings page. Attaché saves only what differs from the configuration, so later changes to the catalog still reach everyone.
+- To rename a model, change its `alias` and add the old one to `former_aliases`. At startup, Attaché moves saved choices to the new alias. The old name still works in commands.
+- With `models.smart_proxy_url` set, the menu starts with Auto, which uses whichever Shared Model is loaded. `models.shared_model_id` is the model name that the proxy points at the loaded model (default `smart`).
+
 ## Thinking Levels
 
 Every model in `models.catalog` offers the same levels: Off, Low, Medium, High and Extra high. Attaché does not record which ones a model really has. If some of your models lack a level, let the model server or a proxy in front of it choose the closest one.

@@ -83,7 +83,7 @@ export default async function (pi: ExtensionAPI) {
 	let smartProxyConfigured = false;
 	let sharedModelAlias = "";
 	let sharedProvider = "";
-	let sharedModelId = "smart";
+	let sharedModelId = "";
 	let sharedSupportsImages = true;
 
 	const applyBootstrapState = (boot: BootstrapPayload | null) => {
@@ -153,7 +153,7 @@ export default async function (pi: ExtensionAPI) {
 			"Switch the active model or thinking level. Invoke this tool only when a user explicitly asks to switch models or adjust thinking depth; you may suggest switching in conversation without calling this tool.",
 		parameters: Type.Object({
 			model: Type.String({
-				description: "Model alias, display name, spoken synonym, 'default' for the household's default Shared Model, or 'shared' to follow the household Shared Model.",
+				description: "Model alias, display name, spoken synonym, 'default' for the household's default Shared Model, or 'auto' to follow whichever Shared Model the household has loaded.",
 			}),
 			thinking: Type.Optional(
 				Type.Union(["off", "minimal", "low", "medium", "high", "xhigh", "max"].map((level) => Type.Literal(level)), {
@@ -306,10 +306,9 @@ export default async function (pi: ExtensionAPI) {
 		const activeModel = ctx.model;
 		const usingSharedAlias =
 			Boolean(activeModel) &&
-			(activeModel!.id === "smart" ||
-				(smartProxyConfigured &&
-					activeModel!.id === sharedModelId &&
-					(!sharedProvider || activeModel!.provider === sharedProvider)));
+			smartProxyConfigured &&
+			activeModel!.id === sharedModelId &&
+			(!sharedProvider || activeModel!.provider === sharedProvider);
 
 		let supportsImages = true;
 		if (usingSharedAlias) {
@@ -319,7 +318,7 @@ export default async function (pi: ExtensionAPI) {
 			if (fresh && fresh.shared_model_alias && fresh.shared_model_alias !== prevAlias) {
 				registerProviders(fresh);
 				const targetProvider = fresh.shared_provider || sharedProvider || activeModel?.provider || "";
-				const targetModelId = fresh.shared_model_id || sharedModelId || "smart";
+				const targetModelId = fresh.shared_model_id || sharedModelId;
 				if (targetProvider && targetModelId && ctx?.modelRegistry) {
 					const updated = ctx.modelRegistry.find(targetProvider, targetModelId);
 					if (updated) {

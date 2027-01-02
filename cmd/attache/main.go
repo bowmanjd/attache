@@ -351,6 +351,10 @@ func runServe(args []string, stderr io.Writer) error {
 		_ = ln.Close()
 		return fmt.Errorf("init web push: %w", err)
 	}
+	if err := chat.RenameFormerModels(initCtx, st, cfg.Models.Catalog); err != nil {
+		_ = ln.Close()
+		return err
+	}
 	chatSvc := chat.NewService(cfg, st, nil, hub)
 	chatSvc.SetRoster(roster)
 	chatSvc.SetPushService(pushSvc)

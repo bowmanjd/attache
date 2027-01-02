@@ -21,6 +21,7 @@
       </nav>
     </header>
 
+    {{if .ModelMenu}}{{template "model_menu_section" .}}{{end}}
     {{if .Thinking}}{{template "thinking_section" .}}{{end}}
     {{template "push_section" .}}
     {{if .Notify}}{{template "notify_section" .}}{{end}}
@@ -28,6 +29,49 @@
   </main>
 </body>
 </html>
+
+{{define "model_menu_section"}}
+<section id="model-menu-section" class="settings-panel">
+  <h2>Models</h2>
+  <p>Choose which models your menu shows, what they are called, and their order. This changes only your own menu. You can still ask Atty for a hidden model by name.</p>
+  {{if .ModelMenu.Error}}
+  <p class="banner" data-variant="danger" role="alert">{{.ModelMenu.Error}}</p>
+  {{end}}
+  {{if .ModelMenu.Saved}}
+  <p class="banner" role="status">Saved.</p>
+  {{end}}
+  <form class="model-menu-form" method="post" action="/ui/model-menu" hx-post="/ui/model-menu" hx-target="#model-menu-section" hx-swap="outerHTML">
+    {{range .ModelMenu.Groups}}
+    <table class="data-table">
+      <caption>{{.Caption}}</caption>
+      <thead>
+        <tr>
+          <th scope="col">Model</th>
+          <th scope="col">Show</th>
+          <th scope="col">Label</th>
+          <th scope="col">Position</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{$count := len .Models}}
+        {{range .Models}}
+        <tr>
+          <th scope="row">{{.DisplayName}}</th>
+          <td><input type="checkbox" name="show:{{.Alias}}" value="true" aria-label="Show {{.DisplayName}}"{{if .Shown}} checked{{end}}></td>
+          <td><input type="text" name="label:{{.Alias}}" value="{{if ne .Label .DefaultLabel}}{{.Label}}{{end}}" placeholder="{{.DefaultLabel}}" maxlength="60" aria-label="Label for {{.DisplayName}}"></td>
+          <td><input type="number" name="position:{{.Alias}}" value="{{.Position}}" min="1" max="{{$count}}" required aria-label="Position of {{.DisplayName}}"></td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+    {{end}}
+    <div class="toolbar">
+      <button type="submit" data-variant="primary">Save</button>
+      <button type="submit" name="reset" value="true" formnovalidate>Use the household defaults</button>
+    </div>
+  </form>
+</section>
+{{end}}
 
 {{define "thinking_section"}}
 <section id="thinking-section" class="settings-panel">

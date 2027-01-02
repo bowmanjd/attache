@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -83,10 +84,12 @@ type historyLoaderData struct {
 }
 
 type modelControlsView struct {
-	ConversationID  string
-	ModelLabel      string
-	ThinkingLabel   string // Empty when thinking is off.
-	Models          []modelChoice
+	ConversationID string
+	ModelLabel     string
+	ThinkingLabel  string // Empty when thinking is off.
+	Models         []modelChoice
+	// SharedModels change the model for the whole household, so the menu lists them apart.
+	SharedModels    []modelChoice
 	ThinkingLevels  []modelChoice
 	ShowModelPicker bool
 	// ChosenModel and ChosenThinking are sent with the first message of a new chat.
@@ -99,6 +102,7 @@ type modelControlsView struct {
 type modelChoice struct {
 	ConversationID string
 	Label          string
+	Detail         string // The second line, such as the model's real name.
 	Note           string
 	Status         string // "loaded", "loading", or empty.
 	Current        bool
@@ -215,6 +219,7 @@ type settingsPageData struct {
 	Notify            *notifySettingsView
 	NotifyError       string
 	Thinking          *thinkingSettingsView
+	ModelMenu         *modelMenuView
 }
 
 func New(opts Options) (*Server, error) {
@@ -261,6 +266,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /ui/push/subscriptions/{id}/delete", s.handleDeletePushSubscriptionUI)
 	mux.HandleFunc("POST /ui/notification-settings", s.handleSaveNotificationSettings)
 	mux.HandleFunc("POST /ui/thinking-settings", s.handleSaveThinkingSettings)
+	mux.HandleFunc("POST /ui/model-menu", s.handleSaveModelMenu)
 	mux.HandleFunc("GET /ui/conversations", s.handleSidebarSearch)
 	mux.HandleFunc("POST /ui/conversations", s.handleCreateConversation)
 	mux.HandleFunc("GET /ui/conversations/{id}/dialogs/{kind}", s.handleConversationDialog)
@@ -646,7 +652,7 @@ func (s *Server) handleConversationPage(w http.ResponseWriter, r *http.Request) 
 		MentionTargets: s.buildMentionTargets(active.Participants),
 		SentHistory:    sentHistory,
 		PresenceBar:    s.buildPresenceBar(convID, member),
-		ModelControls:  buildModelControls(convID, modelState),
+		ModelControls:  s.modelControls(r.Context(), member, convID, modelState),
 		ModelBanner:    buildModelBannerFromState(modelState),
 	})
 }
@@ -695,6 +701,7 @@ func (s *Server) handleSettingsPage(w http.ResponseWriter, r *http.Request) {
 		PushSubscriptions: pushSubs,
 		Notify:            s.notifyView(r.Context(), member),
 		Thinking:          s.thinkingView(r.Context(), member),
+		ModelMenu:         s.modelMenuView(r.Context(), member),
 	})
 }
 
@@ -1335,7 +1342,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	out.WriteString(`<hx-partial hx-target="#composer-error" hx-swap="outerHTML"><p id="composer-error" class="banner" data-variant="danger" hidden></p></hx-partial>`)
 	if switchModel != "" {
 		if st, err := s.chat.ModelsStateForUI(r.Context(), member, convID); err == nil {
-			out.WriteString(s.renderModelControlsPartial(convID, st))
+			out.WriteString(s.renderModelControlsPartial(r.Context(), member, convID, st))
 			out.WriteString(s.renderModelBannerPartial(buildModelBannerFromState(st)))
 		}
 	}
@@ -1400,7 +1407,7 @@ func (s *Server) handleSetConversationModel(w http.ResponseWriter, r *http.Reque
 
 	st, _ := s.chat.ModelsStateForUI(r.Context(), member, convID)
 	var out strings.Builder
-	out.WriteString(s.renderModelControlsPartial(convID, st))
+	out.WriteString(s.renderModelControlsPartial(r.Context(), member, convID, st))
 	out.WriteString(s.renderModelBannerPartial(buildModelBannerFromState(st)))
 	if sentRetry {
 		out.WriteString(s.renderStopButtonPartial(convID, true))
@@ -1759,7 +1766,7 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 						out.WriteString(s.renderArchivedBannerPartial(conv))
 						out.WriteString(s.renderGroupModeControlPartial(conv))
 						if st, err := s.chat.ModelsStateForUI(r.Context(), member, activeConvID); err == nil {
-							out.WriteString(s.renderModelControlsPartial(activeConvID, st))
+							out.WriteString(s.renderModelControlsPartial(r.Context(), member, activeConvID, st))
 						}
 					}
 				}
@@ -1774,7 +1781,7 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 					hasModelControls := activeConvID != "" || activeBrowserProfile == ""
 					if hasModelControls && (status == "loading" || status == "ready" || status == "failed") {
 						if st, err := s.chat.ModelsStateForUI(r.Context(), member, activeConvID); err == nil {
-							out.WriteString(s.renderModelControlsPartial(activeConvID, st))
+							out.WriteString(s.renderModelControlsPartial(r.Context(), member, activeConvID, st))
 						}
 					}
 				}
@@ -2026,13 +2033,13 @@ func (s *Server) renderStopButtonPartial(convID string, visible bool) string {
 	)
 }
 
-func (s *Server) renderModelControlsPartial(convID string, st chat.ModelsState) string {
+func (s *Server) renderModelControlsPartial(ctx context.Context, member, convID string, st chat.ModelsState) string {
 	target := "#model-controls"
 	if convID == "" {
 		// Keep a model that was already picked for the first message.
 		target += `:not([data-variant='chosen'])`
 	}
-	return s.renderModelControlsInto(target, buildModelControls(convID, st))
+	return s.renderModelControlsInto(target, s.modelControls(ctx, member, convID, st))
 }
 
 func (s *Server) renderModelControlsInto(target string, v modelControlsView) string {
@@ -2047,7 +2054,11 @@ func (s *Server) renderModelBannerPartial(banner modelBannerView) string {
 	return `<hx-partial hx-target="#shared-model-banner" hx-swap="outerHTML">` + buf.String() + `</hx-partial>`
 }
 
-func buildModelControls(convID string, st chat.ModelsState) modelControlsView {
+func (s *Server) modelControls(ctx context.Context, member, convID string, st chat.ModelsState) modelControlsView {
+	return buildModelControls(convID, st, s.chat.ModelMenu(ctx, member, st.Catalog))
+}
+
+func buildModelControls(convID string, st chat.ModelsState, menu []chat.ModelMenuEntry) modelControlsView {
 	active := st.ConversationModel
 	if active == "" {
 		active = st.SharedModel
@@ -2058,6 +2069,11 @@ func buildModelControls(convID string, st chat.ModelsState) modelControlsView {
 	}
 	if label == "" {
 		label = active
+	}
+	for _, entry := range menu {
+		if entry.Alias == active {
+			label = entry.Label
+		}
 	}
 	levels := st.ConversationThinkingLevels
 	if len(levels) == 0 {
@@ -2076,28 +2092,41 @@ func buildModelControls(convID string, st chat.ModelsState) modelControlsView {
 	if shown != "off" {
 		v.ThinkingLabel = thinking.Label(shown)
 	}
-	addModel := func(value, label, note, status string, current bool) {
-		if status != "loaded" && status != "loading" {
-			status = ""
+	choice := func(value, label, detail string, current bool) modelChoice {
+		if detail == label {
+			detail = ""
 		}
-		v.Models = append(v.Models, modelChoice{
+		return modelChoice{
 			ConversationID: convID,
 			Label:          label,
-			Note:           note,
-			Status:         status,
+			Detail:         detail,
 			Current:        current,
 			Vals:           choiceVals(map[string]string{"model": value}),
-		})
-	}
-	sharedListed := false
-	for _, entry := range st.Catalog {
-		if entry.Kind == "shared" && (strings.EqualFold(entry.Alias, st.SharedModel) || (entry.Preset != "" && strings.EqualFold(entry.Preset, st.LoadedPreset))) {
-			sharedListed = true
 		}
-		addModel(entry.Alias, entry.DisplayName, entry.Source, entry.Status, entry.Alias == active)
 	}
-	if st.SmartProxyConfigured && st.SharedModel != "" && !sharedListed {
-		addModel("shared", st.SharedModel, "", "loaded", st.SharedModel == active)
+	following := st.SmartProxyConfigured && active == st.SharedModel
+	if convID != "" {
+		following = st.SmartProxyConfigured && st.ConversationModelKind == "shared"
+	}
+	if st.SmartProxyConfigured {
+		loaded := cmp.Or(st.SwitchingToDisplayName, st.SharedModelDisplayName, st.SharedModel)
+		v.Models = append(v.Models, choice("auto", "Auto", loaded, following))
+	}
+	for _, entry := range menu {
+		current := entry.Alias == active && !following
+		if !entry.Shown && !current {
+			continue
+		}
+		c := choice(entry.Alias, entry.Label, entry.DisplayName, current)
+		c.Note = entry.Source
+		if entry.Status == "loaded" || entry.Status == "loading" {
+			c.Status = entry.Status
+		}
+		if entry.Shared() {
+			v.SharedModels = append(v.SharedModels, c)
+		} else {
+			v.Models = append(v.Models, c)
+		}
 	}
 	v.ShowModelPicker = len(v.Models) > 0 || active != ""
 

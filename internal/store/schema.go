@@ -177,6 +177,17 @@ CREATE TABLE IF NOT EXISTS thinking_preferences (
 	PRIMARY KEY (member_id, model)
 );
 
+-- NULL and '' mean that the Member keeps the configured default.
+CREATE TABLE IF NOT EXISTS model_menu_preferences (
+	member_id TEXT NOT NULL,
+	model TEXT NOT NULL,
+	label TEXT NOT NULL DEFAULT '',
+	shown INTEGER,
+	position INTEGER,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (member_id, model)
+);
+
 CREATE TABLE IF NOT EXISTS voice_bindings (
 	ha_conversation_id TEXT PRIMARY KEY,
 	satellite_id TEXT,

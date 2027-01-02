@@ -240,6 +240,11 @@
   <section id="model-menu" class="menu" popover aria-label="Model and thinking level">
     <h2>Model</h2>
     {{range .Models}}{{template "model_choice" .}}{{end}}
+    {{if .SharedModels}}
+    <hr>
+    <h2>Change the model for everyone</h2>
+    {{range .SharedModels}}{{template "model_choice" .}}{{end}}
+    {{end}}
     {{if .ThinkingLevels}}
     <hr>
     <h2>Thinking</h2>
@@ -255,7 +260,7 @@
 {{end}}
 
 {{define "model_choice"}}
-<button type="button" popovertarget="model-menu" {{if .ConversationID}}hx-post="/ui/conversations/{{.ConversationID}}/model" hx-status:409="target:#confirm-dialog, swap:innerHTML"{{else}}hx-get="/ui/new-chat/model"{{end}} hx-vals="{{.Vals}}" hx-swap="none"{{if .Current}} aria-current="true"{{end}}>{{.Label}}{{if .Note}} <small>{{.Note}}</small>{{end}}{{if eq .Status "loaded"}} <small data-variant="loaded">● Loaded</small>{{else if eq .Status "loading"}} <small>Loading…</small>{{end}}</button>
+<button type="button" popovertarget="model-menu" {{if .ConversationID}}hx-post="/ui/conversations/{{.ConversationID}}/model" hx-status:409="target:#confirm-dialog, swap:innerHTML"{{else}}hx-get="/ui/new-chat/model"{{end}} hx-vals="{{.Vals}}" hx-swap="none"{{if .Current}} aria-current="true"{{end}}>{{.Label}}{{if .Note}} <small>{{.Note}}</small>{{end}}{{if eq .Status "loaded"}} <small data-variant="loaded">● Loaded</small>{{else if eq .Status "loading"}} <small>Loading…</small>{{end}}{{if .Detail}} <small data-variant="detail">{{.Detail}}</small>{{end}}</button>
 {{end}}
 
 {{define "dialog_shared_model_busy"}}

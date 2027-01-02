@@ -55,6 +55,7 @@ type webMockProxy struct {
 	agentLog     string
 	agentBinary  string // a real pi, in place of the fake one
 	requests     []modelRequest
+	configure    func(*config.ModelsConfig)
 }
 
 func newWebMockProxy() *webMockProxy {
@@ -172,6 +173,10 @@ func newWebModelsTestServer(t *testing.T, proxy *webMockProxy) (*httptest.Server
 				SupportsImages: boolPtr(false),
 			},
 		},
+	}
+
+	if proxy.configure != nil {
+		proxy.configure(&cfg.Models)
 	}
 
 	st, err := store.Open(cfg.DBPath())

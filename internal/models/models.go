@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -50,6 +51,9 @@ type Options struct {
 type CatalogModel struct {
 	Alias          string   `json:"alias"`
 	DisplayName    string   `json:"display_name"`
+	Label          string   `json:"label,omitempty"`
+	Hidden         bool     `json:"hidden,omitempty"`
+	FormerAliases  []string `json:"former_aliases,omitempty"`
 	Synonyms       []string `json:"synonyms,omitempty"`
 	Provider       string   `json:"provider"`
 	ModelID        string   `json:"model_id"`
@@ -234,6 +238,16 @@ func (m *Manager) HasSmartProxy() bool {
 	return strings.TrimSpace(m.cfg.SmartProxyURL) != ""
 }
 
+// SharedModelID is the model name that smart-proxy points at the loaded Shared Model.
+func (m *Manager) SharedModelID() string {
+	return m.cfg.SharedID()
+}
+
+// FollowsShared reports whether a model reference means "whichever Shared Model is loaded".
+func (m *Manager) FollowsShared(ref string) bool {
+	return strings.EqualFold(ref, "shared") || (m.HasSmartProxy() && strings.EqualFold(ref, "auto"))
+}
+
 func (m *Manager) HasConfiguredModels() bool {
 	return m.HasSmartProxy() || len(m.cfg.Catalog) > 0
 }
@@ -252,7 +266,7 @@ func (m *Manager) RecordVoiceActivity(at time.Time) {
 }
 
 // IsBusy reports whether the Shared Model is busy across all three sources:
-// (1) GET /slots?model=smart, (2) active Attaché Conversations, and
+// (1) GET /slots for the Shared Model, (2) active Attaché Conversations, and
 // (3) spoken Conversations within the 30-second cooldown window.
 func (m *Manager) IsBusy(ctx context.Context) bool {
 	return m.IsBusyExcluding(ctx, "")
@@ -413,18 +427,18 @@ func (m *Manager) ResolveModel(query string, extraModels []CatalogModel) (Catalo
 			return entry, true
 		}
 	}
-	// Pass 2: exact display name or model ID (excluding the internal "smart" alias).
+	// Pass 2: exact display name or model ID (excluding the name all Shared Models have in common).
 	for _, entry := range all {
-		if strings.EqualFold(entry.DisplayName, q) {
+		if strings.EqualFold(entry.DisplayName, q) || strings.EqualFold(entry.Label, q) {
 			return entry, true
 		}
-		if entry.ModelID != "" && !strings.EqualFold(entry.ModelID, "smart") && strings.EqualFold(entry.ModelID, q) {
+		if entry.ModelID != "" && !strings.EqualFold(entry.ModelID, m.SharedModelID()) && strings.EqualFold(entry.ModelID, q) {
 			return entry, true
 		}
 	}
-	// Pass 3: spoken synonyms.
+	// Pass 3: former aliases and spoken synonyms.
 	for _, entry := range all {
-		for _, syn := range entry.Synonyms {
+		for _, syn := range slices.Concat(entry.FormerAliases, entry.Synonyms) {
 			if strings.EqualFold(strings.TrimSpace(syn), q) {
 				return entry, true
 			}
@@ -783,7 +797,7 @@ func (m *Manager) Bootstrap(ctx context.Context) BootstrapPayload {
 	sharedProvider := strings.TrimSpace(m.agentProvider)
 	sharedModelID := ""
 	if m.HasSmartProxy() {
-		sharedModelID = "smart"
+		sharedModelID = m.SharedModelID()
 	}
 
 	providerOrder := make([]string, 0, len(m.cfg.Providers)+2)
@@ -880,17 +894,17 @@ func (m *Manager) Bootstrap(ctx context.Context) BootstrapPayload {
 				if maxTok <= 0 {
 					maxTok = defaultMaxTokens
 				}
-				// Always advertise image input on the "smart" alias so the agent accepts image
+				// Always advertise image input on the shared name so the agent accepts image
 				// attachments when a vision Shared Model is loaded; attache-models.ts strips
 				// image blocks in its context hook whenever the loaded Shared Model is text-only.
 				p.Models = append(p.Models, BootstrapModel{
-					ID:            "smart",
+					ID:            m.SharedModelID(),
 					Name:          "Shared Model",
 					Input:         []string{"text", "image"},
 					ContextWindow: ctxWin,
 					MaxTokens:     maxTok,
 				})
-				seenModel[provID+"/smart"] = true
+				seenModel[provID+"/"+m.SharedModelID()] = true
 			}
 			continue
 		}
@@ -938,13 +952,13 @@ func (m *Manager) Bootstrap(ctx context.Context) BootstrapPayload {
 		})
 	}
 
-	// If smart-proxy is configured without explicit shared entries, still expose "smart".
+	// If smart-proxy is configured without explicit shared entries, still expose the shared name.
 	if m.HasSmartProxy() && sharedProvider == "" {
 		sharedProvider = "local"
 		p := ensureProvider(sharedProvider)
-		if !seenModel[sharedProvider+"/smart"] {
+		if !seenModel[sharedProvider+"/"+m.SharedModelID()] {
 			p.Models = append(p.Models, BootstrapModel{
-				ID:            "smart",
+				ID:            m.SharedModelID(),
 				Name:          "Shared Model",
 				Input:         []string{"text", "image"},
 				ContextWindow: defaultContextWindow,
@@ -988,9 +1002,9 @@ func (m *Manager) buildCatalog(visionMap map[string]bool) []CatalogModel {
 		preset := ""
 		modelID := strings.TrimSpace(entry.ModelID)
 		if kind == "shared" {
-			preset = entry.SmartProxyPreset()
+			preset = m.cfg.SmartProxyPreset(entry)
 			if modelID == "" {
-				modelID = "smart"
+				modelID = m.SharedModelID()
 			}
 		} else if modelID == "" {
 			modelID = strings.TrimSpace(entry.Alias)
@@ -1029,6 +1043,9 @@ func (m *Manager) buildCatalog(visionMap map[string]bool) []CatalogModel {
 		out = append(out, CatalogModel{
 			Alias:          strings.TrimSpace(entry.Alias),
 			DisplayName:    display,
+			Label:          strings.TrimSpace(entry.Label),
+			Hidden:         entry.Hidden,
+			FormerAliases:  slices.Clone(entry.FormerAliases),
 			Synonyms:       append([]string(nil), entry.Synonyms...),
 			Provider:       provider,
 			ModelID:        modelID,
@@ -1092,8 +1109,8 @@ func (m *Manager) postSmartProxySwitch(ctx context.Context, preset string) error
 }
 
 func (m *Manager) querySlotsBusy(ctx context.Context) (busy bool, ok bool) {
-	url := strings.TrimRight(m.cfg.SmartProxyURL, "/") + "/slots?model=smart"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	slotsURL := strings.TrimRight(m.cfg.SmartProxyURL, "/") + "/slots?model=" + url.QueryEscape(m.SharedModelID())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, slotsURL, nil)
 	if err != nil {
 		return false, false
 	}
@@ -1239,7 +1256,7 @@ func (m *Manager) findActiveSharedEntry(provID, activeAlias, loadedPreset string
 			return false
 		}
 		return strings.EqualFold(strings.TrimSpace(e.Alias), ref) ||
-			strings.EqualFold(e.SmartProxyPreset(), ref)
+			strings.EqualFold(m.cfg.SmartProxyPreset(e), ref)
 	}
 
 	refs := []string{activeAlias, loadedPreset, m.cfg.DefaultShared}

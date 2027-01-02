@@ -37,7 +37,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		EventsURL:      "/ui/events?" + url.Values{"profile": {profile}, "since": {cursor}}.Encode(),
 		SlashCommands:  s.chat.SlashMenuCommands(r.Context(), member, ""),
 		MentionTargets: s.buildMentionTargets([]string{member}),
-		ModelControls:  buildModelControls("", modelState),
+		ModelControls:  s.modelControls(r.Context(), member, "", modelState),
 		ModelBanner:    buildModelBannerFromState(modelState),
 	})
 }
@@ -67,7 +67,7 @@ func (s *Server) handleNewChatModel(w http.ResponseWriter, r *http.Request) {
 		st.ThinkingLevel = level
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(s.renderModelControlsInto("#model-controls", buildModelControls("", st))))
+	_, _ = w.Write([]byte(s.renderModelControlsInto("#model-controls", s.modelControls(r.Context(), member, "", st))))
 }
 
 // newChatForm holds everything needed to repeat a first message after a confirmation dialog.

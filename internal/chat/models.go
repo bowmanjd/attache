@@ -186,7 +186,7 @@ func (s *Service) extensionModelsForConversation(ctx context.Context, conv store
 
 	var out []models.CatalogModel
 	for _, am := range avail {
-		if strings.EqualFold(am.ModelID, "smart") {
+		if strings.EqualFold(am.ModelID, s.models.SharedModelID()) {
 			continue
 		}
 		key := strings.ToLower(am.Provider + "/" + am.ModelID)
@@ -240,7 +240,7 @@ func (s *Service) applyConversationModelChange(ctx context.Context, memberID str
 
 	if alias != "" {
 		setModel = true
-		if strings.EqualFold(alias, "shared") {
+		if s.models.FollowsShared(alias) {
 			override = nil
 			boot := s.models.Bootstrap(ctx)
 			targetProvider = boot.SharedProvider
@@ -507,7 +507,7 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 	}
 
 	// Returning explicitly to "shared".
-	if strings.EqualFold(modelRef, "shared") {
+	if s.models.FollowsShared(modelRef) {
 		boot := s.models.Bootstrap(ctx)
 		following := conv
 		following.ModelOverride = nil
@@ -636,7 +636,7 @@ func (s *Service) handleAgentModelChanged(ctx context.Context, conv store.Conver
 	var setModel bool
 	var override *string
 	if evt.ModelID != "" {
-		if strings.EqualFold(evt.ModelID, "smart") && s.models.HasSmartProxy() {
+		if strings.EqualFold(evt.ModelID, s.models.SharedModelID()) && s.models.HasSmartProxy() {
 			setModel = true
 			override = nil
 		} else {
