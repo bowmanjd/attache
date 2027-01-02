@@ -183,6 +183,13 @@ func (p *Policy) BuildBwrapArgs(cwd, socket string, argv []string) []string {
 	if socket != "" && filepath.Dir(filepath.Clean(socket)) == p.ConversationSocketsDir {
 		args = append(args, "--bind-try", socket, socket)
 	}
+	if p.WorkDir != "" {
+		args = append(args, "--bind", p.WorkDir, p.WorkDir)
+		// A worker needs the attache command, wherever it is installed.
+		if exe, err := os.Executable(); err == nil && p.hiddenReason(exe) != "" {
+			args = append(args, "--ro-bind-try", exe, exe)
+		}
+	}
 
 	args = append(args,
 		"--unshare-user",
@@ -190,6 +197,9 @@ func (p *Policy) BuildBwrapArgs(cwd, socket string, argv []string) []string {
 		"--unshare-ipc",
 		"--die-with-parent",
 	)
+	if p.UnshareNet {
+		args = append(args, "--unshare-net")
+	}
 	if cwd != "" {
 		args = append(args, "--chdir", cwd)
 	}

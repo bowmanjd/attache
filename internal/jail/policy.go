@@ -37,6 +37,11 @@ type Policy struct {
 	ProxyURL       string            `json:"proxy_url,omitempty"`
 	ProxyTokenFile string            `json:"proxy_token_file,omitempty"`
 	NoProxy        string            `json:"no_proxy,omitempty"`
+
+	// WorkDir stays readable and writable even inside a hidden directory.
+	WorkDir string `json:"work_dir,omitempty"`
+	// UnshareNet takes the network away from shell commands.
+	UnshareNet bool `json:"unshare_net,omitempty"`
 }
 
 // PolicyFromConfig expands config templates and builds the default + configured path policy.
@@ -80,31 +85,7 @@ func PolicyFromConfig(cfg *config.Config, configPath string) *Policy {
 	p.ConversationSocketsDir = absClean(cfg.ConversationSocketsDir())
 	p.HiddenDirs = appendUnique(p.HiddenDirs, p.ConversationSocketsDir)
 
-	// Configured hidden paths: classify existing directories as HiddenDirs, existing files as HiddenFiles,
-	// and non-existent entries with trailing slash as HiddenDirs (otherwise HiddenFiles; CheckPath blocks
-	// descendants of both HiddenDirs and HiddenFiles when a path sits beneath a hidden prefix).
-	for _, raw := range cfg.Sandbox.HiddenPaths {
-		for _, expanded := range expandTemplate(raw, members) {
-			trimmed := strings.TrimSpace(expanded)
-			if trimmed == "" {
-				continue
-			}
-			trailingSlash := strings.HasSuffix(trimmed, string(os.PathSeparator))
-			abs := absClean(trimmed)
-			if abs == "" {
-				continue
-			}
-			if trailingSlash {
-				p.HiddenDirs = appendUnique(p.HiddenDirs, abs)
-				continue
-			}
-			if info, err := os.Stat(abs); err == nil && info.IsDir() {
-				p.HiddenDirs = appendUnique(p.HiddenDirs, abs)
-			} else {
-				p.HiddenFiles = appendUnique(p.HiddenFiles, abs)
-			}
-		}
-	}
+	p.hideConfigured(cfg.Sandbox.HiddenPaths, members)
 
 	// Gateway config file, SQLite database + WAL/SHM/journal, Member mapping file, and proxy token files.
 	dbPath := absClean(cfg.DBPath())
@@ -147,6 +128,34 @@ func PolicyFromConfig(cfg *config.Config, configPath string) *Policy {
 	}
 
 	return p
+}
+
+// hideConfigured classifies existing directories as HiddenDirs, existing files as HiddenFiles,
+// and non-existent entries with trailing slash as HiddenDirs (otherwise HiddenFiles; CheckPath blocks
+// descendants of both HiddenDirs and HiddenFiles when a path sits beneath a hidden prefix).
+func (p *Policy) hideConfigured(paths, members []string) {
+	for _, raw := range paths {
+		for _, expanded := range expandTemplate(raw, members) {
+			trimmed := strings.TrimSpace(expanded)
+			if trimmed == "" {
+				continue
+			}
+			trailingSlash := strings.HasSuffix(trimmed, string(os.PathSeparator))
+			abs := absClean(trimmed)
+			if abs == "" {
+				continue
+			}
+			if trailingSlash {
+				p.HiddenDirs = appendUnique(p.HiddenDirs, abs)
+				continue
+			}
+			if info, err := os.Stat(abs); err == nil && info.IsDir() {
+				p.HiddenDirs = appendUnique(p.HiddenDirs, abs)
+			} else {
+				p.HiddenFiles = appendUnique(p.HiddenFiles, abs)
+			}
+		}
+	}
 }
 
 func WritePolicyFile(path string, p *Policy) error {
@@ -234,6 +243,9 @@ func (p *Policy) hiddenReason(absPath string) string {
 	if isProcSensitive(absPath) {
 		return fmt.Sprintf("%q is a protected /proc entry", absPath)
 	}
+	if p.inWorkDir(absPath) {
+		return ""
+	}
 
 	for _, hd := range p.HiddenDirs {
 		if pathMatchesOrUnder(absPath, hd) || pathMatchesOrUnder(absPath, resolveBestEffort(hd)) {
@@ -260,6 +272,9 @@ func (p *Policy) treeContainsHiddenReason(dirPath string) string {
 	if isProcSensitiveAncestor(dirPath) {
 		return fmt.Sprintf("%q contains protected /proc entries", dirPath)
 	}
+	if p.inWorkDir(dirPath) {
+		return ""
+	}
 
 	for _, hd := range p.HiddenDirs {
 		if isStrictAncestor(dirPath, hd) || isStrictAncestor(dirPath, resolveBestEffort(hd)) {
@@ -280,6 +295,10 @@ func (p *Policy) treeContainsHiddenReason(dirPath string) string {
 	}
 
 	return ""
+}
+
+func (p *Policy) inWorkDir(absPath string) bool {
+	return p.WorkDir != "" && (pathMatchesOrUnder(absPath, p.WorkDir) || pathMatchesOrUnder(absPath, resolveBestEffort(p.WorkDir)))
 }
 
 func (p *Policy) isWritable(resolved string) bool {

@@ -18,6 +18,7 @@ Read @AGENTS.local.md before starting work. The file is personal, untracked, and
 - `internal/events/`: typed Attaché event bus, SSE hub, boot-prefixed monotonic ring buffer, `Last-Event-ID` replay, and `resync`.
 - `internal/chat/`: Conversation orchestration, message persistence, slash-command routing, streaming coordination, and turn lifecycle.
 - `internal/research/`: long work the agent starts with `attache research start`. Each task is an ordinary web Conversation, plus notification, cancelling, and resuming after a restart.
+- `internal/worker/`: isolated agents for tasks that read untrusted content, such as `attache browse`. Each profile has its own commands and sandbox policy.
 - `internal/notify/`: messages from scripts to people, each person's choice of channels, and the handler that `attache notify-user` calls.
 - `internal/history/`: reads past Conversations with their steps, for `attache show` and for the `attache history` commands.
 - `internal/httpapi/`: standard-library `net/http` JSON REST API, `/api/v1/events` SSE stream, and dev-mode proxy-header guard.
@@ -46,4 +47,4 @@ go test -race ./...
 nix build
 ```
 
-One test checks what a real `pi` sends to the model server, and is skipped unless `ATTACHE_TEST_PI` holds the path of a `pi` binary. Set it when you change `extensions/attache-models.ts`, model configuration, or how agent processes start.
+Some tests check what a real `pi` sends to the model server and which tools and files a worker's `pi` loads. They are skipped unless `ATTACHE_TEST_PI` holds the path of a `pi` binary. Set it when you change `extensions/attache-models.ts`, model configuration, or how agent processes start.

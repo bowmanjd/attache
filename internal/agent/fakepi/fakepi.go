@@ -39,6 +39,7 @@ type fakeState struct {
 	sessionID     string
 	sessionFile   string
 	sessionDir    string
+	cwd           string // where tools run, which an existing session file decides
 	logPath       string
 	lastEntryID   string
 	isStreaming   bool
@@ -61,6 +62,7 @@ func run(args []string) int {
 		steerCh: make(chan string, 16),
 		abortCh: make(chan struct{}, 16),
 	}
+	st.cwd, _ = os.Getwd()
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -112,6 +114,9 @@ func run(args []string) int {
 	}
 
 	st.logEvent("start", strings.Join(args, " "))
+	if dir, err := os.Getwd(); err == nil {
+		st.logEvent("started_in", dir)
+	}
 	if envOut := os.Getenv("FAKE_PI_ENV_OUT"); envOut != "" {
 		_ = os.WriteFile(envOut, []byte(strings.Join(os.Environ(), "\n")+"\n"), 0o600)
 	}
@@ -175,13 +180,12 @@ func (s *fakeState) ensureSessionFile() {
 		return
 	}
 	_ = os.MkdirAll(filepath.Dir(s.sessionFile), 0o750)
-	cwd, _ := os.Getwd()
 	header := map[string]any{
 		"type":      "session",
 		"version":   3,
 		"id":        s.sessionID,
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
-		"cwd":       cwd,
+		"cwd":       s.cwd,
 	}
 	b, _ := json.Marshal(header)
 	_ = os.WriteFile(s.sessionFile, append(b, '\n'), 0o600)
@@ -200,8 +204,12 @@ func (s *fakeState) loadLastEntryID() {
 			var e struct {
 				Type string `json:"type"`
 				ID   string `json:"id"`
+				Cwd  string `json:"cwd"`
 			}
-			if json.Unmarshal(line, &e) == nil && e.Type != "session" && e.ID != "" {
+			if json.Unmarshal(line, &e) == nil && e.Type == "session" && e.Cwd != "" {
+				s.cwd = e.Cwd
+			}
+			if e.Type != "session" && e.ID != "" {
 				s.lastEntryID = e.ID
 			}
 		}
@@ -621,12 +629,9 @@ func (s *fakeState) runTurn(prompt string) {
 		if reason == "" {
 			reason = "Please sign in"
 		}
-		if socket := os.Getenv(localsocket.ConversationEnv); socket != "" {
-			payload, _ := json.Marshal(map[string]any{"reason": reason})
-			if resp, err := localsocket.Client(socket, 0).Post("http://attache/browser/ask-person", "application/json", bytes.NewReader(payload)); err == nil {
-				_, _ = io.Copy(io.Discard, resp.Body)
-				_ = resp.Body.Close()
-			}
+		// Only a worker may ask, so the agent of a Conversation passes the request on to one.
+		if !runCommand("/browser/ask-person", map[string]any{"reason": reason}) {
+			runCommand("/worker/run", map[string]any{"profile": "browser", "task": "BROWSER_HELP:" + reason})
 		}
 		reply := "I posted a browser help request: " + reason
 		s.writeJSON(map[string]any{
@@ -639,6 +644,10 @@ func (s *fakeState) runTurn(prompt string) {
 		s.emitTextDelta(reply)
 		s.finishAssistant(reply, "stop", false)
 		return
+	}
+
+	if _, name, ok := strings.Cut(prompt, "SAVE_FILE:"); ok {
+		_ = os.WriteFile(filepath.Join(s.cwd, strings.Fields(name)[0]), []byte("saved"), 0o600)
 	}
 
 	if strings.Contains(prompt, "TOOL") {
@@ -908,6 +917,22 @@ func (s *fakeState) runTurn(prompt string) {
 	}
 
 	s.finishAssistant(reply, "stop", false)
+}
+
+// runCommand does what an attache command in the agent's shell would do.
+func runCommand(path string, request any) bool {
+	socket := os.Getenv(localsocket.ConversationEnv)
+	if socket == "" {
+		return false
+	}
+	payload, _ := json.Marshal(request)
+	resp, err := localsocket.Client(socket, 0).Post("http://attache"+path, "application/json", bytes.NewReader(payload))
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode == http.StatusOK
 }
 
 func (s *fakeState) emitTextDelta(delta string) {

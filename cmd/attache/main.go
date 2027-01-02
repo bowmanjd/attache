@@ -36,6 +36,7 @@ import (
 	"github.com/bowmanjd/attache/internal/voice"
 	"github.com/bowmanjd/attache/internal/web"
 	"github.com/bowmanjd/attache/internal/websearch"
+	"github.com/bowmanjd/attache/internal/worker"
 )
 
 type exitError struct {
@@ -87,6 +88,8 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return runResearch(args[1:], stdin, stdout, stderr)
 	case "browser":
 		return runBrowser(args[1:], stdin, stdout, stderr)
+	case "browse":
+		return runBrowse(args[1:], stdin, stdout, stderr)
 	case "web":
 		return runWeb(args[1:], stdout, stderr)
 	case "token":
@@ -288,6 +291,14 @@ func runServe(args []string, stderr io.Writer) error {
 		return err
 	}
 
+	// The agent process of a worker starts in another directory.
+	workerExts := make([]string, len(embeddedExts))
+	for i, ext := range embeddedExts {
+		if workerExts[i], err = filepath.Abs(ext); err != nil {
+			return err
+		}
+	}
+
 	extList := append([]string(nil), embeddedExts...)
 	if cfg.Pi.ExtensionsDir != "" {
 		if entries, err := os.ReadDir(cfg.Pi.ExtensionsDir); err == nil {
@@ -420,15 +431,22 @@ func runServe(args []string, stderr io.Writer) error {
 	researchSvc := research.New(researchOpts)
 
 	api := httpapi.New(httpapi.Options{
-		Auth:           authSvc,
-		Chat:           chatSvc,
-		Hub:            hub,
-		Push:           pushSvc,
-		Voice:          voiceSvc,
-		Browser:        browserSvc,
-		Research:       researchSvc,
-		History:        history.New(st),
-		WebSearch:      websearch.New(cfg.WebSearch),
+		Auth:      authSvc,
+		Chat:      chatSvc,
+		Hub:       hub,
+		Push:      pushSvc,
+		Voice:     voiceSvc,
+		Browser:   browserSvc,
+		Research:  researchSvc,
+		History:   history.New(st),
+		WebSearch: websearch.New(cfg.WebSearch),
+		Worker: worker.New(worker.Options{
+			Config:     cfg,
+			ConfigPath: configAbsPath,
+			Agent:      mgr,
+			Chat:       chatSvc,
+			Extensions: workerExts,
+		}),
 		AgentCallbacks: mgr,
 	})
 	mgr.SetCommandHandler(api.ServeAgentCommand)

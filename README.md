@@ -38,6 +38,7 @@ Then open `http://127.0.0.1:8085` in a browser. Data is stored in `./attache-sta
 - `attache prompts export DIR`: write the default prompts into DIR without replacing existing files.
 - `attache notify-user NAME "MESSAGE"`: send a message from a script to a person. See [Notifying People from Scripts](#notifying-people-from-scripts).
 - `attache history <search|read>` and `attache research <start|check|cancel>`: the commands Atty uses to look up past Conversations and to run long research. See [Skills and Commands](#skills-and-commands).
+- `attache browse "TASK"`: how Atty has an isolated worker use the web browser. See [Browser Tasks](#browser-tasks).
 - `attache jail-shell` and `attache check-path`: internal sandbox helpers invoked by `attache-secret-guard.ts`.
 
 ## Reading Conversation History
@@ -51,7 +52,7 @@ attache show conv_123   # show one by ID
 ```
 
 - `show` and `token` find the state directory through the configuration file named by `ATTACHE_CONFIG`. The NixOS module sets this for the `attache` command it installs. Elsewhere, set it yourself, or pass `--config` or `--state-dir`.
-- Besides an ID, `show` accepts the Conversation's web address, a voice task ID, or a Home Assistant conversation ID.
+- Besides an ID, `show` accepts the Conversation's web address, a voice task ID, or a Home Assistant conversation ID. With a worker's task ID, such as `task_0123456789abcdef`, it shows what that worker did.
 - Messages, thinking and tool calls appear in time order, including those from turns that were stopped or are still running.
 - Long tool inputs and results are shortened. `--full` prints them whole, and `--json` prints everything as JSON.
 - For voice Conversations, the header lists the Home Assistant conversation IDs, which also appear in Home Assistant's Assist pipeline runs.
@@ -98,6 +99,19 @@ The default skills are in `internal/skills/defaults/`, embedded in the binary. T
 - The `history` skill covers `attache history`, and the `research` skill covers `attache research`. Attaché adds its own command to the end of `PATH` in the sandbox, so both always work.
 - Each agent process has its own socket in `runtime/conversations` in the state directory, and `ATTACHE_CONVERSATION_SOCKET` names it. That is how Attaché knows which Conversation runs a command, without giving Atty a token. The sandbox hides the sockets of all other Conversations. If something else runs `attache jail-shell` for a long time, such as a job scheduler, make sure that directory exists before it starts, because a sandbox cannot hide a directory that is created later.
 - Scheduled scripts belong to no Conversation. Their commands use the same socket as `notify-user`, and research needs `--for NAME` or `--for household`.
+
+## Browser Tasks
+
+A web page can contain text that is meant to make an AI assistant misuse its tools. So Atty does not open pages in the browser itself. `attache browse 'TASK'` gives the task to a worker, which is a second agent process with its own sandbox, and prints the worker's answer.
+
+- The worker can use `attache browser` and the network, and can write in one directory made for the task. It cannot reach `sandbox.writable_paths`, transcripts, the state directory, past Conversations, scheduled jobs, notifications, or the credential proxy. It has only the built-in tools, without skills, extensions or sign-ins of a Member.
+- Set `sandbox.worker_hidden_paths` to other directories that hold personal data, such as `/home`. Everything else that the service's user can read remains readable.
+- The network is not restricted, so the worker can reach other machines in your network, and sites where people are signed in. Its answer also still reaches Atty, so a page can influence what Atty is told. The worker limits what a page can do directly, not what it can claim.
+- Each task has a directory in `sandbox.worker_tasks_dir` (default `runtime/worker-tasks` in the state directory), which must be readable for Atty. Attaché does not delete these directories, so let something like `systemd-tmpfiles` remove old ones.
+- `--task-id ID` continues a task of the same Conversation, with its files and tabs. Atty uses this after a person has signed in to a site for the worker.
+- The worker uses the Conversation's model and thinking level, or the default model if the Conversation uses one from a Member's own extension. One worker runs at a time in each Conversation, for at most 30 minutes, and stopping Atty stops it.
+- What the worker did is kept in `worker-sessions` in the state directory, for `attache show`. Deleting the Conversation, or the turn that started the worker, deletes that too.
+- Scheduled scripts use `attache browser` directly, with `--for NAME`, because no model follows what the page says.
 
 ## Notifying People from Scripts
 

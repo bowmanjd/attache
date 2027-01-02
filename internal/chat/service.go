@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -920,6 +921,9 @@ func (s *Service) hardDeleteConversation(ctx context.Context, conv store.Convers
 	if agentFilePath != "" {
 		_ = os.Remove(agentFilePath)
 	}
+	if err := agent.RemoveWorkerSessions(s.cfg.WorkerSessionsDir(), conversationID, time.Time{}, time.Time{}); err != nil {
+		slog.Warn("could not delete what workers did", "conversation_id", conversationID, "error", err)
+	}
 	for _, p := range attachmentPaths {
 		_ = os.Remove(p)
 	}
@@ -1578,6 +1582,48 @@ func (s *Service) ReplayCursor(convID string) string {
 	return s.hub.CurrentID()
 }
 
+// agentModel returns the model and thinking level that the agent starts with.
+// They are empty where the agent's own defaults apply.
+func (s *Service) agentModel(conv store.Conversation) (provider, modelID, level string) {
+	if s.models == nil || !s.models.HasConfiguredModels() {
+		if conv.Origin == "voice_live" {
+			level = conv.ThinkingLevel
+		}
+		return "", "", level
+	}
+	if conv.ModelOverride != nil && strings.TrimSpace(*conv.ModelOverride) != "" {
+		if m, ok := s.models.ResolveModel(*conv.ModelOverride, nil); ok {
+			provider = m.Provider
+			modelID = m.ModelID
+		} else if p, mid, ok := strings.Cut(strings.TrimSpace(*conv.ModelOverride), "/"); ok {
+			provider = p
+			modelID = mid
+		}
+	} else if s.models.HasSmartProxy() {
+		boot := s.models.Bootstrap(context.Background())
+		provider = boot.SharedProvider
+		modelID = boot.SharedModelID
+	}
+	return provider, modelID, conv.ThinkingLevel
+}
+
+// ModelForWorker returns the model and thinking level of a Conversation, for an
+// isolated worker. A worker cannot use a model from a Member's own extension, and
+// gets the default model instead.
+func (s *Service) ModelForWorker(ctx context.Context, conversationID string) (provider, modelID, level string, err error) {
+	conv, err := s.GetConversationInternal(ctx, conversationID)
+	if err != nil {
+		return "", "", "", err
+	}
+	if s.models != nil && conv.ModelOverride != nil {
+		if _, ok := s.models.ResolveModel(*conv.ModelOverride, nil); !ok {
+			conv.ModelOverride = nil
+		}
+	}
+	provider, modelID, level = s.agentModel(conv)
+	return provider, modelID, level, nil
+}
+
 func (s *Service) conversationSpec(conv store.Conversation) agent.ConversationSpec {
 	var filePath string
 	if conv.AgentFilePath != nil {
@@ -1588,25 +1634,7 @@ func (s *Service) conversationSpec(conv store.Conversation) agent.ConversationSp
 		satID = *conv.VoiceSatelliteID
 	}
 
-	var provider, modelID, piThinking string
-	if s.models != nil && s.models.HasConfiguredModels() {
-		if conv.ModelOverride != nil && strings.TrimSpace(*conv.ModelOverride) != "" {
-			if m, ok := s.models.ResolveModel(*conv.ModelOverride, nil); ok {
-				provider = m.Provider
-				modelID = m.ModelID
-			} else if p, mid, ok := strings.Cut(strings.TrimSpace(*conv.ModelOverride), "/"); ok {
-				provider = p
-				modelID = mid
-			}
-		} else if s.models.HasSmartProxy() {
-			boot := s.models.Bootstrap(context.Background())
-			provider = boot.SharedProvider
-			modelID = boot.SharedModelID
-		}
-		piThinking = conv.ThinkingLevel
-	} else if conv.Origin == "voice_live" {
-		piThinking = conv.ThinkingLevel
-	}
+	provider, modelID, piThinking := s.agentModel(conv)
 
 	systemPromptName := "web-system"
 	switch conv.Origin {

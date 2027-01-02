@@ -31,7 +31,7 @@ Said when a search has finished.
 # attache web fetch
 - I'm reading a web page.
 
-# attache browser*
+# attache browse*, attache browser*
 - I'm using the web browser now.
 
 # attache history*

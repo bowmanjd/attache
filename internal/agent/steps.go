@@ -20,6 +20,10 @@ const (
 	StepText StepKind = "text"
 	// StepError is a failed or stopped model reply. Only ReadAllSteps returns it.
 	StepError StepKind = "error"
+	// StepPrompt and StepAnswer are what a worker was asked and what it answered.
+	// Only ReadWorkerSteps returns them, as nothing else records them.
+	StepPrompt StepKind = "prompt"
+	StepAnswer StepKind = "answer"
 )
 
 // Step represents one inspectable reasoning or tool execution entry in Attaché's
@@ -142,6 +146,15 @@ func ReadTurnSteps(conversationFilePath string, traceToken string, assistantTurn
 // steps from turns that were stopped or are still running. Unlike ReadTurnSteps,
 // it returns an error when the file is missing.
 func ReadAllSteps(conversationFilePath string) ([]Step, error) {
+	return readSteps(conversationFilePath, withText)
+}
+
+// ReadWorkerSteps is ReadAllSteps with the prompts and answers, for a worker's file.
+func ReadWorkerSteps(sessionFilePath string) ([]Step, error) {
+	return readSteps(sessionFilePath, withMessages)
+}
+
+func readSteps(conversationFilePath string, detail stepDetail) ([]Step, error) {
 	f, err := os.Open(conversationFilePath)
 	if err != nil {
 		return nil, err
@@ -156,7 +169,7 @@ func ReadAllSteps(conversationFilePath string) ([]Step, error) {
 	for _, turn := range groupTurns(branch) {
 		entries = append(entries, turn.entries...)
 	}
-	return collectSteps(entries, true), nil
+	return collectSteps(entries, detail), nil
 }
 
 func readActiveBranch(r io.Reader) ([]jsonlEntry, error) {
@@ -317,10 +330,18 @@ type toolResultInfo struct {
 }
 
 func extractSteps(entries []jsonlEntry) []Step {
-	return collectSteps(entries, false)
+	return collectSteps(entries, onlySteps)
 }
 
-func collectSteps(entries []jsonlEntry, includeText bool) []Step {
+type stepDetail int
+
+const (
+	onlySteps    stepDetail = iota // thinking and tool calls
+	withText                       // also errors, and text written before a tool call
+	withMessages                   // also prompts and answers
+)
+
+func collectSteps(entries []jsonlEntry, detail stepDetail) []Step {
 	results := make(map[string]toolResultInfo)
 	for _, entry := range entries {
 		var msg jsonlMessage
@@ -342,15 +363,23 @@ func collectSteps(entries []jsonlEntry, includeText bool) []Step {
 			continue
 		}
 		switch msg.Role {
+		case "user":
+			if text := strings.TrimSpace(extractContentText(msg.Content)); detail == withMessages && text != "" {
+				steps = append(steps, Step{Kind: StepPrompt, Text: text, Timestamp: entry.Timestamp})
+			}
 		case "assistant":
 			blocks := parseContentBlocks(msg.Content)
-			// Text without a tool call is the answer, which is saved as a Message.
-			showText := includeText && slices.ContainsFunc(blocks, isToolCall)
+			// Text without a tool call is the answer, which a Conversation saves as a Message.
+			textKind := StepAnswer
+			showText := detail == withMessages
+			if slices.ContainsFunc(blocks, isToolCall) {
+				textKind, showText = StepText, detail >= withText
+			}
 			for _, blk := range blocks {
 				switch blk.Type {
 				case "text":
 					if text := strings.TrimSpace(blk.Text); showText && text != "" {
-						steps = append(steps, Step{Kind: StepText, Text: text, Timestamp: entry.Timestamp})
+						steps = append(steps, Step{Kind: textKind, Text: text, Timestamp: entry.Timestamp})
 					}
 				case "thinking":
 					text := strings.TrimSpace(blk.Thinking)
@@ -380,7 +409,7 @@ func collectSteps(entries []jsonlEntry, includeText bool) []Step {
 					})
 				}
 			}
-			if includeText && msg.Error != "" {
+			if detail >= withText && msg.Error != "" {
 				steps = append(steps, Step{Kind: StepError, Text: msg.Error, IsError: true, Timestamp: entry.Timestamp})
 			}
 		case "bashExecution":

@@ -130,6 +130,12 @@ type SandboxConfig struct {
 	// ProxyTokenFile lets shell commands use pi.proxy_url with this token. Commands can read
 	// the token, so give it only the access that scripts need.
 	ProxyTokenFile string `json:"proxy_token_file,omitempty"`
+	// WorkerTasksDir holds one working directory for each task of an isolated worker.
+	// Atty reads the results there, so do not hide it.
+	WorkerTasksDir string `json:"worker_tasks_dir,omitempty"`
+	// WorkerHiddenPaths are hidden from isolated workers only, besides everything
+	// that Atty can write.
+	WorkerHiddenPaths []string `json:"worker_hidden_paths,omitempty"`
 }
 
 type AttachmentsConfig struct {
@@ -430,6 +436,24 @@ func (c *Config) DefaultSkillsDir() string {
 
 func (c *Config) SessionsDir() string {
 	return filepath.Join(c.StateDir, "pi-sessions")
+}
+
+// WorkerTasksDir holds one working directory for each worker task.
+func (c *Config) WorkerTasksDir() string {
+	if dir := strings.TrimSpace(c.Sandbox.WorkerTasksDir); dir != "" {
+		return dir
+	}
+	return filepath.Join(c.StateDir, "runtime", "worker-tasks")
+}
+
+// WorkerSessionsDir holds the steps of every worker task, out of the workers' reach.
+func (c *Config) WorkerSessionsDir() string {
+	return filepath.Join(c.StateDir, "worker-sessions")
+}
+
+// WorkerAgentDir keeps workers away from the sign-ins and extensions of Members.
+func (c *Config) WorkerAgentDir() string {
+	return filepath.Join(c.StateDir, "worker-agent")
 }
 
 func (c *Config) AttachmentsDir() string {

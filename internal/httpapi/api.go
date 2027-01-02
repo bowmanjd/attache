@@ -24,6 +24,7 @@ import (
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/voice"
 	"github.com/bowmanjd/attache/internal/websearch"
+	"github.com/bowmanjd/attache/internal/worker"
 )
 
 type contextKey string
@@ -47,6 +48,7 @@ type Options struct {
 	Research       *research.Service
 	History        *history.Service
 	WebSearch      *websearch.Service
+	Worker         *worker.Service
 	AgentCallbacks AgentCallbackTracker
 }
 
@@ -60,6 +62,7 @@ type Server struct {
 	research       *research.Service
 	history        *history.Service
 	webSearch      *websearch.Service
+	worker         *worker.Service
 	agentCallbacks AgentCallbackTracker
 	commands       http.Handler
 }
@@ -86,9 +89,10 @@ func New(opts Options) *Server {
 		research:       opts.Research,
 		history:        opts.History,
 		webSearch:      opts.WebSearch,
+		worker:         opts.Worker,
 		agentCallbacks: opts.AgentCallbacks,
 	}
-	s.commands = s.agentCommands()
+	s.commands = s.conversationCommands()
 	return s
 }
 

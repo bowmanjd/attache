@@ -10,7 +10,9 @@ import (
 	"os"
 	"strings"
 	"text/tabwriter"
+	"time"
 
+	"github.com/bowmanjd/attache/internal/agent"
 	"github.com/bowmanjd/attache/internal/history"
 	"github.com/bowmanjd/attache/internal/store"
 )
@@ -22,7 +24,7 @@ func runShow(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("show", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: attache show [flags] [conversation ID | web address | voice task ID | Home Assistant conversation ID]")
+		fmt.Fprintln(stderr, "usage: attache show [flags] [conversation ID | web address | voice task ID | Home Assistant conversation ID | worker task ID]")
 		fmt.Fprintln(stderr, "Without a conversation, lists recent ones.")
 		fs.PrintDefaults()
 	}
@@ -56,6 +58,18 @@ func runShow(args []string, stdout, stderr io.Writer) error {
 	}
 	if *limit <= 0 {
 		return errors.New("--limit must be positive")
+	}
+
+	if agent.IsWorkerTaskID(target) {
+		cfg, err := localConfig(*configPath, *stateDir)
+		if err != nil {
+			return err
+		}
+		shown, err := loadWorkerTask(cfg.WorkerSessionsDir(), target)
+		if err != nil {
+			return err
+		}
+		return writeShown(stdout, shown, *asJSON, *full)
 	}
 
 	st, err := openStoreReadOnly(*configPath, *stateDir)
@@ -92,11 +106,43 @@ func runShow(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if *asJSON {
-		return json.NewEncoder(stdout).Encode(shown)
+	return writeShown(stdout, shown, *asJSON, *full)
+}
+
+func writeShown(w io.Writer, shown history.History, asJSON, full bool) error {
+	if asJSON {
+		return json.NewEncoder(w).Encode(shown)
 	}
-	printHistory(stdout, shown, *full)
+	printHistory(w, shown, full)
 	return nil
+}
+
+// loadWorkerTask presents what a worker did in the form of a Conversation.
+func loadWorkerTask(dir, taskID string) (history.History, error) {
+	rec, err := agent.LoadWorkerRecord(dir, taskID)
+	if errors.Is(err, os.ErrNotExist) {
+		return history.History{}, fmt.Errorf("there is no worker task %s", taskID)
+	}
+	if err != nil {
+		return history.History{}, err
+	}
+	path := agent.WorkerSessionFile(dir, taskID)
+	shown := history.History{Conversation: store.Conversation{
+		ID: taskID, Title: fmt.Sprintf("%s worker for %s", rec.Profile, rec.ConversationID),
+		Owner: rec.Owner, Origin: "worker", AgentFilePath: &path,
+	}}
+	if len(rec.Runs) > 0 {
+		shown.Conversation.CreatedAt = rec.Runs[0].Format(time.RFC3339)
+		shown.Conversation.UpdatedAt = rec.Runs[len(rec.Runs)-1].Format(time.RFC3339)
+	}
+	steps, err := agent.ReadWorkerSteps(path)
+	if err != nil {
+		shown.StepsError = err.Error()
+	}
+	for i := range steps {
+		shown.Entries = append(shown.Entries, history.Entry{Step: &steps[i]})
+	}
+	return shown, nil
 }
 
 func openStoreReadOnly(configPath, stateDir string) (*store.Store, error) {

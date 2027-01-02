@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -93,6 +94,7 @@ func (s *Service) FindText(ctx context.Context, memberID, text string) (FindResu
 	if err != nil {
 		return FindResult{}, err
 	}
+	maps.Copy(owners, agent.WorkerSessionOwners(s.cfg.WorkerSessionsDir()))
 	var files []FoundText
 	agentFiles, err := filepath.Glob(filepath.Join(s.cfg.SessionsDir(), "*"))
 	if err != nil {
@@ -176,10 +178,10 @@ func (s *Service) FindText(ctx context.Context, memberID, text string) (FindResu
 	return result, nil
 }
 
-// findRoots lists the directories that hold transcripts or that the agent's scripts can write.
+// findRoots lists the directories that hold transcripts, or that the agent's scripts and workers can write.
 func (s *Service) findRoots() []string {
 	templates := append([]string{s.cfg.Transcripts.HouseholdDir, s.cfg.Transcripts.MemberDirTemplate}, s.cfg.Sandbox.WritablePaths...)
-	var roots []string
+	roots := []string{s.cfg.WorkerTasksDir()}
 	for _, tmpl := range templates {
 		if tmpl = strings.TrimSpace(tmpl); tmpl == "" {
 			continue

@@ -33,6 +33,7 @@ import (
 	"github.com/bowmanjd/attache/internal/research"
 	"github.com/bowmanjd/attache/internal/store"
 	"github.com/bowmanjd/attache/internal/voice"
+	"github.com/bowmanjd/attache/internal/worker"
 )
 
 // mockCamofox implements Camofox v1.19.0 REST endpoints for deterministic tests.
@@ -403,6 +404,8 @@ func writeMockJSON(w http.ResponseWriter, status int, v any) {
 }
 
 type browserTestEnv struct {
+	api           *httpapi.Server
+	cfg           *config.Config
 	scripts       http.Handler
 	server        *httptest.Server
 	auth          *auth.Service
@@ -696,10 +699,12 @@ func newBrowserTestEnv(t *testing.T, opts browserTestOpts) *browserTestEnv {
 		Push:           env.push,
 		Voice:          env.voice,
 		Browser:        env.browser,
+		Worker:         worker.New(worker.Options{Config: cfg, Agent: env.agent, Chat: env.chat}),
 		AgentCallbacks: env.agent,
 	})
 	env.agent.SetCommandHandler(api.ServeAgentCommand)
 	env.scripts = api.ScriptCommands()
+	env.api, env.cfg = api, cfg
 	api.Register(mux)
 	srv.Config.Handler = api.Wrap(mux)
 
@@ -756,7 +761,7 @@ func (e *browserTestEnv) doJSON(t *testing.T, method, path, bearer string, body 
 	return resp.StatusCode, out
 }
 
-// browse sends a browser command as the agent's shell does.
+// browse sends a browser command as a worker's shell does.
 func (e *browserTestEnv) browse(t *testing.T, action, socket string, body any) (int, map[string]any) {
 	t.Helper()
 	raw, err := json.Marshal(body)
@@ -775,6 +780,29 @@ func (e *browserTestEnv) browse(t *testing.T, action, socket string, body any) (
 	return resp.StatusCode, out
 }
 
+// workerSocket opens a socket like the one of a worker for a Conversation of owner.
+func (e *browserTestEnv) workerSocket(t *testing.T, convID, owner string, askedPerson func(string)) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commands := e.api.WorkerBrowserCommands(askedPerson)
+	scope := agent.CallbackScope{ConversationID: convID, Owner: owner, BrowserProfile: owner, Origin: "web"}
+	socket := filepath.Join(dir, "w.sock")
+	srv, err := localsocket.Listen(socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { commands(w, r, scope) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = os.RemoveAll(dir)
+	})
+	return socket
+}
+
+// startConvAndGetSocket starts a Conversation with a running agent process, and
+// returns its ID and the socket of a worker for it.
 func (e *browserTestEnv) startConvAndGetSocket(t *testing.T, ownerSecret, prompt string) (string, string) {
 	t.Helper()
 	status, conv := e.doJSON(t, http.MethodPost, "/api/v1/conversations", ownerSecret, map[string]any{
@@ -795,7 +823,7 @@ func (e *browserTestEnv) startConvAndGetSocket(t *testing.T, ownerSecret, prompt
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if socket, ok := e.agent.SocketForTest(convID); ok && socket != "" {
-			return convID, socket
+			return convID, e.workerSocket(t, convID, conv["owner"].(string), func(string) {})
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
@@ -1001,7 +1029,7 @@ func TestBrowserDrivingLockKeepAliveStorageStateAndResume(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if socket, ok := env.agent.SocketForTest(conv1ID); ok && socket != "" {
-			aliceSocket1 = socket
+			aliceSocket1 = env.workerSocket(t, conv1ID, "alice", func(string) {})
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -1975,5 +2003,89 @@ func TestScheduledScriptsNameWhoseBrowserToUse(t *testing.T) {
 	}
 	if w := run("ask-person", "alice", `{"reason":"Please sign in"}`); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "scheduled script") {
 		t.Fatalf("ask-person = %d %s", w.Code, w.Body)
+	}
+}
+
+// call posts to a socket and returns the HTTP status and the body.
+func call(t *testing.T, socket, path, body string) (int, string) {
+	t.Helper()
+	resp, err := localsocket.Client(socket, 0).Post("http://attache"+path, "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(raw)
+}
+
+func TestOnlyWorkersAndScriptsUseTheBrowserDirectly(t *testing.T) {
+	env := newBrowserTestEnv(t, browserTestOpts{})
+	convID, workers := env.startConvAndGetSocket(t, env.aliceSecret, "hello")
+	attys, _ := env.agent.SocketForTest(convID)
+
+	for _, action := range []string{"open", "tabs", "ask-person"} {
+		if status, body := call(t, attys, "/browser/"+action, `{"url":"https://a.test","action":"list","reason":"x"}`); status != http.StatusBadRequest || !strings.Contains(body, "attache browse ") {
+			t.Errorf("Atty's %s = %d %s, want a pointer to attache browse", action, status, body)
+		}
+	}
+	for _, path := range []string{"/history/search", "/research/start", "/web/search", "/worker/run", "/send"} {
+		if status, body := call(t, workers, path, `{}`); status != http.StatusForbidden {
+			t.Errorf("a worker's %s = %d %s, want it refused", path, status, body)
+		}
+	}
+	if status, body := call(t, workers, "/browser/open?for=alice", `{"url":"https://a.test"}`); status != http.StatusOK {
+		t.Errorf("--for with the worker's own person = %d %s", status, body)
+	}
+	if status, body := call(t, workers, "/browser/open?for=bob", `{"url":"https://a.test"}`); status != http.StatusBadRequest {
+		t.Errorf("--for with somebody else = %d %s", status, body)
+	}
+
+	w := httptest.NewRecorder()
+	env.scripts.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/worker/run?for=alice", strings.NewReader(`{}`)))
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "--for NAME") {
+		t.Errorf("a script's worker = %d %s", w.Code, w.Body)
+	}
+}
+
+func TestWorkerStopsOncePersonIsAsked(t *testing.T) {
+	env := newBrowserTestEnv(t, browserTestOpts{})
+	convID, _ := env.startConvAndGetSocket(t, env.aliceSecret, "hello")
+	reason := ""
+	socket := env.workerSocket(t, convID, "alice", func(r string) { reason = r })
+	if status, body := call(t, socket, "/browser/ask-person", `{"reason":"Please sign in"}`); status != http.StatusOK || reason != "Please sign in" {
+		t.Fatalf("ask-person = %d %s, reported %q", status, body, reason)
+	}
+	if status, body := call(t, socket, "/browser/open", `{"url":"https://a.test"}`); status != http.StatusConflict || !strings.Contains(body, "end your turn") {
+		t.Fatalf("open after asking = %d %s", status, body)
+	}
+}
+
+func TestWorkerAsksInTheConversationAndContinuesAfterwards(t *testing.T) {
+	env := newBrowserTestEnv(t, browserTestOpts{})
+	convID, _ := env.startConvAndGetSocket(t, env.aliceSecret, "hello")
+	attys, _ := env.agent.SocketForTest(convID)
+	run := func(body string) worker.RunResult {
+		t.Helper()
+		status, raw := call(t, attys, "/worker/run", body)
+		var res worker.RunResult
+		if err := json.Unmarshal([]byte(raw), &res); status != http.StatusOK || err != nil {
+			t.Fatalf("run = %d %s", status, raw)
+		}
+		return res
+	}
+
+	first := run(`{"profile":"browser","task":"BROWSER_HELP:Please sign in"}`)
+	if first.AskedPerson != "Please sign in" {
+		t.Fatalf("result = %+v, want the reason", first)
+	}
+	msgs, err := env.store.ListAllMessages(context.Background(), convID)
+	if err != nil || !slices.ContainsFunc(msgs, func(m store.Message) bool {
+		return m.EventKind != nil && *m.EventKind == "browser_help_request"
+	}) {
+		t.Fatalf("the Conversation shows no request for help: %v", err)
+	}
+	second := run(fmt.Sprintf(`{"profile":"browser","task":"Continue","task_id":%q}`, first.TaskID))
+	if second.TaskID != first.TaskID || second.WorkDir != first.WorkDir || second.AskedPerson != "" || second.Answer != "Echo: \nContinue" && second.Answer != "Echo: Continue" {
+		t.Fatalf("continued result = %+v", second)
 	}
 }

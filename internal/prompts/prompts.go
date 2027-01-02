@@ -39,6 +39,7 @@ var definitions = []definition{
 	{name: "browser-handed-back", vars: []string{"DriverName"}},
 	{name: "browser-handed-back-with-note", vars: []string{"DriverName", "Note"}},
 	{name: "browser-help-requested"},
+	{name: "browser-worker-system", vars: []string{"WorkDir", "BrowserOwner"}},
 	{name: "conversation-title"},
 	{name: "group-decision-context", vars: []string{"MemberList"}},
 	{name: "group-decision-question"},

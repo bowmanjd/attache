@@ -230,8 +230,9 @@ func (m *Manager) HasActiveTurns() bool {
 func (m *Manager) HasActiveTurnsExcluding(excludeConvID string) bool {
 	m.mu.Lock()
 	actors := make([]*actor, 0, len(m.actors))
-	for convID, a := range m.actors {
-		if excludeConvID != "" && convID == excludeConvID {
+	for _, a := range m.actors {
+		// A worker counts as part of the Conversation it works for.
+		if excludeConvID != "" && a.scope.ConversationID == excludeConvID {
 			continue
 		}
 		actors = append(actors, a)
@@ -252,26 +253,35 @@ func (m *Manager) SetCommandHandler(h CommandHandler) {
 
 // listenForCommands opens the socket of one agent process. Whoever can open it
 // speaks for that process's Conversation, so the sandbox shows a command no other.
-func (m *Manager) listenForCommands(token string) (*http.Server, string) {
+// A nil handler stands for the one that all Conversations share.
+func (m *Manager) listenForCommands(token string, handler CommandHandler) (*http.Server, string) {
 	if m.cfg.SocketsDir == "" {
 		return nil, ""
 	}
 	path := filepath.Join(m.cfg.SocketsDir, randomHex(8)+".sock")
 	srv, err := localsocket.Listen(path, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handler := m.commands.Load()
+		answer := handler
+		if shared := m.commands.Load(); answer == nil && shared != nil {
+			answer = *shared
+		}
 		scope, err := m.BeginCallback(token)
-		if err != nil || handler == nil {
+		if err != nil || answer == nil {
 			http.Error(w, "this conversation is not accepting commands", http.StatusServiceUnavailable)
 			return
 		}
 		defer m.EndCallback(token)
-		(*handler)(w, r, scope)
+		answer(w, r, scope)
 	}))
 	if err != nil {
 		slog.Warn("shell commands cannot reach Attaché", "error", err)
 		return nil, ""
 	}
 	return srv, path
+}
+
+// CommandHandlerForTest returns what answers the shell commands of every agent process.
+func (m *Manager) CommandHandlerForTest() CommandHandler {
+	return *m.commands.Load()
 }
 
 // SocketForTest exposes the socket path of a running agent process.
@@ -368,6 +378,11 @@ func (m *Manager) SendPrompt(ctx context.Context, spec ConversationSpec, message
 		return nil
 	}
 
+	return a.startTurn(ctx, message, encodedImages)
+}
+
+// startTurn sends a prompt to an agent process that is not working on another one.
+func (a *actor) startTurn(ctx context.Context, message string, encodedImages []map[string]any) error {
 	a.stateMu.Lock()
 	a.turnActive = true
 	a.settled = false
@@ -759,10 +774,44 @@ func (m *Manager) spawnLocked(spec ConversationSpec) (*actor, error) {
 		args = append(args, "--append-system-prompt", prompt)
 	}
 
+	browserProfile := spec.BrowserProfile
+	if browserProfile == "" {
+		browserProfile = spec.Owner
+	}
+	return m.startProcess(processSpec{
+		id:          spec.ConversationID,
+		args:        args,
+		sessionFile: spec.ConversationFilePath,
+		policyPath:  m.cfg.JailPolicyPath,
+		onEvent:     m.emit,
+		scope: CallbackScope{
+			ConversationID:   spec.ConversationID,
+			Owner:            spec.Owner,
+			BrowserProfile:   browserProfile,
+			Origin:           spec.Origin,
+			VoiceSatelliteID: spec.VoiceSatelliteID,
+		},
+	})
+}
+
+// processSpec is what differs between the agent processes of Conversations and workers.
+type processSpec struct {
+	id          string
+	args        []string
+	dir         string // empty for the directory of Attaché itself
+	sessionFile string
+	policyPath  string
+	handler     CommandHandler // nil for the one that all Conversations share
+	scope       CallbackScope
+	onEvent     func(Event)
+}
+
+func (m *Manager) startProcess(spec processSpec) (*actor, error) {
 	token := randomHex(24)
-	cmd := exec.Command(m.cfg.Binary, args...)
-	cmd.Env = m.buildChildEnv(spec, token)
-	commands, socketPath := m.listenForCommands(token)
+	cmd := exec.Command(m.cfg.Binary, spec.args...)
+	cmd.Dir = spec.dir
+	cmd.Env = m.buildChildEnv(spec.scope, spec.policyPath, token)
+	commands, socketPath := m.listenForCommands(token, spec.handler)
 	if commands != nil {
 		cmd.Env = append(cmd.Env, localsocket.ConversationEnv+"="+socketPath)
 	}
@@ -789,33 +838,23 @@ func (m *Manager) spawnLocked(spec ConversationSpec) (*actor, error) {
 	started = true
 	setChildOOMScoreAdj(cmd.Process.Pid, childOOMScoreAdj)
 
-	browserProfile := spec.BrowserProfile
-	if browserProfile == "" {
-		browserProfile = spec.Owner
-	}
-
 	act := &actor{
 		mgr:            m,
-		conversationID: spec.ConversationID,
+		onEvent:        spec.onEvent,
+		conversationID: spec.id,
 		token:          token,
-		scope: CallbackScope{
-			ConversationID:   spec.ConversationID,
-			Owner:            spec.Owner,
-			BrowserProfile:   browserProfile,
-			Origin:           spec.Origin,
-			VoiceSatelliteID: spec.VoiceSatelliteID,
-		},
-		commands:    commands,
-		socketPath:  socketPath,
-		cmd:         cmd,
-		stdin:       stdin,
-		stdout:      stdout,
-		pending:     make(map[string]chan rpcResponse),
-		settled:     true,
-		lastActive:  time.Now(),
-		sessionFile: spec.ConversationFilePath,
-		doneCh:      make(chan struct{}),
-		stopIdleCh:  make(chan struct{}),
+		scope:          spec.scope,
+		commands:       commands,
+		socketPath:     socketPath,
+		cmd:            cmd,
+		stdin:          stdin,
+		stdout:         stdout,
+		pending:        make(map[string]chan rpcResponse),
+		settled:        true,
+		lastActive:     time.Now(),
+		sessionFile:    spec.sessionFile,
+		doneCh:         make(chan struct{}),
+		stopIdleCh:     make(chan struct{}),
 	}
 
 	go act.readLoop()
@@ -824,7 +863,7 @@ func (m *Manager) spawnLocked(spec ConversationSpec) (*actor, error) {
 	return act, nil
 }
 
-func (m *Manager) buildChildEnv(spec ConversationSpec, token string) []string {
+func (m *Manager) buildChildEnv(scope CallbackScope, policyPath, token string) []string {
 	// Keep child environment minimal so gateway secrets are never passed to agent processes.
 	allowKeys := []string{"PATH", "HOME", "LANG", "TZ", "TMPDIR", "USER", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"}
 	env := make([]string, 0, len(allowKeys)+len(m.cfg.ExtraEnv)+16)
@@ -841,8 +880,8 @@ func (m *Manager) buildChildEnv(spec ConversationSpec, token string) []string {
 
 	env = append(env,
 		"ATTACHE_AGENT_TOKEN="+token,
-		"ATTACHE_MEMBER="+spec.Owner,
-		"ATTACHE_ORIGIN="+spec.Origin,
+		"ATTACHE_MEMBER="+scope.Owner,
+		"ATTACHE_ORIGIN="+scope.Origin,
 	)
 	if m.cfg.InternalURL != "" {
 		env = append(env, "ATTACHE_INTERNAL_URL="+m.cfg.InternalURL)
@@ -850,8 +889,8 @@ func (m *Manager) buildChildEnv(spec ConversationSpec, token string) []string {
 	if m.cfg.AttacheBinary != "" {
 		env = append(env, "ATTACHE_BIN="+m.cfg.AttacheBinary)
 	}
-	if m.cfg.JailPolicyPath != "" {
-		env = append(env, "ATTACHE_JAIL_POLICY="+m.cfg.JailPolicyPath)
+	if policyPath != "" {
+		env = append(env, "ATTACHE_JAIL_POLICY="+policyPath)
 	}
 
 	proxyToken := m.cfg.ProxyToken
@@ -909,7 +948,8 @@ type rpcResponse struct {
 
 type actor struct {
 	mgr            *Manager
-	conversationID string
+	onEvent        func(Event)
+	conversationID string // the ID of the task for a worker
 	token          string
 	scope          CallbackScope
 	commands       *http.Server // nil without a socket
@@ -1039,7 +1079,7 @@ func (a *actor) syncSessionFile() {
 	a.sessionFile = st.SessionFile
 	a.stateMu.Unlock()
 	if changed {
-		a.mgr.emit(Event{
+		a.onEvent(Event{
 			ConversationID:       a.conversationID,
 			Kind:                 EventConversationFile,
 			ConversationFilePath: st.SessionFile,
@@ -1079,7 +1119,7 @@ func (a *actor) readLoop() {
 			if waitErr != nil {
 				msg = fmt.Sprintf("Atty stopped unexpectedly (%v).", waitErr)
 			}
-			a.mgr.emit(Event{
+			a.onEvent(Event{
 				ConversationID: a.conversationID,
 				Kind:           EventTurnError,
 				ErrorMessage:   msg,
@@ -1146,7 +1186,7 @@ func (a *actor) handleRecord(raw []byte) {
 					ThinkingLevel string `json:"thinkingLevel"`
 				}
 				if err := json.Unmarshal([]byte(req.StatusText), &info); err == nil {
-					a.mgr.emit(Event{
+					a.onEvent(Event{
 						ConversationID: a.conversationID,
 						Kind:           EventModelChanged,
 						ModelProvider:  strings.TrimSpace(info.Provider),
@@ -1169,7 +1209,7 @@ func (a *actor) handleRecord(raw []byte) {
 			Level string `json:"level"`
 		}
 		if err := json.Unmarshal(raw, &tlc); err == nil && strings.TrimSpace(tlc.Level) != "" {
-			a.mgr.emit(Event{
+			a.onEvent(Event{
 				ConversationID: a.conversationID,
 				Kind:           EventModelChanged,
 				ThinkingLevel:  strings.TrimSpace(tlc.Level),
@@ -1196,7 +1236,7 @@ func (a *actor) handleRecord(raw []byte) {
 			a.textBuf.WriteString(delta)
 			a.lastActive = time.Now()
 			a.stateMu.Unlock()
-			a.mgr.emit(Event{
+			a.onEvent(Event{
 				ConversationID: a.conversationID,
 				Kind:           EventAnswerDelta,
 				Delta:          delta,
@@ -1207,7 +1247,7 @@ func (a *actor) handleRecord(raw []byte) {
 			a.thinkingBuf.Reset()
 			a.lastActive = time.Now()
 			a.stateMu.Unlock()
-			a.mgr.emit(Event{
+			a.onEvent(Event{
 				ConversationID: a.conversationID,
 				Kind:           EventAnswerStatus,
 				StatusText:     "Thinking...",
@@ -1224,7 +1264,7 @@ func (a *actor) handleRecord(raw []byte) {
 			}
 			a.stateMu.Unlock()
 			if chunk != "" {
-				a.mgr.emit(Event{ConversationID: a.conversationID, Kind: EventThinkingDelta, Delta: chunk})
+				a.onEvent(Event{ConversationID: a.conversationID, Kind: EventThinkingDelta, Delta: chunk})
 			}
 		}
 
@@ -1276,7 +1316,7 @@ func (a *actor) handleRecord(raw []byte) {
 		if te.ToolName != "" {
 			status = fmt.Sprintf("Using %s...", te.ToolName)
 		}
-		a.mgr.emit(Event{
+		a.onEvent(Event{
 			ConversationID: a.conversationID,
 			Kind:           EventAnswerStatus,
 			StatusText:     status,
@@ -1311,7 +1351,7 @@ func (a *actor) handleRecord(raw []byte) {
 				output.WriteString(part.Text)
 			}
 		}
-		a.mgr.emit(Event{
+		a.onEvent(Event{
 			ConversationID: a.conversationID,
 			Kind:           EventToolFinished,
 			ToolName:       te.ToolName,
@@ -1360,7 +1400,7 @@ func (a *actor) handleRecord(raw []byte) {
 		a.queuedCount = len(qu.Steering) + len(qu.FollowUp)
 		a.lastActive = time.Now()
 		a.stateMu.Unlock()
-		a.mgr.emit(Event{
+		a.onEvent(Event{
 			ConversationID: a.conversationID,
 			Kind:           EventQueueChanged,
 			SteeringCount:  len(qu.Steering),
@@ -1404,7 +1444,7 @@ func (a *actor) handleRecord(raw []byte) {
 		go a.syncSessionFile()
 
 		if settled.Aborted {
-			a.mgr.emit(Event{
+			a.onEvent(Event{
 				ConversationID:       a.conversationID,
 				Kind:                 EventTurnAborted,
 				FinalText:            finalText,
@@ -1412,7 +1452,7 @@ func (a *actor) handleRecord(raw []byte) {
 				ConversationFilePath: sessionFile,
 			})
 		} else {
-			a.mgr.emit(Event{
+			a.onEvent(Event{
 				ConversationID:       a.conversationID,
 				Kind:                 EventTurnCompleted,
 				FinalText:            finalText,

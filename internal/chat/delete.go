@@ -185,8 +185,13 @@ func (s *Service) DeleteTurn(ctx context.Context, memberID, conversationID strin
 			return nil, err
 		}
 		from = d.messages[0].CreatedAt
+		var next time.Time
 		if d.turn+1 < len(d.turns) {
-			to = d.turns[d.turn+1].start.UTC().Format(time.RFC3339)
+			next = d.turns[d.turn+1].start
+			to = next.UTC().Format(time.RFC3339)
+		}
+		if err := agent.RemoveWorkerSessions(s.cfg.WorkerSessionsDir(), conversationID, d.turns[d.turn].start, next); err != nil {
+			return nil, err
 		}
 	} else {
 		from = d.messages[0].CreatedAt
