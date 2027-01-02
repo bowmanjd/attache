@@ -6,12 +6,9 @@ const IMAGE_OMITTED_NOTICE = "[Image omitted because the current model cannot re
 interface BootstrapModel {
 	id: string;
 	name?: string;
-	reasoning?: boolean;
 	input?: string[];
 	context_window?: number;
 	max_tokens?: number;
-	provider_thinking_map?: Record<string, string>;
-	compat?: Record<string, unknown>;
 }
 
 interface BootstrapProvider {
@@ -42,7 +39,6 @@ interface SwitchModelResponse {
 	provider?: string;
 	model_id?: string;
 	thinking_level?: string;
-	agent_thinking_level?: string;
 	apply_in_agent?: boolean;
 	delayed?: boolean;
 	delay_ms?: number;
@@ -120,24 +116,23 @@ export default async function (pi: ExtensionAPI) {
 			if (prov.api) cfg.api = prov.api;
 			if (prov.auth_header) cfg.authHeader = prov.auth_header;
 			if (prov.headers && Object.keys(prov.headers).length > 0) cfg.headers = prov.headers;
-			if (prov.compat && Object.keys(prov.compat).length > 0) cfg.compat = prov.compat;
 			if (prov.models && prov.models.length > 0) {
 				cfg.models = prov.models.map((m) => {
 					const entry: Record<string, unknown> = {
 						type: "chat",
 						id: m.id,
 						name: m.name || m.id,
-						reasoning: Boolean(m.reasoning),
+						reasoning: true,
+						// pi leaves out xhigh, and sends nothing for off, unless they are mapped.
+						thinkingLevelMap: { off: "none", xhigh: "xhigh" },
 						input: m.input && m.input.length > 0 ? m.input : ["text"],
 						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 						contextWindow: m.context_window && m.context_window > 0 ? m.context_window : 128000,
 						maxTokens: m.max_tokens && m.max_tokens > 0 ? m.max_tokens : 16384,
 					};
-					if (m.provider_thinking_map && Object.keys(m.provider_thinking_map).length > 0) {
-						entry.thinkingLevelMap = m.provider_thinking_map;
-					}
-					if (m.compat && Object.keys(m.compat).length > 0) {
-						entry.compat = m.compat;
+					// pi ignores compat on a provider that an extension registers.
+					if (prov.compat && Object.keys(prov.compat).length > 0) {
+						entry.compat = prov.compat;
 					}
 					return entry;
 				});
@@ -241,12 +236,6 @@ export default async function (pi: ExtensionAPI) {
 				}
 
 				if (data.apply_in_agent) {
-					// The thinking levels registered for the Shared Model are those of the previous one.
-					if (data.kind === "shared" && !data.delayed) {
-						const fresh = await fetchBootstrap(signal);
-						applyBootstrapState(fresh);
-						registerProviders(fresh);
-					}
 					if (data.provider && data.model_id && ctx?.modelRegistry) {
 						const target = ctx.modelRegistry.find(data.provider, data.model_id);
 						if (target) {
@@ -265,8 +254,8 @@ export default async function (pi: ExtensionAPI) {
 							}
 						}
 					}
-					if (data.agent_thinking_level) {
-						pi.setThinkingLevel(data.agent_thinking_level as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
+					if (data.thinking_level) {
+						pi.setThinkingLevel(data.thinking_level as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
 					}
 				}
 

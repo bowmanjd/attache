@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/bowmanjd/attache/internal/thinking"
 )
 
 const (
@@ -164,20 +162,16 @@ type ModelProviderConfig struct {
 }
 
 type ModelCatalogEntry struct {
-	Alias               string            `json:"alias"`
-	DisplayName         string            `json:"display_name"`
-	Synonyms            []string          `json:"synonyms,omitempty"`
-	Provider            string            `json:"provider"`
-	ModelID             string            `json:"model_id"`
-	Preset              string            `json:"preset,omitempty"`
-	Kind                string            `json:"kind"` // "shared" or "conversation"
-	ThinkingMap         map[string]string `json:"thinking_map,omitempty"`
-	ProviderThinkingMap map[string]string `json:"provider_thinking_map,omitempty"`
-	SupportsImages      *bool             `json:"supports_images,omitempty"`
-	Reasoning           *bool             `json:"reasoning,omitempty"`
-	ContextWindow       int               `json:"context_window,omitempty"`
-	MaxTokens           int               `json:"max_tokens,omitempty"`
-	Compat              map[string]any    `json:"compat,omitempty"`
+	Alias          string   `json:"alias"`
+	DisplayName    string   `json:"display_name"`
+	Synonyms       []string `json:"synonyms,omitempty"`
+	Provider       string   `json:"provider"`
+	ModelID        string   `json:"model_id"`
+	Preset         string   `json:"preset,omitempty"`
+	Kind           string   `json:"kind"` // "shared" or "conversation"
+	SupportsImages *bool    `json:"supports_images,omitempty"`
+	ContextWindow  int      `json:"context_window,omitempty"`
+	MaxTokens      int      `json:"max_tokens,omitempty"`
 }
 
 // SmartProxyPreset returns the upstream smart-proxy preset name for a Shared Model entry.
@@ -306,13 +300,6 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	cfg.applyDefaults()
-	for _, entry := range cfg.Models.Catalog {
-		for level := range entry.ThinkingMap {
-			if !thinking.Valid(level) {
-				return nil, fmt.Errorf("config %s: model %q has unknown thinking_map level %q; valid levels are %s", path, entry.Alias, level, strings.Join(thinking.Levels, ", "))
-			}
-		}
-	}
 	return cfg, nil
 }
 

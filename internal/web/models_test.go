@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bowmanjd/attache/extensions"
 	"github.com/bowmanjd/attache/internal/agent"
 	"github.com/bowmanjd/attache/internal/agent/fakepi"
 	"github.com/bowmanjd/attache/internal/chat"
@@ -52,6 +53,8 @@ type webMockProxy struct {
 	polls        int
 	pollsToReady int
 	agentLog     string
+	agentBinary  string // a real pi, in place of the fake one
+	requests     []modelRequest
 }
 
 func newWebMockProxy() *webMockProxy {
@@ -111,6 +114,7 @@ func (p *webMockProxy) handler() http.Handler {
 		p.polls = 0
 		_ = json.NewEncoder(w).Encode(map[string]any{"target": req.Model})
 	})
+	mux.HandleFunc("POST /v1/chat/completions", p.recordRequest)
 	mux.HandleFunc("GET /slots", func(w http.ResponseWriter, r *http.Request) {
 		p.mu.Lock()
 		busy := p.slotsBusy
@@ -141,6 +145,7 @@ func newWebModelsTestServer(t *testing.T, proxy *webMockProxy) (*httptest.Server
 	cfg.Models = config.ModelsConfig{
 		SmartProxyURL: proxySrv.URL,
 		DefaultShared: "medium",
+		Providers:     []config.ModelProviderConfig{{ID: "local", Compat: llamaServerCompat}},
 		Catalog: []config.ModelCatalogEntry{
 			{
 				Alias:       "medium",
@@ -149,7 +154,6 @@ func newWebModelsTestServer(t *testing.T, proxy *webMockProxy) (*httptest.Server
 				ModelID:     "smart",
 				Preset:      "medium",
 				Kind:        "shared",
-				ThinkingMap: map[string]string{"low": "low", "medium": "medium", "high": "high", "off": "off"},
 			},
 			{
 				Alias:       "smart-pi",
@@ -158,7 +162,6 @@ func newWebModelsTestServer(t *testing.T, proxy *webMockProxy) (*httptest.Server
 				ModelID:     "smart",
 				Preset:      "smart-pi",
 				Kind:        "shared",
-				ThinkingMap: map[string]string{"off": "off"},
 			},
 			{
 				Alias:          "fast",
@@ -167,7 +170,6 @@ func newWebModelsTestServer(t *testing.T, proxy *webMockProxy) (*httptest.Server
 				ModelID:        "fast",
 				Kind:           "conversation",
 				SupportsImages: boolPtr(false),
-				ThinkingMap:    map[string]string{"off": "off"},
 			},
 		},
 	}
@@ -188,7 +190,8 @@ func newWebModelsTestServer(t *testing.T, proxy *webMockProxy) (*httptest.Server
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
-	mgr := agent.NewManager(agent.ManagerConfig{
+	srv := httptest.NewUnstartedServer(nil)
+	agentCfg := agent.ManagerConfig{
 		Binary:        exe,
 		SessionsDir:   cfg.SessionsDir(),
 		IdleTimeout:   5 * time.Minute,
@@ -198,7 +201,16 @@ func newWebModelsTestServer(t *testing.T, proxy *webMockProxy) (*httptest.Server
 			"FAKE_PI_LOG=" + filepath.Join(dir, "fake-pi.log"),
 		},
 		OnEvent: chatSvc.HandleAgentEvent,
-	})
+	}
+	if proxy.agentBinary != "" {
+		agentCfg.Binary = proxy.agentBinary
+		agentCfg.ExtraEnv = []string{"HOME=" + dir}
+		agentCfg.InternalURL = "http://" + srv.Listener.Addr().String()
+		if agentCfg.Extensions, err = extensions.Materialize(filepath.Join(dir, "extensions")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mgr := agent.NewManager(agentCfg)
 	chatSvc.SetAgentManager(mgr)
 	proxy.agentLog = filepath.Join(dir, "fake-pi.log")
 
@@ -210,7 +222,8 @@ func newWebModelsTestServer(t *testing.T, proxy *webMockProxy) (*httptest.Server
 	mux := http.NewServeMux()
 	api.Register(mux)
 	ui.Register(mux)
-	srv := httptest.NewServer(api.Wrap(mux))
+	srv.Config.Handler = api.Wrap(mux)
+	srv.Start()
 
 	cleanup := func() {
 		srv.Close()
@@ -223,7 +236,7 @@ func newWebModelsTestServer(t *testing.T, proxy *webMockProxy) (*httptest.Server
 }
 
 func TestWebModelControlsThinkingVisibilityBannerAnd409Dialogs(t *testing.T) {
-	proxy := newWebMockProxy() // Starts on smart-pi (single thinking level, text-only).
+	proxy := newWebMockProxy() // Starts on smart-pi (text-only).
 	srv, chatSvc, cleanup := newWebModelsTestServer(t, proxy)
 	defer cleanup()
 
@@ -232,7 +245,7 @@ func TestWebModelControlsThinkingVisibilityBannerAnd409Dialogs(t *testing.T) {
 		t.Fatalf("CreateConversation: %v", err)
 	}
 
-	// 1) Page renders model controls, hx-status:409, and hides thinking selector for single-level smart-pi.
+	// 1) Page renders model controls, hx-status:409, and the thinking levels.
 	resp, err := http.Get(srv.URL + "/c/" + conv.ID)
 	if err != nil {
 		t.Fatalf("GET /c/%s: %v", conv.ID, err)
@@ -254,8 +267,8 @@ func TestWebModelControlsThinkingVisibilityBannerAnd409Dialogs(t *testing.T) {
 	if !strings.Contains(html, `hx-status:409=`) {
 		t.Fatal("expected hx-status:409 attribute on forms")
 	}
-	if strings.Contains(html, "<h2>Thinking</h2>") || !strings.Contains(html, `aria-label="Model: Smart-no-think"`) {
-		t.Fatal("expected no thinking level or choices when active model (smart-pi) has only one level")
+	if !strings.Contains(html, "<h2>Thinking</h2>") || !strings.Contains(html, `aria-label="Model: Smart-no-think. Thinking: Medium"`) {
+		t.Fatal("expected the thinking level and choices for the active model")
 	}
 	composer := html[strings.Index(html, `id="composer-form"`):]
 	if !strings.Contains(composer, `id="model-controls"`) {
@@ -450,11 +463,11 @@ func TestNewChatModelMenuRemembersTheChoice(t *testing.T) {
 		name, query string
 		want, not   []string
 	}{
-		{"another model", "model=fast&thinking=low", []string{"<span>Fast</span>", `aria-label="Model: Fast"`, `name="model" value="fast"`, `data-variant="chosen"`}, []string{"<h2>Thinking</h2>", "<small>"}},
+		{"another model", "model=fast&thinking=low", []string{"<span>Fast</span>", `aria-label="Model: Fast. Thinking: Low"`, `name="model" value="fast"`, `name="thinking" value="low"`, `data-variant="chosen"`}, nil},
 		{"thinking switched off", "model=medium&thinking=off", []string{`aria-label="Model: Medium"`, `aria-current="true">Off</button>`, `name="thinking" value="off"`}, []string{"<small>"}},
-		{"model with thinking levels", "model=medium&thinking=high", []string{"<span>Medium</span>", "<small>High</small>", `name="model" value="medium"`, `name="thinking" value="high"`, "<h2>Thinking</h2>"}, nil},
+		{"thinking switched on", "model=medium&thinking=high", []string{"<span>Medium</span>", "<small>High</small>", `name="model" value="medium"`, `name="thinking" value="high"`, "<h2>Thinking</h2>"}, nil},
 		{"the loaded model", "model=smart-pi", []string{"<span>Smart-no-think</span>", `name="model" value=""`}, []string{`data-variant="chosen"`}},
-		{"unknown values", "model=nope&thinking=nope", []string{"<span>Smart-no-think</span>", `name="model" value=""`, `name="thinking" value="off"`}, nil},
+		{"unknown values", "model=nope&thinking=nope", []string{"<span>Smart-no-think</span>", `name="model" value=""`, `name="thinking" value="medium"`}, nil},
 	} {
 		resp, err := http.Get(srv.URL + "/ui/new-chat/model?" + tc.query)
 		if err != nil {

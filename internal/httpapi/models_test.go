@@ -133,7 +133,6 @@ func newModelTestEnv(t *testing.T, proxy *mockSmartProxy) (*httptest.Server, *ch
 				ModelID:     "smart",
 				Preset:      "medium",
 				Kind:        "shared",
-				ThinkingMap: map[string]string{"low": "low", "medium": "medium", "high": "high", "off": "off"},
 			},
 			{
 				Alias:       "smart-pi",
@@ -142,7 +141,6 @@ func newModelTestEnv(t *testing.T, proxy *mockSmartProxy) (*httptest.Server, *ch
 				ModelID:     "smart",
 				Preset:      "smart-pi",
 				Kind:        "shared",
-				ThinkingMap: map[string]string{"off": "off"},
 			},
 			{
 				Alias:       "smart-pi-think",
@@ -151,7 +149,6 @@ func newModelTestEnv(t *testing.T, proxy *mockSmartProxy) (*httptest.Server, *ch
 				ModelID:     "smart",
 				Preset:      "smart-pi-think",
 				Kind:        "shared",
-				ThinkingMap: map[string]string{"low": "low", "medium": "medium", "high": "high", "off": "off"},
 			},
 			{
 				Alias:          "fast",
@@ -160,7 +157,6 @@ func newModelTestEnv(t *testing.T, proxy *mockSmartProxy) (*httptest.Server, *ch
 				ModelID:        "fast",
 				Kind:           "conversation",
 				SupportsImages: boolPtr(false),
-				ThinkingMap:    map[string]string{"off": "off"},
 			},
 		},
 	}
@@ -523,15 +519,16 @@ func TestModelSlashCommandAndVoiceDelayedSwitch(t *testing.T) {
 		t.Fatalf("/model fast status = %d, want 200", resp.StatusCode)
 	}
 
-	// /thinking changes the level, offers only levels the model supports, and leaves the model alone.
+	// /thinking changes the level, rejects other levels, and leaves the model alone.
 	// /model accepts only a model.
 	for _, tc := range []struct {
 		body, wantThinking string
 		wantStatus         int
 	}{
-		{"/model high", "off", http.StatusBadRequest},
-		{"/model fast high", "off", http.StatusBadRequest},
-		{"/thinking high", "off", http.StatusBadRequest},
+		{"/model high", "medium", http.StatusBadRequest},
+		{"/model fast high", "medium", http.StatusBadRequest},
+		{"/thinking max", "medium", http.StatusBadRequest},
+		{"/thinking high", "high", http.StatusOK},
 		{"/thinking off", "off", http.StatusOK},
 		{"/thinking", "off", http.StatusOK},
 	} {

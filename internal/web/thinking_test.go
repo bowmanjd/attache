@@ -26,7 +26,12 @@ type thinkingEnv struct {
 }
 
 func newThinkingEnv(t *testing.T) *thinkingEnv {
+	return newThinkingEnvWith(t, "")
+}
+
+func newThinkingEnvWith(t *testing.T, agentBinary string) *thinkingEnv {
 	proxy := newWebMockProxy()
+	proxy.agentBinary = agentBinary
 	proxy.target = "medium"
 	proxy.candidates = map[string]string{"medium": "loaded", "smart-pi": "unloaded"}
 	srv, svc, cleanup := newWebModelsTestServer(t, proxy)
@@ -94,7 +99,7 @@ func (e *thinkingEnv) send(id, body string) {
 
 func (e *thinkingEnv) waitIdle(id string) {
 	e.t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); e.chat.IsStreaming(id); time.Sleep(5 * time.Millisecond) {
+	for deadline := time.Now().Add(20 * time.Second); e.chat.IsStreaming(id); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			e.t.Fatal("Atty is still answering")
 		}
@@ -140,8 +145,13 @@ func TestSettingsPageFixesTheThinkingLevelPerModel(t *testing.T) {
 	if !strings.Contains(page, `<select name="level:medium">`) || !strings.Contains(page, `<option value="" selected>Last used (Low)</option>`) {
 		t.Fatalf("settings page lacks the Medium model's level:\n%s", page)
 	}
-	if strings.Contains(page, "level:smart-pi") || strings.Contains(page, "level:fast") {
-		t.Error("settings page lists models without a choice of levels")
+	for _, model := range []string{"smart-pi", "fast"} {
+		if !strings.Contains(page, `<select name="level:`+model+`">`) {
+			t.Errorf("settings page lacks %s", model)
+		}
+	}
+	if strings.Count(page, `<option value="" selected>Last used (none yet, starts at Medium)</option>`) != 2 {
+		t.Error("settings page does not say which models have no last used level")
 	}
 
 	_, saved := e.do(http.MethodPost, "/ui/thinking-settings", url.Values{"level:medium": {"high"}})
@@ -174,8 +184,8 @@ func TestChatKeepsItsThinkingLevelOnlyWhileTheModelStays(t *testing.T) {
 
 	// A model that came and went between two messages changes nothing.
 	e.load("smart-pi")
-	if got := e.level(old); got != "off" {
-		t.Errorf("with a model that cannot think, the chat shows %q", got)
+	if got := e.level(old); got != "medium" {
+		t.Errorf("with another model, the chat shows %q, want that model's default medium", got)
 	}
 	e.load("medium")
 	e.send(old, "Still there?")
@@ -195,12 +205,12 @@ func TestChatKeepsItsThinkingLevelOnlyWhileTheModelStays(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var started []string
-	for _, m := range regexp.MustCompile(`--thinking (\w+)`).FindAllStringSubmatch(string(log), -1) {
-		started = append(started, m[1])
+	var levels []string
+	for _, m := range regexp.MustCompile(`(?:--thinking|set_thinking_level\S*) (\w+)`).FindAllStringSubmatch(string(log), -1) {
+		levels = append(levels, m[1])
 	}
-	if want := []string{"high", "low", "off", "low"}; !slices.Equal(started, want) {
-		t.Errorf("agent processes started at levels %v, want %v", started, want)
+	if want := []string{"high", "low", "medium", "low"}; !slices.Equal(levels, want) {
+		t.Errorf("agents were given levels %v, want %v in:\n%s", levels, want, log)
 	}
 	if got := e.newChatLevel(); got != "low" {
 		t.Errorf("changing models changed the last used level to %q", got)

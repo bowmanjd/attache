@@ -45,7 +45,11 @@ func (s *Server) thinkingView(ctx context.Context, member string) *thinkingSetti
 	view := &thinkingSettingsView{}
 	for _, m := range settings {
 		row := thinkingModelView{DisplayName: m.DisplayName, Field: thinkingField(m.Model)}
-		row.Options = append(row.Options, thinkingOption{Label: "Last used (" + thinking.Label(m.LastUsed) + ")", Selected: m.Default == ""})
+		lastUsed := thinking.Label(m.LastUsed)
+		if lastUsed == "" {
+			lastUsed = "none yet, starts at " + thinking.Label(thinking.Default)
+		}
+		row.Options = append(row.Options, thinkingOption{Label: "Last used (" + lastUsed + ")", Selected: m.Default == ""})
 		for _, level := range m.Levels {
 			row.Options = append(row.Options, thinkingOption{Value: level, Label: thinking.Label(level), Selected: level == m.Default})
 		}

@@ -19,11 +19,11 @@ type ThinkingSetting struct {
 	Levels      []string
 	// Default is the level the Member fixed for new Conversations. Empty means last used.
 	Default string
-	// LastUsed is the level that "last used" gives now.
+	// LastUsed is empty until the Member chooses a level for the model.
 	LastUsed string
 }
 
-// ThinkingSettings lists the models that offer a choice of thinking levels.
+// ThinkingSettings lists the configured models with the Member's level for each.
 func (s *Service) ThinkingSettings(ctx context.Context, memberID string) ([]ThinkingSetting, error) {
 	st, err := s.models.Status(ctx)
 	if err != nil {
@@ -35,14 +35,10 @@ func (s *Service) ThinkingSettings(ctx context.Context, memberID string) ([]Thin
 	}
 	var out []ThinkingSetting
 	for _, m := range st.Catalog {
-		if len(m.ThinkingLevels) < 2 {
-			continue
-		}
-		row := ThinkingSetting{Model: m.Alias, DisplayName: m.DisplayName, Levels: m.ThinkingLevels}
+		row := ThinkingSetting{Model: m.Alias, DisplayName: m.DisplayName, Levels: m.ThinkingLevels, LastUsed: prefs[m.Alias].LastUsed}
 		if p := prefs[m.Alias]; slices.Contains(m.ThinkingLevels, p.Default) {
 			row.Default = p.Default
 		}
-		row.LastUsed = thinking.Nearest(thinking.Normalize(prefs[m.Alias].LastUsed), m.ThinkingLevels)
 		out = append(out, row)
 	}
 	return out, nil
@@ -74,11 +70,11 @@ func (s *Service) DefaultThinkingLevel(ctx context.Context, memberID string, mod
 	if level == "" {
 		level = p.LastUsed
 	}
-	return thinking.Nearest(thinking.Normalize(level), model.ThinkingLevels)
+	return thinking.Normalize(level)
 }
 
 func (s *Service) rememberThinkingLevel(ctx context.Context, memberID string, model models.CatalogModel, level string) {
-	if memberID == "" || model.Alias == "" || len(model.ThinkingLevels) < 2 || !slices.Contains(model.ThinkingLevels, level) {
+	if memberID == "" || model.Alias == "" || !slices.Contains(model.ThinkingLevels, level) {
 		return
 	}
 	if err := s.store.SetLastThinkingLevel(ctx, memberID, model.Alias, level); err != nil {
@@ -123,7 +119,7 @@ func (s *Service) thinkingLevel(ctx context.Context, memberID string, conv store
 	if conv.ThinkingModel != nil && !strings.EqualFold(*conv.ThinkingModel, model.Alias) {
 		return s.DefaultThinkingLevel(ctx, memberID, model)
 	}
-	return thinking.Nearest(thinking.Normalize(conv.ThinkingLevel), model.ThinkingLevels)
+	return thinking.Normalize(conv.ThinkingLevel)
 }
 
 // newConversationThinking returns the level and model to store with a new Conversation.
@@ -159,29 +155,11 @@ func (s *Service) updateThinkingForModel(ctx context.Context, memberID string, c
 		slog.Warn("could not update the thinking level", "error", err)
 		return
 	}
-	if model.Kind == "shared" {
-		s.closeIdleAgent(ctx, conv.ID)
-	} else if s.agent != nil {
-		_ = s.agent.SetThinkingLevel(ctx, conv.ID, models.MapThinkingLevel(model, level))
+	if s.agent != nil {
+		_ = s.agent.SetThinkingLevel(ctx, conv.ID, level)
 	}
 	if updated, err := s.store.GetConversation(ctx, conv.ID); err == nil {
 		s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, updated.Participants, updated)
-	}
-}
-
-// closeIdleAgent makes the next message start a new agent process. Every Shared Model has the
-// same name in the agent, so a running process would keep the levels of the previous one.
-func (s *Service) closeIdleAgent(ctx context.Context, conversationID string) {
-	if s.agent == nil || !s.agent.IsRunning(conversationID) || s.agent.IsStreaming(conversationID) {
-		return
-	}
-	path, err := s.agent.CloseConversation(ctx, conversationID)
-	if err != nil {
-		slog.Warn("could not close the agent process", "error", err)
-		return
-	}
-	if path != "" {
-		_ = s.store.SetConversationAgentFilePath(ctx, conversationID, path)
 	}
 }
 

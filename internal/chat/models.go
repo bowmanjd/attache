@@ -47,19 +47,18 @@ type AgentSwitchModelRequest struct {
 }
 
 type AgentSwitchModelResponse struct {
-	Kind               string `json:"kind"`
-	Model              string `json:"model"`
-	DisplayName        string `json:"display_name"`
-	Provider           string `json:"provider,omitempty"`
-	ModelID            string `json:"model_id,omitempty"`
-	ThinkingLevel      string `json:"thinking_level,omitempty"`
-	AgentThinkingLevel string `json:"agent_thinking_level,omitempty"`
-	ApplyInAgent       bool   `json:"apply_in_agent"`
-	Delayed            bool   `json:"delayed,omitempty"`
-	DelayMS            int64  `json:"delay_ms,omitempty"`
-	Switching          bool   `json:"switching,omitempty"`
-	SupportsImages     bool   `json:"supports_images"`
-	Message            string `json:"message"`
+	Kind           string `json:"kind"`
+	Model          string `json:"model"`
+	DisplayName    string `json:"display_name"`
+	Provider       string `json:"provider,omitempty"`
+	ModelID        string `json:"model_id,omitempty"`
+	ThinkingLevel  string `json:"thinking_level,omitempty"`
+	ApplyInAgent   bool   `json:"apply_in_agent"`
+	Delayed        bool   `json:"delayed,omitempty"`
+	DelayMS        int64  `json:"delay_ms,omitempty"`
+	Switching      bool   `json:"switching,omitempty"`
+	SupportsImages bool   `json:"supports_images"`
+	Message        string `json:"message"`
 }
 
 func (s *Service) ModelsManager() *models.Manager {
@@ -307,12 +306,6 @@ func (s *Service) applyConversationModelChange(ctx context.Context, memberID str
 
 	s.rememberThinkingLevel(ctx, memberID, target, level)
 
-	if target.Kind == "shared" && (newModel || !strings.EqualFold(previous.Alias, target.Alias)) {
-		mu := s.group.lockFor(conv.ID)
-		mu.Lock()
-		s.closeIdleAgent(ctx, conv.ID)
-		mu.Unlock()
-	}
 	updated, err := s.store.GetConversation(ctx, conv.ID)
 	if err != nil {
 		return store.Conversation{}, err
@@ -323,7 +316,7 @@ func (s *Service) applyConversationModelChange(ctx context.Context, memberID str
 			_ = s.agent.SetModel(ctx, conv.ID, targetProvider, targetModelID)
 		}
 		if newLevel != "" {
-			_ = s.agent.SetThinkingLevel(ctx, conv.ID, models.MapThinkingLevel(target, newLevel))
+			_ = s.agent.SetThinkingLevel(ctx, conv.ID, newLevel)
 		}
 	}
 
@@ -502,16 +495,14 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 		if err == nil {
 			s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, updated.Participants, updated)
 		}
-		agentThink := models.MapThinkingLevel(active, level)
 		return AgentSwitchModelResponse{
-			Kind:               active.Kind,
-			Model:              active.Alias,
-			DisplayName:        active.DisplayName,
-			ThinkingLevel:      level,
-			AgentThinkingLevel: agentThink,
-			ApplyInAgent:       true,
-			SupportsImages:     active.SupportsImages,
-			Message:            fmt.Sprintf("Thinking level set to %s.", level),
+			Kind:           active.Kind,
+			Model:          active.Alias,
+			DisplayName:    active.DisplayName,
+			ThinkingLevel:  level,
+			ApplyInAgent:   true,
+			SupportsImages: active.SupportsImages,
+			Message:        fmt.Sprintf("Thinking level set to %s.", level),
 		}, nil
 	}
 
@@ -531,21 +522,16 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 		if err == nil {
 			s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, updated.Participants, updated)
 		}
-		var agentThink string
-		if level != "" {
-			agentThink = models.MapThinkingLevel(active, level)
-		}
 		return AgentSwitchModelResponse{
-			Kind:               "shared",
-			Model:              st.SharedModel,
-			DisplayName:        st.SharedModelDisplayName,
-			Provider:           boot.SharedProvider,
-			ModelID:            boot.SharedModelID,
-			ThinkingLevel:      level,
-			AgentThinkingLevel: agentThink,
-			ApplyInAgent:       conv.ModelOverride != nil || agentThink != "",
-			SupportsImages:     st.SupportsImages,
-			Message:            fmt.Sprintf("Conversation now follows the Shared Model (%s).", st.SharedModelDisplayName),
+			Kind:           "shared",
+			Model:          st.SharedModel,
+			DisplayName:    st.SharedModelDisplayName,
+			Provider:       boot.SharedProvider,
+			ModelID:        boot.SharedModelID,
+			ThinkingLevel:  level,
+			ApplyInAgent:   conv.ModelOverride != nil || level != "",
+			SupportsImages: st.SupportsImages,
+			Message:        fmt.Sprintf("Conversation now follows the Shared Model (%s).", st.SharedModelDisplayName),
 		}, nil
 	}
 
@@ -562,10 +548,6 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 		level = s.defaultForAgentSwitch(ctx, conv, resolved)
 	}
 	thinkingModel := thinkingModelAfter(conv, resolved.Alias)
-	var agentThink string
-	if level != "" {
-		agentThink = models.MapThinkingLevel(resolved, level)
-	}
 
 	if resolved.Kind == "shared" && s.models.HasSmartProxy() {
 		boot := s.models.Bootstrap(ctx)
@@ -585,19 +567,18 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 				s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, updated.Participants, updated)
 			}
 			return AgentSwitchModelResponse{
-				Kind:               "shared",
-				Model:              resolved.Alias,
-				DisplayName:        resolved.DisplayName,
-				Provider:           boot.SharedProvider,
-				ModelID:            boot.SharedModelID,
-				ThinkingLevel:      level,
-				AgentThinkingLevel: agentThink,
-				ApplyInAgent:       wasOverridden || agentThink != "",
-				Delayed:            true,
-				DelayMS:            delay.Milliseconds(),
-				Switching:          true,
-				SupportsImages:     resolved.SupportsImages,
-				Message:            fmt.Sprintf("Switching the Shared Model to %s shortly.", resolved.DisplayName),
+				Kind:           "shared",
+				Model:          resolved.Alias,
+				DisplayName:    resolved.DisplayName,
+				Provider:       boot.SharedProvider,
+				ModelID:        boot.SharedModelID,
+				ThinkingLevel:  level,
+				ApplyInAgent:   wasOverridden || level != "",
+				Delayed:        true,
+				DelayMS:        delay.Milliseconds(),
+				Switching:      true,
+				SupportsImages: resolved.SupportsImages,
+				Message:        fmt.Sprintf("Switching the Shared Model to %s shortly.", resolved.DisplayName),
 			}, nil
 		}
 
@@ -614,17 +595,16 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 			msg = fmt.Sprintf("Loading Shared Model %s now.", resolved.DisplayName)
 		}
 		return AgentSwitchModelResponse{
-			Kind:               "shared",
-			Model:              resolved.Alias,
-			DisplayName:        resolved.DisplayName,
-			Provider:           boot.SharedProvider,
-			ModelID:            boot.SharedModelID,
-			ThinkingLevel:      level,
-			AgentThinkingLevel: agentThink,
-			ApplyInAgent:       wasOverridden || agentThink != "",
-			Switching:          newState.Switching,
-			SupportsImages:     resolved.SupportsImages,
-			Message:            msg,
+			Kind:           "shared",
+			Model:          resolved.Alias,
+			DisplayName:    resolved.DisplayName,
+			Provider:       boot.SharedProvider,
+			ModelID:        boot.SharedModelID,
+			ThinkingLevel:  level,
+			ApplyInAgent:   wasOverridden || level != "",
+			Switching:      newState.Switching,
+			SupportsImages: resolved.SupportsImages,
+			Message:        msg,
 		}, nil
 	}
 
@@ -637,16 +617,15 @@ func (s *Service) SwitchModelForAgent(ctx context.Context, scope agent.CallbackS
 		s.publishConvEvent(ctx, events.TypeConversationUpdated, updated.ID, updated.Participants, updated)
 	}
 	return AgentSwitchModelResponse{
-		Kind:               resolved.Kind,
-		Model:              resolved.Alias,
-		DisplayName:        resolved.DisplayName,
-		Provider:           resolved.Provider,
-		ModelID:            resolved.ModelID,
-		ThinkingLevel:      level,
-		AgentThinkingLevel: agentThink,
-		ApplyInAgent:       true,
-		SupportsImages:     resolved.SupportsImages,
-		Message:            fmt.Sprintf("Switched this Conversation to %s.", resolved.DisplayName),
+		Kind:           resolved.Kind,
+		Model:          resolved.Alias,
+		DisplayName:    resolved.DisplayName,
+		Provider:       resolved.Provider,
+		ModelID:        resolved.ModelID,
+		ThinkingLevel:  level,
+		ApplyInAgent:   true,
+		SupportsImages: resolved.SupportsImages,
+		Message:        fmt.Sprintf("Switched this Conversation to %s.", resolved.DisplayName),
 	}, nil
 }
 
@@ -696,7 +675,7 @@ func (s *Service) handleAgentModelChanged(ctx context.Context, conv store.Conver
 		model := s.resolveActiveModelForConversation(ctx, changed, nil)
 		// The agent reports its own name for the level, and adjusts it when the model changes.
 		// Neither is a choice to remember.
-		if !strings.EqualFold(*conv.ThinkingModel, model.Alias) || level == models.MapThinkingLevel(model, conv.ThinkingLevel) {
+		if !strings.EqualFold(*conv.ThinkingModel, model.Alias) || level == thinking.Normalize(conv.ThinkingLevel) {
 			level = ""
 		}
 	}

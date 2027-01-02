@@ -177,7 +177,6 @@ func newVoiceTestEnv(t *testing.T, swapDelay time.Duration) *voiceTestEnv {
 				ModelID:     "smart",
 				Preset:      "medium",
 				Kind:        "shared",
-				ThinkingMap: map[string]string{"low": "low", "medium": "medium", "high": "high", "off": "off"},
 			},
 			{
 				Alias:       "smart-pi-think",
@@ -187,7 +186,6 @@ func newVoiceTestEnv(t *testing.T, swapDelay time.Duration) *voiceTestEnv {
 				ModelID:     "smart",
 				Preset:      "smart-pi-think",
 				Kind:        "shared",
-				ThinkingMap: map[string]string{"medium": "medium", "high": "high", "off": "off"},
 			},
 			{
 				Alias:       "fast",

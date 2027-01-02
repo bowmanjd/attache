@@ -48,17 +48,16 @@ type Options struct {
 }
 
 type CatalogModel struct {
-	Alias          string            `json:"alias"`
-	DisplayName    string            `json:"display_name"`
-	Synonyms       []string          `json:"synonyms,omitempty"`
-	Provider       string            `json:"provider"`
-	ModelID        string            `json:"model_id"`
-	Preset         string            `json:"preset,omitempty"`
-	Kind           string            `json:"kind"` // "shared", "conversation", or "extension"
-	Source         string            `json:"source,omitempty"`
-	SupportsImages bool              `json:"supports_images"`
-	ThinkingLevels []string          `json:"thinking_levels"`
-	ThinkingMap    map[string]string `json:"thinking_map,omitempty"`
+	Alias          string   `json:"alias"`
+	DisplayName    string   `json:"display_name"`
+	Synonyms       []string `json:"synonyms,omitempty"`
+	Provider       string   `json:"provider"`
+	ModelID        string   `json:"model_id"`
+	Preset         string   `json:"preset,omitempty"`
+	Kind           string   `json:"kind"` // "shared", "conversation", or "extension"
+	Source         string   `json:"source,omitempty"`
+	SupportsImages bool     `json:"supports_images"`
+	ThinkingLevels []string `json:"thinking_levels"`
 	// Status is "loaded", "loading" or another smart-proxy state. Empty means unknown.
 	Status string `json:"status,omitempty"`
 }
@@ -96,14 +95,11 @@ type BootstrapProvider struct {
 }
 
 type BootstrapModel struct {
-	ID                  string            `json:"id"`
-	Name                string            `json:"name"`
-	Reasoning           bool              `json:"reasoning"`
-	Input               []string          `json:"input"`
-	ContextWindow       int               `json:"context_window"`
-	MaxTokens           int               `json:"max_tokens"`
-	ProviderThinkingMap map[string]string `json:"provider_thinking_map,omitempty"`
-	Compat              map[string]any    `json:"compat,omitempty"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Input         []string `json:"input"`
+	ContextWindow int      `json:"context_window"`
+	MaxTokens     int      `json:"max_tokens"`
 }
 
 type BootstrapPayload struct {
@@ -433,16 +429,6 @@ func (m *Manager) ResolveModel(query string, extraModels []CatalogModel) (Catalo
 		}
 	}
 	return CatalogModel{}, false
-}
-
-// MapThinkingLevel returns the level to request from the agent for model,
-// applying the model's configured thinking_map overrides.
-func MapThinkingLevel(model CatalogModel, level string) string {
-	norm := thinking.Nearest(thinking.Normalize(level), model.ThinkingLevels)
-	if mapped := strings.TrimSpace(model.ThinkingMap[norm]); mapped != "" {
-		return mapped
-	}
-	return norm
 }
 
 // SwitchSharedModel switches the household Shared Model. When smart-proxy is
@@ -878,14 +864,11 @@ func (m *Manager) Bootstrap(ctx context.Context) BootstrapPayload {
 				// attachments when a vision Shared Model is loaded; attache-models.ts strips
 				// image blocks in its context hook whenever the loaded Shared Model is text-only.
 				p.Models = append(p.Models, BootstrapModel{
-					ID:                  "smart",
-					Name:                "Shared Model",
-					Reasoning:           catalogEntryReasoning(activeEntry),
-					Input:               []string{"text", "image"},
-					ContextWindow:       ctxWin,
-					MaxTokens:           maxTok,
-					ProviderThinkingMap: activeEntry.ProviderThinkingMap,
-					Compat:              activeEntry.Compat,
+					ID:            "smart",
+					Name:          "Shared Model",
+					Input:         []string{"text", "image"},
+					ContextWindow: ctxWin,
+					MaxTokens:     maxTok,
 				})
 				seenModel[provID+"/smart"] = true
 			}
@@ -913,8 +896,6 @@ func (m *Manager) Bootstrap(ctx context.Context) BootstrapPayload {
 			input = []string{"text", "image"}
 		}
 
-		reasoning := catalogEntryReasoning(rawEntry)
-
 		ctxWin := rawEntry.ContextWindow
 		if ctxWin <= 0 {
 			ctxWin = defaultContextWindow
@@ -929,14 +910,11 @@ func (m *Manager) Bootstrap(ctx context.Context) BootstrapPayload {
 			name = modelID
 		}
 		p.Models = append(p.Models, BootstrapModel{
-			ID:                  modelID,
-			Name:                name,
-			Reasoning:           reasoning,
-			Input:               input,
-			ContextWindow:       ctxWin,
-			MaxTokens:           maxTok,
-			ProviderThinkingMap: rawEntry.ProviderThinkingMap,
-			Compat:              rawEntry.Compat,
+			ID:            modelID,
+			Name:          name,
+			Input:         input,
+			ContextWindow: ctxWin,
+			MaxTokens:     maxTok,
 		})
 	}
 
@@ -948,7 +926,6 @@ func (m *Manager) Bootstrap(ctx context.Context) BootstrapPayload {
 			p.Models = append(p.Models, BootstrapModel{
 				ID:            "smart",
 				Name:          "Shared Model",
-				Reasoning:     true,
 				Input:         []string{"text", "image"},
 				ContextWindow: defaultContextWindow,
 				MaxTokens:     defaultMaxTokens,
@@ -1029,8 +1006,6 @@ func (m *Manager) buildCatalog(visionMap map[string]bool) []CatalogModel {
 			}
 		}
 
-		thinkingLevels, thinkingMap := normalizeThinking(entry)
-
 		out = append(out, CatalogModel{
 			Alias:          strings.TrimSpace(entry.Alias),
 			DisplayName:    display,
@@ -1040,41 +1015,10 @@ func (m *Manager) buildCatalog(visionMap map[string]bool) []CatalogModel {
 			Preset:         preset,
 			Kind:           kind,
 			SupportsImages: supportsImages,
-			ThinkingLevels: thinkingLevels,
-			ThinkingMap:    thinkingMap,
+			ThinkingLevels: slices.Clone(thinking.Standard),
 		})
 	}
 	return out
-}
-
-func normalizeThinking(entry config.ModelCatalogEntry) ([]string, map[string]string) {
-	if len(entry.ThinkingMap) > 0 {
-		tm := make(map[string]string, len(entry.ThinkingMap))
-		for k, v := range entry.ThinkingMap {
-			nk := strings.ToLower(strings.TrimSpace(k))
-			nv := strings.TrimSpace(v)
-			if nk != "" && nv != "" {
-				tm[nk] = nv
-			}
-		}
-		levels := make([]string, 0, len(tm))
-		for _, k := range thinking.Levels {
-			if _, ok := tm[k]; ok {
-				levels = append(levels, k)
-			}
-		}
-		if len(levels) > 0 {
-			return levels, tm
-		}
-	}
-	if entry.Reasoning != nil && !*entry.Reasoning {
-		return []string{"off"}, map[string]string{"off": "off"}
-	}
-	tm := make(map[string]string, len(thinking.Standard))
-	for _, level := range thinking.Standard {
-		tm[level] = level
-	}
-	return slices.Clone(thinking.Standard), tm
 }
 
 func (m *Manager) fetchSmartProxyStatus(ctx context.Context) (smartProxyStatusResponse, error) {
@@ -1300,20 +1244,6 @@ func (m *Manager) findActiveSharedEntry(provID, activeAlias, loadedPreset string
 		return entry, true
 	}
 	return config.ModelCatalogEntry{}, false
-}
-
-func catalogEntryReasoning(entry config.ModelCatalogEntry) bool {
-	if entry.Reasoning != nil {
-		return *entry.Reasoning
-	}
-	if len(entry.ThinkingMap) == 1 {
-		for _, v := range entry.ThinkingMap {
-			if strings.EqualFold(strings.TrimSpace(v), "off") {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 func copyBoolMap(in map[string]bool) map[string]bool {

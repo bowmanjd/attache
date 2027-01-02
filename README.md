@@ -123,6 +123,33 @@ The default prompts are the Markdown files in `internal/prompts/defaults/`, embe
 
 Attaché also puts the date above each message it passes to Atty, because `pi` does not say what day it is. People do not see that line in the chat.
 
+## Thinking Levels
+
+Every model in `models.catalog` offers the same levels: Off, Low, Medium, High and Extra high. Attaché does not record which ones a model really has. If some of your models lack a level, let the model server or a proxy in front of it choose the closest one.
+
+By default, the agent sends the level as `reasoning_effort`. Some servers need it in another form, which you set once for each provider with `compat`. The keys are those of `compat` in `pi`'s model configuration. This form works with llama.cpp, including for models that can only turn thinking on or off:
+
+```json
+{
+  "models": {
+    "providers": [
+      {
+        "id": "local",
+        "base_url": "http://127.0.0.1:8080/v1",
+        "compat": {
+          "supportsDeveloperRole": false,
+          "thinkingFormat": "chat-template",
+          "chatTemplateKwargs": {
+            "enable_thinking": {"$var": "thinking.enabled"},
+            "reasoning_effort": {"$var": "thinking.effort"}
+          }
+        }
+      }
+    ]
+  }
+}
+```
+
 ## Long Research
 
 Ask Atty, in the web chat or by voice, to research something in depth or to tell you later. Atty runs `attache research start`, which starts a separate Conversation for the work, so the current one stays free. When the research ends, its people are notified with a link to the answer.

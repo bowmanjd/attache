@@ -1590,12 +1590,8 @@ func (s *Service) conversationSpec(conv store.Conversation) agent.ConversationSp
 
 	var provider, modelID, piThinking string
 	if s.models != nil && s.models.HasConfiguredModels() {
-		var resolved models.CatalogModel
-		var hasResolved bool
 		if conv.ModelOverride != nil && strings.TrimSpace(*conv.ModelOverride) != "" {
 			if m, ok := s.models.ResolveModel(*conv.ModelOverride, nil); ok {
-				resolved = m
-				hasResolved = true
 				provider = m.Provider
 				modelID = m.ModelID
 			} else if p, mid, ok := strings.Cut(strings.TrimSpace(*conv.ModelOverride), "/"); ok {
@@ -1606,20 +1602,10 @@ func (s *Service) conversationSpec(conv store.Conversation) agent.ConversationSp
 			boot := s.models.Bootstrap(context.Background())
 			provider = boot.SharedProvider
 			modelID = boot.SharedModelID
-			if m, ok := s.models.ResolveModel(boot.SharedModelAlias, nil); ok {
-				resolved = m
-				hasResolved = true
-			}
 		}
-		if conv.ThinkingLevel != "" {
-			if hasResolved {
-				piThinking = models.MapThinkingLevel(resolved, conv.ThinkingLevel)
-			} else {
-				piThinking = models.MapThinkingLevel(models.CatalogModel{}, conv.ThinkingLevel)
-			}
-		}
-	} else if conv.Origin == "voice_live" && conv.ThinkingLevel != "" {
-		piThinking = models.MapThinkingLevel(models.CatalogModel{}, conv.ThinkingLevel)
+		piThinking = conv.ThinkingLevel
+	} else if conv.Origin == "voice_live" {
+		piThinking = conv.ThinkingLevel
 	}
 
 	systemPromptName := "web-system"
