@@ -149,7 +149,7 @@ func sampleCatalog() []config.ModelCatalogEntry {
 		{
 			Alias:          "medium",
 			DisplayName:    "Medium",
-			Synonyms:       []string{"default", "everyday"},
+			Synonyms:       []string{"everyday"},
 			Provider:       "local",
 			ModelID:        "smart",
 			Preset:         "medium",
@@ -469,7 +469,7 @@ func TestSwitchSharedModelForceAndSSELifecycle(t *testing.T) {
 	proxy.mu.Unlock()
 }
 
-func TestSwitchSharedModelFailureFallsBackToDefault(t *testing.T) {
+func TestFailedSwitchLoadsTheFallbackFromSmartProxy(t *testing.T) {
 	proxy := newFakeSmartProxy()
 	proxy.failAfter = true
 	proxy.pollsToReady = 1
@@ -482,7 +482,7 @@ func TestSwitchSharedModelFailureFallsBackToDefault(t *testing.T) {
 
 	mgr := models.NewManager(config.ModelsConfig{
 		SmartProxyURL: srv.URL,
-		DefaultShared: "medium",
+		DefaultShared: "smart-glimmer",
 		Catalog:       sampleCatalog(),
 	}, models.Options{
 		Hub:          hub,
@@ -608,7 +608,7 @@ func TestBootstrapDescribesTheLoadedSharedModel(t *testing.T) {
 	check("smart-pi-think", 131072, 32768)
 }
 
-func TestImmediateSwitchHTTP502FallsBackToDefault(t *testing.T) {
+func TestRejectedSwitchLoadsTheFallbackFromSmartProxy(t *testing.T) {
 	proxy := newFakeSmartProxy()
 	proxy.switchErr = true
 	srv := httptest.NewServer(proxy.handler())
@@ -620,7 +620,7 @@ func TestImmediateSwitchHTTP502FallsBackToDefault(t *testing.T) {
 
 	mgr := models.NewManager(config.ModelsConfig{
 		SmartProxyURL: srv.URL,
-		DefaultShared: "medium",
+		DefaultShared: "smart-glimmer",
 		Catalog:       sampleCatalog(),
 	}, models.Options{
 		Hub:          hub,
@@ -651,5 +651,43 @@ func TestImmediateSwitchHTTP502FallsBackToDefault(t *testing.T) {
 		case <-deadline:
 			t.Fatalf("timed out waiting for failed + fallback ready (gotFailed=%v, gotFallbackReady=%v)", gotFailed, gotFallbackReady)
 		}
+	}
+}
+
+func TestDefaultMeansTheFallbackSmartProxyReports(t *testing.T) {
+	proxy := newFakeSmartProxy()
+	proxy.fallback = "smart-pi-think"
+	srv := httptest.NewServer(proxy.handler())
+	defer srv.Close()
+
+	newManager := func(defaultShared string) *models.Manager {
+		mgr := models.NewManager(config.ModelsConfig{
+			SmartProxyURL: srv.URL,
+			DefaultShared: defaultShared,
+			Catalog:       sampleCatalog(),
+		}, models.Options{Hub: events.NewHub(16)})
+		t.Cleanup(mgr.Close)
+		return mgr
+	}
+	check := func(mgr *models.Manager, want string) {
+		t.Helper()
+		if got, _ := mgr.ResolveModel("default", nil); got.Alias != want {
+			t.Errorf("default = %q, want %q", got.Alias, want)
+		}
+	}
+
+	mgr := newManager("medium")
+	check(mgr, "smart-pi-think")
+
+	proxy.mu.Lock()
+	proxy.fallback = "unlisted-preset"
+	proxy.mu.Unlock()
+	check(mgr, "unlisted-preset")
+
+	srv.Close()
+	check(mgr, "unlisted-preset")
+	check(newManager("medium"), "medium")
+	if got, ok := newManager("").ResolveModel("default", nil); ok {
+		t.Errorf("default = %q with no fallback known", got.Alias)
 	}
 }

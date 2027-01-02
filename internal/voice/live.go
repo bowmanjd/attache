@@ -1430,10 +1430,11 @@ func (s *Service) WatchSharedSwitchAnnouncement(satelliteID, modelAlias, display
 					s.Announce(satID, fmt.Sprintf("%s is ready.", displayName))
 					return
 				case "failed":
-					defAlias := strings.TrimSpace(s.cfg.Models.DefaultShared)
 					fbName := ""
-					if defAlias != "" && !strings.EqualFold(defAlias, modelAlias) {
-						fbName = s.waitForFallbackStatus(watchCtx, sub, defAlias)
+					if mgr := s.chat.ModelsManager(); mgr != nil {
+						if fallback, ok := mgr.FallbackModel(watchCtx); ok && !strings.EqualFold(fallback.Alias, modelAlias) {
+							fbName = s.waitForFallbackStatus(watchCtx, sub, fallback.Alias)
+						}
 					}
 					s.Announce(satID, formatSwapFailureAnnouncement(displayName, fbName))
 					return

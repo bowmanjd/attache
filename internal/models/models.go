@@ -144,6 +144,7 @@ type Manager struct {
 
 	mu                     sync.Mutex
 	sharedModel            string
+	proxyFallback          string
 	switching              bool
 	switchingTo            string
 	switchingToDisplayName string
@@ -392,6 +393,7 @@ func (m *Manager) ActiveSharedSupportsImages(ctx context.Context) bool {
 
 // ResolveModel matches a query against alias, preset, model ID, display name,
 // spoken synonyms, or provider/model_id across configured and extra models.
+// "default" means FallbackModel unless a model already uses that name.
 func (m *Manager) ResolveModel(query string, extraModels []CatalogModel) (CatalogModel, bool) {
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
@@ -428,7 +430,34 @@ func (m *Manager) ResolveModel(query string, extraModels []CatalogModel) (Catalo
 			}
 		}
 	}
+	if q == "default" {
+		return m.FallbackModel(m.bgCtx)
+	}
 	return CatalogModel{}, false
+}
+
+// FallbackModel returns the Shared Model to load when a switch fails. smart-proxy
+// chooses it; default_shared applies only when smart-proxy has never reported one.
+func (m *Manager) FallbackModel(ctx context.Context) (CatalogModel, bool) {
+	if m.HasSmartProxy() {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, _ = m.fetchSmartProxyStatus(ctx)
+		cancel()
+	}
+	m.mu.Lock()
+	ref := m.proxyFallback
+	visionCopy := copyBoolMap(m.routerVision)
+	m.mu.Unlock()
+	if ref == "" {
+		ref = strings.TrimSpace(m.cfg.DefaultShared)
+	}
+	if ref == "" {
+		return CatalogModel{}, false
+	}
+	if model, ok := findCatalogByAliasOrPreset(m.buildCatalog(visionCopy), ref); ok {
+		return model, true
+	}
+	return CatalogModel{Alias: ref, DisplayName: ref, Preset: ref, Kind: "shared"}, true
 }
 
 // SwitchSharedModel switches the household Shared Model. When smart-proxy is
@@ -528,7 +557,7 @@ func (m *Manager) SwitchSharedModelForConversation(ctx context.Context, excludeC
 			"preset":       preset,
 			"error":        err.Error(),
 		})
-		m.startFallbackToDefault(seq, preset)
+		m.startFallback(seq, preset)
 		return StatusSnapshot{}, fmt.Errorf("%w: %v", ErrSwitchFailed, err)
 	}
 
@@ -598,7 +627,7 @@ func (m *Manager) monitorSwitch(seq uint64, target CatalogModel, preset string, 
 					"error":        "timed out waiting for Shared Model to load",
 				})
 				if allowFallback {
-					m.startFallbackToDefault(seq, preset)
+					m.startFallback(seq, preset)
 				}
 			}
 			return
@@ -647,7 +676,7 @@ func (m *Manager) monitorSwitch(seq uint64, target CatalogModel, preset string, 
 						"error":        fmt.Sprintf("model %s failed to load (state: %s)", target.DisplayName, state),
 					})
 					if allowFallback {
-						m.startFallbackToDefault(seq, preset)
+						m.startFallback(seq, preset)
 					}
 					return
 				}
@@ -656,20 +685,11 @@ func (m *Manager) monitorSwitch(seq uint64, target CatalogModel, preset string, 
 	}
 }
 
-func (m *Manager) startFallbackToDefault(prevSeq uint64, failedPreset string) {
-	defAlias := strings.TrimSpace(m.cfg.DefaultShared)
-	if defAlias == "" {
+func (m *Manager) startFallback(prevSeq uint64, failedPreset string) {
+	defModel, ok := m.FallbackModel(m.bgCtx)
+	if !ok {
 		m.clearSwitching(prevSeq)
 		return
-	}
-	defModel, ok := m.ResolveModel(defAlias, nil)
-	if !ok {
-		defModel = CatalogModel{
-			Alias:       defAlias,
-			DisplayName: defAlias,
-			Preset:      defAlias,
-			Kind:        "shared",
-		}
 	}
 	defPreset := defModel.Preset
 	if defPreset == "" {
@@ -1039,6 +1059,11 @@ func (m *Manager) fetchSmartProxyStatus(ctx context.Context) (smartProxyStatusRe
 	var parsed smartProxyStatusResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&parsed); err != nil {
 		return smartProxyStatusResponse{}, err
+	}
+	if fallback := strings.TrimSpace(parsed.Fallback); fallback != "" {
+		m.mu.Lock()
+		m.proxyFallback = fallback
+		m.mu.Unlock()
 	}
 	return parsed, nil
 }

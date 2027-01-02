@@ -153,7 +153,7 @@ export default async function (pi: ExtensionAPI) {
 			"Switch the active model or thinking level. Invoke this tool only when a user explicitly asks to switch models or adjust thinking depth; you may suggest switching in conversation without calling this tool.",
 		parameters: Type.Object({
 			model: Type.String({
-				description: "Model alias, display name, spoken synonym, or 'shared' to follow the household Shared Model.",
+				description: "Model alias, display name, spoken synonym, 'default' for the household's default Shared Model, or 'shared' to follow the household Shared Model.",
 			}),
 			thinking: Type.Optional(
 				Type.Union(["off", "minimal", "low", "medium", "high", "xhigh", "max"].map((level) => Type.Literal(level)), {

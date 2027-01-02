@@ -142,7 +142,8 @@ type TranscriptsConfig struct {
 }
 
 type ModelsConfig struct {
-	SmartProxyURL string                `json:"smart_proxy_url,omitempty"`
+	SmartProxyURL string `json:"smart_proxy_url,omitempty"`
+	// DefaultShared is for installations without smart-proxy, which reports its own fallback model.
 	DefaultShared string                `json:"default_shared,omitempty"`
 	TitleModel    string                `json:"title_model,omitempty"`
 	TitleURL      string                `json:"title_url,omitempty"`

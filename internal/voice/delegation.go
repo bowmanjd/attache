@@ -605,22 +605,15 @@ func (s *Service) switchSharedModelAndWait(ctx context.Context, target models.Ca
 	})
 	defer sub.Close()
 
-	defAlias := strings.TrimSpace(s.cfg.Models.DefaultShared)
-	hasFallback := modelsMgr.HasSmartProxy() && defAlias != "" && !strings.EqualFold(defAlias, target.Alias)
-	if hasFallback {
-		if defModel, ok := modelsMgr.ResolveModel(defAlias, nil); ok {
-			if defModel.Preset != "" && strings.EqualFold(defModel.Preset, target.Preset) {
-				hasFallback = false
-			}
-		}
-	}
+	fallback, ok := modelsMgr.FallbackModel(ctx)
+	hasFallback := ok && modelsMgr.HasSmartProxy() && !strings.EqualFold(fallback.Alias, target.Alias)
 
 	st, switchErr := modelsMgr.SwitchSharedModel(ctx, target.Alias, true)
 	if switchErr != nil {
 		if !hasFallback {
 			return "", switchErr
 		}
-		fbName := s.waitForFallbackStatus(ctx, sub, defAlias)
+		fbName := s.waitForFallbackStatus(ctx, sub, fallback.Alias)
 		return fbName, switchErr
 	}
 	if !st.Switching {
@@ -665,7 +658,7 @@ func (s *Service) switchSharedModelAndWait(ctx context.Context, target models.Ca
 				continue
 			}
 
-			if targetErr != nil && (isFallback || strings.EqualFold(modelAlias, defAlias)) {
+			if targetErr != nil && (isFallback || strings.EqualFold(modelAlias, fallback.Alias)) {
 				switch status {
 				case "ready":
 					if displayName == "" {
@@ -680,7 +673,7 @@ func (s *Service) switchSharedModelAndWait(ctx context.Context, target models.Ca
 	}
 }
 
-func (s *Service) waitForFallbackStatus(ctx context.Context, sub *events.Subscription, defAlias string) string {
+func (s *Service) waitForFallbackStatus(ctx context.Context, sub *events.Subscription, fallbackAlias string) string {
 	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
@@ -703,7 +696,7 @@ func (s *Service) waitForFallbackStatus(ctx context.Context, sub *events.Subscri
 			status, _ := data["status"].(string)
 			displayName, _ := data["display_name"].(string)
 			modelAlias, _ := data["model"].(string)
-			if !isFallback && !strings.EqualFold(modelAlias, defAlias) {
+			if !isFallback && !strings.EqualFold(modelAlias, fallbackAlias) {
 				continue
 			}
 			switch status {

@@ -167,7 +167,6 @@ func newVoiceTestEnv(t *testing.T, swapDelay time.Duration) *voiceTestEnv {
 	cfg.Voice.ModelSwapDelay = config.Duration{Duration: swapDelay}
 	cfg.Models = config.ModelsConfig{
 		SmartProxyURL: env.proxySrv.URL,
-		DefaultShared: "medium",
 		Catalog: []config.ModelCatalogEntry{
 			{
 				Alias:       "medium",
@@ -686,7 +685,7 @@ func TestVoiceModelEndpointBusyDelayedAndFailureFallback(t *testing.T) {
 	}
 	env.switchMu.Unlock()
 
-	// Failure triggers fallback to default model ("medium") and announces failure/fallback.
+	// Failure loads the fallback smart-proxy reports ("medium") and announces failure/fallback.
 	env.proxy.mu.Lock()
 	env.proxy.target = "medium"
 	env.proxy.candidates["medium"] = "loaded"
